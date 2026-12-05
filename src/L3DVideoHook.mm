@@ -19,6 +19,7 @@ static const void *kL3DVideoOutputKey = &kL3DVideoOutputKey;
 static const void *kL3DEAGLLayerKey = &kL3DEAGLLayerKey;
 static const void *kL3DConvTextureKey = &kL3DConvTextureKey;
 static const void *kL3DBusyFlagKey = &kL3DBusyFlagKey;
+static const void *kL3DRendererOwnerLayerKey = &kL3DRendererOwnerLayerKey;
 
 @interface L3DVideoHookManager : NSObject
 @property (nonatomic, strong) NSHashTable<AVPlayerLayer *> *playerLayers;
@@ -116,6 +117,14 @@ static const void *kL3DBusyFlagKey = &kL3DBusyFlagKey;
         [self.playerLayers addObject:pl];
         if (pl.player) {
             [self attachOutputIfNeededForPlayer:pl.player];
+        }
+    } else if ([layer isKindOfClass:[AVSampleBufferDisplayLayer class]]) {
+        if (@available(iOS 17.0, *)) {
+            AVSampleBufferDisplayLayer *sbdl = (AVSampleBufferDisplayLayer *)layer;
+            id renderer = sbdl.sampleBufferRenderer;
+            if (renderer) {
+                objc_setAssociatedObject(renderer, kL3DRendererOwnerLayerKey, sbdl, OBJC_ASSOCIATION_ASSIGN);
+            }
         }
     }
     for (CALayer *sub in [layer.sublayers copy]) {
@@ -468,6 +477,50 @@ static void swizzled_sbdlLayoutSublayers(AVSampleBufferDisplayLayer *self, SEL _
     }
 }
 
+// MARK: - 2b. AVSampleBufferVideoRenderer Hook (iOS 17+ / LiLite / SwiftUI VideoToolbox!)
+
+static IMP orig_sampleBufferRenderer = NULL;
+static id swizzled_sampleBufferRenderer(AVSampleBufferDisplayLayer *self, SEL _cmd) {
+    id renderer = ((id (*)(id, SEL))orig_sampleBufferRenderer)(self, _cmd);
+    if (renderer) {
+        objc_setAssociatedObject(renderer, kL3DRendererOwnerLayerKey, self, OBJC_ASSOCIATION_ASSIGN);
+    }
+    return renderer;
+}
+
+static IMP orig_rendererEnqueueSampleBuffer = NULL;
+static void swizzled_rendererEnqueueSampleBuffer(id self, SEL _cmd, CMSampleBufferRef sampleBuffer) {
+    ((void (*)(id, SEL, CMSampleBufferRef))orig_rendererEnqueueSampleBuffer)(self, _cmd, sampleBuffer);
+    if (!sampleBuffer || ![L3DEngine shared].isActive) return;
+
+    CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!imgBuf || CFGetTypeID(imgBuf) != CVPixelBufferGetTypeID()) return;
+
+    AVSampleBufferDisplayLayer *ownerLayer = objc_getAssociatedObject(self, kL3DRendererOwnerLayerKey);
+    if (!ownerLayer) {
+        static int missingOwnerLogs = 0;
+        if (missingOwnerLogs++ < 3) {
+            L3DDiagLog(@"SampleBufferVideoRenderer enqueue called without ownerLayer; scanning windows...");
+        }
+        [[L3DVideoHookManager shared] scanAllWindowsForVideoLayers];
+        return;
+    }
+
+    if ([objc_getAssociatedObject(ownerLayer, kL3DBusyFlagKey) boolValue]) {
+        return;
+    }
+    objc_setAssociatedObject(ownerLayer, kL3DBusyFlagKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CVPixelBufferRef pb = (CVPixelBufferRef)imgBuf;
+    CVPixelBufferRetain(pb);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[L3DVideoHookManager shared] renderPixelBuffer:pb
+                                         ontoOwnerLayer:ownerLayer
+                                                backend:@"SampleBufferRenderer"];
+        CVPixelBufferRelease(pb);
+        objc_setAssociatedObject(ownerLayer, kL3DBusyFlagKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    });
+}
+
 // MARK: - 3. OpenGL ES (CAEAGLLayer / EAGLContext) Hook (IJKPlayer / 皮皮喵 / GL games!)
 
 static IMP orig_renderbufferStorage = NULL;
@@ -501,6 +554,9 @@ static BOOL swizzled_presentRenderbuffer(EAGLContext *self, SEL _cmd, NSUInteger
 void L3DInstallVideoHooks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        // CRITICAL: Instantiate manager immediately so L3DEngineStateDidChangeNotification is observed!
+        [L3DVideoHookManager shared];
+
         // 1. AVPlayerLayer & AVPlayer
         Class plCls = [AVPlayerLayer class];
         Method m1 = class_getInstanceMethod(plCls, @selector(setPlayer:));
@@ -512,12 +568,20 @@ void L3DInstallVideoHooks(void) {
         Method m3 = class_getInstanceMethod(pCls, @selector(replaceCurrentItemWithPlayerItem:));
         if (m3) orig_replaceCurrentItem = method_setImplementation(m3, (IMP)swizzled_replaceCurrentItem);
 
-        // 2. AVSampleBufferDisplayLayer
+        // 2. AVSampleBufferDisplayLayer + iOS 17+ AVSampleBufferVideoRenderer
         Class sbdlCls = [AVSampleBufferDisplayLayer class];
         Method m4 = class_getInstanceMethod(sbdlCls, @selector(enqueueSampleBuffer:));
         if (m4) orig_enqueueSampleBuffer = method_setImplementation(m4, (IMP)swizzled_enqueueSampleBuffer);
         Method m5 = class_getInstanceMethod(sbdlCls, @selector(layoutSublayers));
         if (m5) orig_sbdlLayoutSublayers = method_setImplementation(m5, (IMP)swizzled_sbdlLayoutSublayers);
+        Method m5b = class_getInstanceMethod(sbdlCls, NSSelectorFromString(@"sampleBufferRenderer"));
+        if (m5b) orig_sampleBufferRenderer = method_setImplementation(m5b, (IMP)swizzled_sampleBufferRenderer);
+
+        Class sbvrCls = NSClassFromString(@"AVSampleBufferVideoRenderer");
+        if (sbvrCls) {
+            Method m5c = class_getInstanceMethod(sbvrCls, @selector(enqueueSampleBuffer:));
+            if (m5c) orig_rendererEnqueueSampleBuffer = method_setImplementation(m5c, (IMP)swizzled_rendererEnqueueSampleBuffer);
+        }
 
         // 3. EAGLContext (OpenGL ES)
         Class eaglCls = [EAGLContext class];
@@ -526,6 +590,7 @@ void L3DInstallVideoHooks(void) {
         Method m7 = class_getInstanceMethod(eaglCls, @selector(presentRenderbuffer:));
         if (m7) orig_presentRenderbuffer = method_setImplementation(m7, (IMP)swizzled_presentRenderbuffer);
 
-        NSLog(@"[Live3D] Installed Video hooks (AVPlayerLayer + AVSampleBufferDisplayLayer + OpenGL ES)");
+        L3DDiagLog(@"Installed Video hooks (AVPlayerLayer + AVSampleBufferDisplayLayer + AVSampleBufferVideoRenderer=%d + OpenGL ES)",
+                   (int)(sbvrCls != nil));
     });
 }
