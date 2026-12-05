@@ -1,0 +1,10 @@
+build/
+dist/
+*.ipa
+*.dylib
+*.metallib
+*.tflite
+*.bmd
+*.framework/
+.DS_Store
+__pycache__/

@@ -1,0 +1,32 @@
+name: Build Live3D iOS arm64 dylib
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Show Xcode & iOS SDK version
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build Live3D.dylib (arm64 iOS 15.6+)
+        run: make
+
+      - name: Verify Mach-O dependencies
+        run: |
+          file build/Live3D.dylib
+          otool -L build/Live3D.dylib
+
+      - name: Upload Live3D.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Live3D-dylib
+          path: build/Live3D.dylib
