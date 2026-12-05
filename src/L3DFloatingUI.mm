@@ -48,14 +48,14 @@
 
 @end
 
-// MARK: - Clean User Control Sheet (NO raw calibration parameters exposed!)
+// MARK: - 1:1 Official 3DFan TDSettingView Control Panel
 
 @interface L3DControlSheetVC : UIViewController
-@property (nonatomic, strong) UISegmentedControl *modeSegment;
-@property (nonatomic, strong) UISegmentedControl *scaleSegment;
-@property (nonatomic, strong) UISwitch *eyeTrackSwitch;
-@property (nonatomic, strong) UISwitch *plusModeSwitch;
-@property (nonatomic, strong) UISwitch *flipXSwitch;
+@property (nonatomic, strong) UISegmentedControl *displaySegment; // 显示模式: 2D / 3D
+@property (nonatomic, strong) UISegmentedControl *sourceSegment;  // 片源格式: 2D / 3D左右 / 3D上下
+@property (nonatomic, strong) UISegmentedControl *scaleSegment;   // 画面比例: 标准 / 满屏 / 全宽
+@property (nonatomic, strong) UISwitch *eyeTrackSwitch;           // 人眼跟踪
+@property (nonatomic, strong) UISwitch *plusModeSwitch;           // 3D效果增强模式
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong, nullable) NSTimer *statusTimer;
 @property (nonatomic, copy, nullable) void (^onHidePillBlock)(void);
@@ -91,53 +91,50 @@
     ]];
 
     UILabel *title = [[UILabel alloc] init];
-    title.text = @"Live3D 裸眼 3D";
+    title.text = @"3D 播放设置";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:18];
     [stack addArrangedSubview:title];
 
     L3DEngine *e = [L3DEngine shared];
 
-    self.modeSegment = [[UISegmentedControl alloc] initWithItems:@[@"关闭 2D", @"AI 2D→3D", @"左右 3D", @"上下 3D"]];
-    self.modeSegment.selectedSegmentIndex = (NSInteger)e.inputMode;
-    [self.modeSegment addTarget:self action:@selector(onModeChanged:) forControlEvents:UIControlEventValueChanged];
-    [stack addArrangedSubview:self.modeSegment];
+    // 1. 显示模式 (Matches official TDSettingView k_display_format: 2D / 3D)
+    self.displaySegment = [self addSegmentRowTo:stack
+                                          title:@"显示模式"
+                                          items:@[@"2D (原画)", @"3D"]
+                                       selected:(NSInteger)e.displayFormat
+                                         action:@selector(onDisplayFormatChanged:)];
 
-    self.scaleSegment = [[UISegmentedControl alloc] initWithItems:@[@"适应 Fit", @"铺满 Fill", @"全宽 Full"]];
-    self.scaleSegment.selectedSegmentIndex = (NSInteger)e.scaleMode;
-    [self.scaleSegment addTarget:self action:@selector(onScaleChanged:) forControlEvents:UIControlEventValueChanged];
-    [stack addArrangedSubview:self.scaleSegment];
+    // 2. 片源格式 (Matches official TDSettingView k_source_format: 2D / 3D左右 / 3D上下)
+    self.sourceSegment = [self addSegmentRowTo:stack
+                                         title:@"片源格式"
+                                         items:@[@"2D", @"3D 左右", @"3D 上下"]
+                                      selected:(NSInteger)e.sourceFormat
+                                        action:@selector(onSourceFormatChanged:)];
 
-    self.eyeTrackSwitch = [self addSwitchRowTo:stack title:@"前置人眼追踪" on:e.eyeTrackingEnabled action:@selector(onEyeTrackChanged:)];
+    // 3. 画面比例 (Matches official TDSettingView k_display_ratio: 标准 / 满屏 / 全宽)
+    self.scaleSegment = [self addSegmentRowTo:stack
+                                        title:@"画面比例"
+                                        items:@[@"标准", @"满屏", @"3D 全宽"]
+                                     selected:(NSInteger)e.scaleMode
+                                       action:@selector(onScaleChanged:)];
+
+    // 4. 官方开关 (人眼跟踪 + 3D效果增强模式)
+    self.eyeTrackSwitch = [self addSwitchRowTo:stack title:@"人眼跟踪" on:e.eyeTrackingEnabled action:@selector(onEyeTrackChanged:)];
     self.plusModeSwitch = [self addSwitchRowTo:stack title:@"3D 效果增强模式" on:e.plusModeEnabled action:@selector(onPlusChanged:)];
-    self.flipXSwitch = [self addSwitchRowTo:stack title:@"左右眼互换" on:e.flipX action:@selector(onFlipXChanged:)];
 
-    // Calibration & 3DFan sync row
+    // 5. 官方校准与同步入口
     UIStackView *calibRow = [[UIStackView alloc] init];
     calibRow.axis = UILayoutConstraintAxisHorizontal;
-    calibRow.spacing = 10;
+    calibRow.spacing = 8;
     calibRow.distribution = UIStackViewDistributionFillEqually;
 
-    UIButton *syncBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [syncBtn setTitle:@"从 3DFan 同步参数" forState:UIControlStateNormal];
-    [syncBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    syncBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    syncBtn.backgroundColor = [UIColor systemTealColor];
-    syncBtn.layer.cornerRadius = 11;
-    [syncBtn.heightAnchor constraintEqualToConstant:42].active = YES;
-    [syncBtn addTarget:self action:@selector(onSync3DFan) forControlEvents:UIControlEventTouchUpInside];
-
-    UIButton *calibBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [calibBtn setTitle:@"3D 膜校准" forState:UIControlStateNormal];
-    [calibBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    calibBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    calibBtn.backgroundColor = [UIColor systemIndigoColor];
-    calibBtn.layer.cornerRadius = 11;
-    [calibBtn.heightAnchor constraintEqualToConstant:42].active = YES;
-    [calibBtn addTarget:self action:@selector(onOpenCalibration) forControlEvents:UIControlEventTouchUpInside];
-
+    UIButton *autoBtn = [self makeBtn:@"自动校准" color:[UIColor systemIndigoColor] action:@selector(onOpenAutoCalib)];
+    UIButton *manualBtn = [self makeBtn:@"手动校准" color:[UIColor systemBlueColor] action:@selector(onOpenManualCalib)];
+    UIButton *syncBtn = [self makeBtn:@"3DFan 同步" color:[UIColor systemTealColor] action:@selector(onSync3DFan)];
+    [calibRow addArrangedSubview:autoBtn];
+    [calibRow addArrangedSubview:manualBtn];
     [calibRow addArrangedSubview:syncBtn];
-    [calibRow addArrangedSubview:calibBtn];
     [stack addArrangedSubview:calibRow];
 
     self.statusLabel = [[UILabel alloc] init];
@@ -161,10 +158,10 @@
     [hidePillBtn addTarget:self action:@selector(onHidePill) forControlEvents:UIControlEventTouchUpInside];
 
     UIButton *doneBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [doneBtn setTitle:@"关闭" forState:UIControlStateNormal];
+    [doneBtn setTitle:@"完成" forState:UIControlStateNormal];
     [doneBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     doneBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
-    doneBtn.backgroundColor = [UIColor systemBlueColor];
+    doneBtn.backgroundColor = [UIColor colorWithWhite:0.28 alpha:1.0];
     doneBtn.layer.cornerRadius = 10;
     [doneBtn.heightAnchor constraintEqualToConstant:38].active = YES;
     [doneBtn addTarget:self action:@selector(onClose) forControlEvents:UIControlEventTouchUpInside];
@@ -187,6 +184,30 @@
     self.statusTimer = nil;
 }
 
+- (UISegmentedControl *)addSegmentRowTo:(UIStackView *)parent
+                                  title:(NSString *)title
+                                  items:(NSArray<NSString *> *)items
+                               selected:(NSInteger)selected
+                                 action:(SEL)action {
+    UIStackView *box = [[UIStackView alloc] init];
+    box.axis = UILayoutConstraintAxisVertical;
+    box.spacing = 6;
+
+    UILabel *lbl = [[UILabel alloc] init];
+    lbl.text = title;
+    lbl.textColor = [UIColor colorWithWhite:0.82 alpha:1.0];
+    lbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+
+    UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:items];
+    seg.selectedSegmentIndex = selected;
+    [seg addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+
+    [box addArrangedSubview:lbl];
+    [box addArrangedSubview:seg];
+    [parent addArrangedSubview:box];
+    return seg;
+}
+
 - (UISwitch *)addSwitchRowTo:(UIStackView *)parent title:(NSString *)title on:(BOOL)on action:(SEL)action {
     UIStackView *row = [[UIStackView alloc] init];
     row.axis = UILayoutConstraintAxisHorizontal;
@@ -207,21 +228,39 @@
     return sw;
 }
 
-- (void)refreshStatus {
-    L3DEngine *e = [L3DEngine shared];
-    NSString *calibStr = e.isCalibrated ? @"已校准" : @"未校准(建议同步3DFan或校准)";
-    NSString *eyeStr = !e.eyeTrackingEnabled ? @"关" : (e.eyeTrackStatus > 0 ? @"已锁定" : @"搜索中");
-    if (e.lastErrorMessage.length) {
-        self.statusLabel.text = [NSString stringWithFormat:@"异常: %@\n校准: %@ | 渲染: %@ (%lu帧)",
-                                 e.lastErrorMessage, calibStr, e.lastRenderBackend, (unsigned long)e.renderedFrameCount];
-    } else {
-        self.statusLabel.text = [NSString stringWithFormat:@"校准: %@ | 人眼: %@\n画面源: %@ (%lu 帧)",
-                                 calibStr, eyeStr, e.lastRenderBackend, (unsigned long)e.renderedFrameCount];
-    }
+- (UIButton *)makeBtn:(NSString *)title color:(UIColor *)color action:(SEL)action {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    b.backgroundColor = color;
+    b.layer.cornerRadius = 10;
+    [b.heightAnchor constraintEqualToConstant:40].active = YES;
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return b;
 }
 
-- (void)onModeChanged:(UISegmentedControl *)seg {
-    [L3DEngine shared].inputMode = (L3DInputMode)seg.selectedSegmentIndex;
+- (void)refreshStatus {
+    L3DEngine *e = [L3DEngine shared];
+    NSString *calibStr = e.isCalibrated ? @"已校准" : @"未校准";
+    NSString *eyeStr = !e.eyeTrackingEnabled ? @"关" : (e.eyeTrackStatus > 0 ? [NSString stringWithFormat:@"%dmm", e.eyeTrackStatus] : @"搜索中");
+    self.statusLabel.text = [NSString stringWithFormat:@"校准: %@ | 人眼: %@ | 画面源: %@ (%lu帧)",
+                             calibStr, eyeStr, e.lastRenderBackend, (unsigned long)e.renderedFrameCount];
+}
+
+- (void)onDisplayFormatChanged:(UISegmentedControl *)seg {
+    [L3DEngine shared].displayFormat = (L3DDisplayFormat)seg.selectedSegmentIndex;
+    [self refreshStatus];
+}
+
+- (void)onSourceFormatChanged:(UISegmentedControl *)seg {
+    L3DEngine *e = [L3DEngine shared];
+    e.sourceFormat = (L3DSourceFormat)seg.selectedSegmentIndex;
+    // Official UX: picking a source format while in 2D automatically switches display to 3D!
+    if (e.displayFormat == L3DDisplayFormat2D) {
+        e.displayFormat = L3DDisplayFormat3D;
+        self.displaySegment.selectedSegmentIndex = L3DDisplayFormat3D;
+    }
     [self refreshStatus];
 }
 
@@ -238,16 +277,20 @@
     [L3DEngine shared].plusModeEnabled = sw.on;
 }
 
-- (void)onFlipXChanged:(UISwitch *)sw {
-    [L3DEngine shared].flipX = sw.on;
-}
-
 - (void)onSync3DFan {
     L3DRequest3DFanSync(self);
 }
 
-- (void)onOpenCalibration {
-    L3DCalibrationVC *vc = [[L3DCalibrationVC alloc] init];
+- (void)onOpenAutoCalib {
+    [self.view.window makeKeyAndVisible];
+    UIViewController *vc = L3DCreateAutoCalibrationVC();
+    vc.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)onOpenManualCalib {
+    [self.view.window makeKeyAndVisible];
+    UIViewController *vc = L3DCreateManualCalibrationVC();
     vc.modalPresentationStyle = UIModalPresentationFullScreen;
     [self presentViewController:vc animated:YES completion:nil];
 }
@@ -402,7 +445,7 @@
 
 - (void)updatePillAppearance {
     if (!self.pillButton) return;
-    BOOL active = [L3DEngine shared].isActive;
+    BOOL active = ([L3DEngine shared].displayFormat == L3DDisplayFormat3D);
     self.pillButton.backgroundColor = active
         ? [[UIColor systemIndigoColor] colorWithAlphaComponent:0.92]
         : [UIColor colorWithWhite:0.08 alpha:0.68];

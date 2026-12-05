@@ -4,7 +4,10 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-// Entry menu for official calibration (Auto Mirror Calibration / Manual 3-Step Stripe+RedBlue Calibration / 3DFan Sync).
+// Direct factory constructors for 1:1 Official Auto (Mirror) & Manual (V2 3-Step) Calibration
+UIViewController *L3DCreateAutoCalibrationVC(void);
+UIViewController *L3DCreateManualCalibrationVC(void);
+
 @interface L3DCalibrationVC : UIViewController
 @end
 

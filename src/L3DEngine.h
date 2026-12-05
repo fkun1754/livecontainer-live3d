@@ -7,17 +7,24 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-typedef NS_ENUM(NSInteger, L3DInputMode) {
-    L3DInputModeOff = 0,     // 2D passthrough (disabled)
-    L3DInputMode2Dto3D = 1,  // AI 2D -> 3D (S3dapi inTextureType = 0)
-    L3DInputModeSBS = 2,     // Side-by-Side Left/Right 3D (S3dapi inTextureType = 1)
-    L3DInputModeTB = 3,      // Top-Bottom 3D (S3dapi inTextureType = 2)
+// Matches official 3DFan TDPlayModel.source_format -> MS3DApi inTextureType
+typedef NS_ENUM(NSInteger, L3DSourceFormat) {
+    L3DSourceFormat2D = 0,     // 2D片源 (AI 2D->3D, inTextureType = 0)
+    L3DSourceFormatLR = 1,     // 3D左右 (SBS, inTextureType = 1)
+    L3DSourceFormatTB = 2,     // 3D上下 (TB, inTextureType = 2)
 };
 
+// Matches official 3DFan TDPlayModel.display_format
+typedef NS_ENUM(NSInteger, L3DDisplayFormat) {
+    L3DDisplayFormat2D = 0,    // 2D 显示 (关闭3D叠加)
+    L3DDisplayFormat3D = 1,    // 3D 显示 (裸眼3D合成)
+};
+
+// Matches official 3DFan TDPlayModel.display_scale -> SetTextureMixParam outscaleType
 typedef NS_ENUM(NSInteger, L3DScaleMode) {
-    L3DScaleModeFit = 0,
-    L3DScaleModeFill = 1,
-    L3DScaleModeFull = 2,
+    L3DScaleModeStandard = 0,  // 标准 (Fit)
+    L3DScaleModeFill = 1,      // 满屏 (Fill)
+    L3DScaleModeFullWidth = 2, // 全宽 (Full Width)
 };
 
 extern NSNotificationName const L3DEngineStateDidChangeNotification;
@@ -26,40 +33,40 @@ extern NSNotificationName const L3DEngineStateDidChangeNotification;
 
 + (instancetype)shared;
 
-@property (nonatomic, assign) L3DInputMode inputMode;
+@property (nonatomic, assign) L3DDisplayFormat displayFormat;
+@property (nonatomic, assign) L3DSourceFormat sourceFormat;
 @property (nonatomic, assign) L3DScaleMode scaleMode;
 @property (nonatomic, assign) BOOL eyeTrackingEnabled;
 @property (nonatomic, assign) BOOL plusModeEnabled;
-@property (nonatomic, assign) BOOL flipX;
+
+// When YES, normal app video/game hooks pause S3dapi rendering so calibration has exclusive access
+@property (nonatomic, assign) BOOL isCalibrating;
 
 @property (nonatomic, readonly) BOOL isActive;
 @property (nonatomic, readonly) BOOL isS3DReady;
 @property (nonatomic, readonly) BOOL isCalibrated;
-@property (nonatomic, readonly) int eyeTrackStatus;
+@property (nonatomic, readonly) int eyeTrackStatus; // <=0 not locked, >0 distance in mm
 @property (nonatomic, readonly, nullable) NSString *lastErrorMessage;
 @property (nonatomic, readonly, copy) NSString *lastRenderBackend;
 @property (nonatomic, readonly) NSUInteger renderedFrameCount;
 
-// Ensure MS3DApi is initialized for the given Metal device
 - (BOOL)ensureInitializedWithDevice:(id<MTLDevice>)device;
-
-// Reload S3D parameters after calibration or 3DFan sync
 - (void)reloadAfterCalibrationSync;
 
-// Render an input MTLTexture into a CAMetalDrawable using S3dapi's Metal 3D pipeline.
+// Render an input BGRA8Unorm MTLTexture into a CAMetalDrawable using exact official V3DMTKView params:
+// - displaywidth/displayHeight = full physical screen pixels (nativeBounds rotated to current orientation)
+// - viewRectPx = exact physical pixel rect of the video/game view on screen
 - (BOOL)renderTexture:(id<MTLTexture>)inputTexture
            toDrawable:(id<CAMetalDrawable>)drawable
  renderPassDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor
-         overrideMode:(L3DInputMode)overrideMode
-              backend:(NSString *)backendName;
-
-- (BOOL)renderTexture:(id<MTLTexture>)inputTexture
-           toDrawable:(id<CAMetalDrawable>)drawable
- renderPassDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor
+           viewRectPx:(CGRect)viewRectPx
+          isLandscape:(BOOL)isLandscape
+       overrideSource:(L3DSourceFormat)sourceFmt
+         forCalibMode:(BOOL)forCalibMode
               backend:(NSString *)backendName;
 
 // Official Manual Calibration (matching TDHandAdjustVCV2)
-- (void)beginManualAdjustStep:(int)step; // 1=slanted stripes (rotate), 2=fine stripes (cot), 0=normal/step3 red-blue
+- (void)beginManualAdjustStep:(int)step; // 1=step1 stripes, 2=step2 fine stripes, 0=step3/normal
 - (double)userRotate;
 - (double)userRotateStep;
 - (void)setUserRotate:(double)val;
@@ -77,7 +84,7 @@ extern NSNotificationName const L3DEngineStateDidChangeNotification;
 - (int)autoAdjustInitWithView:(UIView *)containerView;
 - (int)autoAdjustProcessImage:(UIImage *)cameraImage;
 
-// Apply calibration params string received from 3DFan (tdconnect://)
+// 3DFan parameter sync
 - (BOOL)apply3DFanParamsString:(NSString *)paramsStr;
 - (nullable NSString *)exportCurrentParamsString;
 - (BOOL)trySyncFromCloudOrLocal;

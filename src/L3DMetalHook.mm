@@ -83,9 +83,23 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
     rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
 
+    CAMetalLayer *ml = self.realDrawable.layer;
+    CALayer *rootLayer = ml;
+    while (rootLayer.superlayer) rootLayer = rootLayer.superlayer;
+    CGFloat scale = [UIScreen mainScreen].nativeScale;
+    CGRect rectInWin = (ml && rootLayer) ? [ml convertRect:ml.bounds toLayer:rootLayer] : CGRectZero;
+    CGRect rectPx = CGRectMake(rectInWin.origin.x * scale, rectInWin.origin.y * scale,
+                               rectInWin.size.width * scale, rectInWin.size.height * scale);
+    BOOL isLandscape = rootLayer ? (rootLayer.bounds.size.width > rootLayer.bounds.size.height)
+                                 : (dstTex.width > dstTex.height);
+
     BOOL ok = [[L3DEngine shared] renderTexture:self.captureTexture
                                      toDrawable:self.realDrawable
                            renderPassDescriptor:rpd
+                                     viewRectPx:rectPx
+                                    isLandscape:isLandscape
+                                 overrideSource:[L3DEngine shared].sourceFormat
+                                   forCalibMode:NO
                                         backend:@"Metal"];
     if (!ok) {
         // Safe fallback: blit captureTexture directly to realDrawable so screen never freezes black

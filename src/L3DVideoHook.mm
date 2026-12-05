@@ -235,7 +235,48 @@ static __weak CAEAGLLayer *gLastActiveEAGLLayer = nil;
     return tex;
 }
 
-// Converts ANY CVPixelBuffer (BGRA, NV12 420v/420f, P010 HDR) to an MTLTexture on GPU and renders 3D!
+- (void)presentInputTexture:(id<MTLTexture>)inputTex ontoOwnerLayer:(CALayer *)ownerLayer backend:(NSString *)backend {
+    if (!inputTex || !ownerLayer || ![L3DEngine shared].isActive) return;
+    if (ownerLayer.hidden || !ownerLayer.superlayer || ownerLayer.bounds.size.width < 80 || ownerLayer.bounds.size.height < 80) {
+        CAMetalLayer *ov = [self overlayLayerForOwner:ownerLayer createIfNeeded:NO];
+        ov.hidden = YES;
+        return;
+    }
+    CAMetalLayer *overlay = [self overlayLayerForOwner:ownerLayer createIfNeeded:YES];
+    if (!overlay) return;
+    overlay.hidden = NO;
+    [self syncOverlayFrameForLayer:ownerLayer];
+    id<CAMetalDrawable> drawable = [overlay nextDrawable];
+    if (!drawable || !drawable.texture) return;
+
+    // Exact official V3DMTKView screen-space rect & orientation calculation!
+    CALayer *rootLayer = overlay;
+    while (rootLayer.superlayer) rootLayer = rootLayer.superlayer;
+    CGFloat scale = [UIScreen mainScreen].nativeScale;
+    CGRect rectInRoot = [overlay convertRect:overlay.bounds toLayer:rootLayer];
+    CGRect rectPx = CGRectMake(rectInRoot.origin.x * scale,
+                               rectInRoot.origin.y * scale,
+                               rectInRoot.size.width * scale,
+                               rectInRoot.size.height * scale);
+    BOOL isLandscape = (rootLayer.bounds.size.width > rootLayer.bounds.size.height);
+
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = drawable.texture;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    [[L3DEngine shared] renderTexture:inputTex
+                           toDrawable:drawable
+                 renderPassDescriptor:rpd
+                           viewRectPx:rectPx
+                          isLandscape:isLandscape
+                       overrideSource:[L3DEngine shared].sourceFormat
+                         forCalibMode:NO
+                              backend:backend];
+}
+
+// Converts ANY CVPixelBuffer (BGRA, NV12 420v/420f, P010 HDR) to a BGRA8Unorm MTLTexture on GPU and renders 3D!
 - (void)renderPixelBuffer:(CVPixelBufferRef)pixelBuffer ontoOwnerLayer:(CALayer *)ownerLayer backend:(NSString *)backend {
     if (!pixelBuffer || !ownerLayer || !self.device || ![L3DEngine shared].isActive) return;
     if (![NSThread isMainThread]) {
@@ -269,11 +310,9 @@ static __weak CAEAGLLayer *gLastActiveEAGLLayer = nil;
     }
 
     if (!inputTex && self.ciContext && self.convQueue) {
-        // Universal GPU path for NV12 (420v/420f), 10-bit P010, YUV, etc.
         id<MTLTexture> dstTex = [self reusableTextureForOwner:ownerLayer width:w height:h format:MTLPixelFormatBGRA8Unorm];
         if (dstTex) {
             CIImage *ci = [CIImage imageWithCVPixelBuffer:pixelBuffer];
-            // CoreImage origin is bottom-left; flip Y so Metal top-left matches video orientation
             CGAffineTransform flip = CGAffineTransformMakeScale(1.0, -1.0);
             flip = CGAffineTransformTranslate(flip, 0.0, -(CGFloat)h);
             ci = [ci imageByApplyingTransform:flip];
@@ -291,34 +330,7 @@ static __weak CAEAGLLayer *gLastActiveEAGLLayer = nil;
     }
 
     if (inputTex) {
-        void (^presentBlock)(void) = ^{
-            if (ownerLayer.hidden || !ownerLayer.superlayer || ownerLayer.bounds.size.width < 80 || ownerLayer.bounds.size.height < 80) {
-                CAMetalLayer *ov = [self overlayLayerForOwner:ownerLayer createIfNeeded:NO];
-                ov.hidden = YES;
-                return;
-            }
-            CAMetalLayer *overlay = [self overlayLayerForOwner:ownerLayer createIfNeeded:YES];
-            if (!overlay) return;
-            overlay.hidden = NO;
-            [self syncOverlayFrameForLayer:ownerLayer];
-            id<CAMetalDrawable> drawable = [overlay nextDrawable];
-            if (drawable && drawable.texture) {
-                MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-                rpd.colorAttachments[0].texture = drawable.texture;
-                rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-                rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-                rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-                [[L3DEngine shared] renderTexture:inputTex
-                                       toDrawable:drawable
-                             renderPassDescriptor:rpd
-                                          backend:backend];
-            }
-        };
-        if ([NSThread isMainThread]) {
-            presentBlock();
-        } else {
-            dispatch_async(dispatch_get_main_queue(), presentBlock);
-        }
+        [self presentInputTexture:inputTex ontoOwnerLayer:ownerLayer backend:backend];
     }
 
     if (cvTex) {
@@ -327,48 +339,37 @@ static __weak CAEAGLLayer *gLastActiveEAGLLayer = nil;
 }
 
 - (void)renderGLRGBA:(const uint8_t *)rgba width:(int)w height:(int)h ontoOwnerLayer:(CALayer *)ownerLayer {
-    if (!rgba || w < 16 || h < 16 || !ownerLayer || !self.device) return;
-    id<MTLTexture> tex = [self reusableTextureForOwner:ownerLayer width:(NSUInteger)w height:(NSUInteger)h format:MTLPixelFormatRGBA8Unorm];
+    if (!rgba || w < 16 || h < 16 || !ownerLayer || !self.device || ![L3DEngine shared].isActive) return;
+
+    // CRITICAL COLOR FIX: Official V3DMTKView::setupVideo: uses MTLPixelFormatBGRA8Unorm (80)!
+    // Convert glReadPixels (bottom-up RGBA) -> top-down BGRA so S3dapi colors match 100%!
+    id<MTLTexture> tex = [self reusableTextureForOwner:ownerLayer width:(NSUInteger)w height:(NSUInteger)h format:MTLPixelFormatBGRA8Unorm];
     if (!tex) return;
 
-    // OpenGL glReadPixels is bottom-up; flip rows vertically for Metal top-down
     NSUInteger rowBytes = (NSUInteger)w * 4;
-    std::vector<uint8_t> flipped((size_t)rowBytes * (size_t)h);
+    std::vector<uint8_t> bgra((size_t)rowBytes * (size_t)h);
     for (int y = 0; y < h; y++) {
-        memcpy(flipped.data() + (size_t)y * rowBytes,
-               rgba + (size_t)(h - 1 - y) * rowBytes,
-               rowBytes);
+        const uint8_t *srcRow = rgba + (size_t)(h - 1 - y) * rowBytes;
+        uint8_t *dstRow = bgra.data() + (size_t)y * rowBytes;
+        for (int x = 0; x < w; x++) {
+            size_t o = (size_t)x * 4;
+            dstRow[o + 0] = srcRow[o + 2]; // B
+            dstRow[o + 1] = srcRow[o + 1]; // G
+            dstRow[o + 2] = srcRow[o + 0]; // R
+            dstRow[o + 3] = 255;           // A
+        }
     }
     [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h)
            mipmapLevel:0
-             withBytes:flipped.data()
+             withBytes:bgra.data()
            bytesPerRow:rowBytes];
 
-    void (^presentBlock)(void) = ^{
-        if (ownerLayer.hidden || !ownerLayer.superlayer || ownerLayer.bounds.size.width < 80 || ownerLayer.bounds.size.height < 80) {
-            return;
-        }
-        CAMetalLayer *overlay = [self overlayLayerForOwner:ownerLayer createIfNeeded:YES];
-        if (!overlay) return;
-        overlay.hidden = NO;
-        [self syncOverlayFrameForLayer:ownerLayer];
-        id<CAMetalDrawable> drawable = [overlay nextDrawable];
-        if (drawable && drawable.texture) {
-            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-            rpd.colorAttachments[0].texture = drawable.texture;
-            rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-            rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-            [[L3DEngine shared] renderTexture:tex
-                                   toDrawable:drawable
-                         renderPassDescriptor:rpd
-                                      backend:@"OpenGL"];
-        }
-    };
     if ([NSThread isMainThread]) {
-        presentBlock();
+        [self presentInputTexture:tex ontoOwnerLayer:ownerLayer backend:@"OpenGL"];
     } else {
-        dispatch_async(dispatch_get_main_queue(), presentBlock);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self presentInputTexture:tex ontoOwnerLayer:ownerLayer backend:@"OpenGL"];
+        });
     }
 }
 
