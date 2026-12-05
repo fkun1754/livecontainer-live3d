@@ -21,10 +21,11 @@
 @property (nonatomic, strong) UIButton *closeButton;
 @property (nonatomic, strong, nullable) AVCaptureSession *captureSession;
 @property (nonatomic, strong) dispatch_queue_t cameraQueue;
-@property (nonatomic, strong) CIContext *ciContext;
 @property (nonatomic, assign) BOOL isRunning;
 @property (nonatomic, assign) BOOL isFinished;
-@property (nonatomic, assign) NSTimeInterval lastProcessTime;
+@property (nonatomic, assign) BOOL switchedToVGA;
+@property (nonatomic, assign) NSInteger frameCounter;
+@property (nonatomic, assign) CGFloat savedBrightness;
 @property (nonatomic, assign) int lastStatusLogged;
 @end
 
@@ -34,8 +35,8 @@
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor blackColor];
     self.cameraQueue = dispatch_queue_create("com.live3d.autocalib.camera", DISPATCH_QUEUE_SERIAL);
-    self.ciContext = [CIContext contextWithOptions:nil];
     self.lastStatusLogged = -999;
+    self.savedBrightness = [UIScreen mainScreen].brightness;
 
     // Fullscreen container where MS3DApi's AutoAdjustInit: attaches iOSMetalView
     self.patternContainer = [[UIView alloc] initWithFrame:self.view.bounds];
@@ -121,6 +122,8 @@
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [self stopCamera];
+    [UIScreen mainScreen].brightness = self.savedBrightness;
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
     // Pause any MTKView attached by S3dapi's AutoAdjustInit: before dismissing
     for (UIView *sub in self.patternContainer.subviews) {
         if ([sub isKindOfClass:[MTKView class]]) {
@@ -161,7 +164,13 @@
 - (void)beginAutoCalibrationSession {
     self.isFinished = NO;
     self.isRunning = YES;
+    self.switchedToVGA = NO;
+    self.frameCounter = 0;
     self.lastStatusLogged = -999;
+
+    // Official AJAtViewController sets max brightness + disables idle timer for crisp mirror reflection!
+    [UIScreen mainScreen].brightness = 1.0;
+    [UIApplication sharedApplication].idleTimerDisabled = YES;
 
     // Clear any previous AutoAdjustInit subview before re-initializing
     for (UIView *sub in self.patternContainer.subviews) {
@@ -208,10 +217,29 @@
 - (void)startFrontCamera {
     dispatch_async(self.cameraQueue, ^{
         AVCaptureSession *session = [[AVCaptureSession alloc] init];
-        session.sessionPreset = AVCaptureSessionPresetHigh;
+        if ([session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
+            session.sessionPreset = AVCaptureSessionPreset1280x720;
+        } else {
+            session.sessionPreset = AVCaptureSessionPresetHigh;
+        }
         AVCaptureDevice *frontCam = [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
                                                                        mediaType:AVMediaTypeVideo
                                                                         position:AVCaptureDevicePositionFront];
+        if (frontCam && [frontCam lockForConfiguration:nil]) {
+            // Exact official AJAtViewController exposure: 30ms + minISO so mirror blocks aren't overexposed!
+            if ([frontCam isExposureModeSupported:AVCaptureExposureModeCustom]) {
+                CMTime dur = CMTimeMake(30, 1000);
+                CMTime minDur = frontCam.activeFormat.minExposureDuration;
+                CMTime maxDur = frontCam.activeFormat.maxExposureDuration;
+                if (CMTimeCompare(dur, minDur) < 0) dur = minDur;
+                if (CMTimeCompare(dur, maxDur) > 0) dur = maxDur;
+                [frontCam setExposureModeCustomWithDuration:dur
+                                                        ISO:frontCam.activeFormat.minISO
+                                          completionHandler:nil];
+            }
+            [frontCam unlockForConfiguration];
+        }
+
         NSError *err = nil;
         AVCaptureDeviceInput *input = frontCam ? [AVCaptureDeviceInput deviceInputWithDevice:frontCam error:&err] : nil;
         if (!input || ![session canAddInput:input]) {
@@ -235,6 +263,41 @@
     });
 }
 
+- (void)switchToVGAPreset {
+    AVCaptureSession *session = self.captureSession;
+    if (!session || self.switchedToVGA) return;
+    self.switchedToVGA = YES;
+    L3DDiagLog(@"AutoAdjust status=7 -> switching camera preset to 640x480 (startVga)");
+    if ([session canSetSessionPreset:AVCaptureSessionPreset640x480]) {
+        [session stopRunning];
+        session.sessionPreset = AVCaptureSessionPreset640x480;
+        [session startRunning];
+    }
+}
+
+- (nullable UIImage *)imageFromPixelBuffer:(CVImageBufferRef)pixelBuffer {
+    CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+    void *baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer);
+    size_t bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer);
+    size_t width = CVPixelBufferGetWidth(pixelBuffer);
+    size_t height = CVPixelBufferGetHeight(pixelBuffer);
+    if (!baseAddress || width < 32 || height < 32) {
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        return nil;
+    }
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+    CGContextRef context = CGBitmapContextCreate(baseAddress, width, height, 8, bytesPerRow, colorSpace,
+                                                 kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+    CGImageRef quartzImage = context ? CGBitmapContextCreateImage(context) : NULL;
+    if (context) CGContextRelease(context);
+    CGColorSpaceRelease(colorSpace);
+    CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+    if (!quartzImage) return nil;
+    UIImage *image = [UIImage imageWithCGImage:quartzImage];
+    CGImageRelease(quartzImage);
+    return image;
+}
+
 - (void)stopCamera {
     self.isRunning = NO;
     AVCaptureSession *session = self.captureSession;
@@ -251,25 +314,25 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
        fromConnection:(AVCaptureConnection *)connection {
     if (!self.isRunning || self.isFinished) return;
 
-    NSTimeInterval now = CACurrentMediaTime();
-    if (now - self.lastProcessTime < 0.12) return;
-    self.lastProcessTime = now;
+    // Exact official AJAtViewController cadence: process every 5th camera frame!
+    self.frameCounter += 1;
+    if ((self.frameCounter % 5) != 0) return;
 
     CVImageBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pixelBuffer) return;
 
-    CIImage *ciImage = [CIImage imageWithCVPixelBuffer:pixelBuffer];
-    CGImageRef cgImg = [self.ciContext createCGImage:ciImage fromRect:ciImage.extent];
-    if (!cgImg) return;
-    UIImage *uiImg = [UIImage imageWithCGImage:cgImg];
-    CGImageRelease(cgImg);
+    UIImage *uiImg = [self imageFromPixelBuffer:pixelBuffer];
+    if (!uiImg) return;
 
     int status = [[L3DEngine shared] autoAdjustProcessImage:uiImg];
     if (status != self.lastStatusLogged) {
         self.lastStatusLogged = status;
-        L3DDiagLog(@"AutoAdjustProcess status=%d", status);
+        L3DDiagLog(@"AutoAdjustProcess status=%d (frame=%ld, img=%.0fx%.0f)",
+                   status, (long)self.frameCounter, uiImg.size.width, uiImg.size.height);
     }
-    if (status == 104 || status == 1) {
+    if (status == 7) {
+        [self switchToVGAPreset];
+    } else if (status == 10 || status == 104 || status == 1) {
         self.isFinished = YES;
         [self stopCamera];
         [[L3DEngine shared] saveCalibration];
@@ -588,23 +651,25 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (step == 1) {
         [e beginManualAdjustStep:1];
         self.currentTexture = [self loadOfficialHandAdjustTexture];
-        self.guideLineV1.hidden = NO;
-        self.guideLineV2.hidden = NO;
-        self.guideLineH.hidden = YES;
-        self.prevBtn.hidden = YES;
-        self.nextBtn.hidden = NO;
-        self.saveBtn.hidden = YES;
-        self.hintLabel.text = @"第 1/3 步：拖动左侧滑杆，使方块内竖向明暗条纹与绿线平行";
-    } else if (step == 2) {
-        [e beginManualAdjustStep:2];
-        self.currentTexture = [self loadOfficialHandAdjustTexture];
+        // Step 1: align stripes with HORIZONTAL green line!
         self.guideLineV1.hidden = YES;
         self.guideLineV2.hidden = YES;
         self.guideLineH.hidden = NO;
+        self.prevBtn.hidden = YES;
+        self.nextBtn.hidden = NO;
+        self.saveBtn.hidden = YES;
+        self.hintLabel.text = @"第 1/3 步：拖动左侧滑杆，使方块内条纹与水平绿线对齐";
+    } else if (step == 2) {
+        [e beginManualAdjustStep:2];
+        self.currentTexture = [self loadOfficialHandAdjustTexture];
+        // Step 2: align stripes with VERTICAL green lines!
+        self.guideLineV1.hidden = NO;
+        self.guideLineV2.hidden = NO;
+        self.guideLineH.hidden = YES;
         self.prevBtn.hidden = NO;
         self.nextBtn.hidden = NO;
         self.saveBtn.hidden = YES;
-        self.hintLabel.text = @"第 2/3 步：微调左侧滑杆，使方块内条纹与水平绿线对齐均匀";
+        self.hintLabel.text = @"第 2/3 步：微调左侧滑杆，使方块内竖向明暗条纹与垂直绿线平行";
     } else {
         [e beginManualAdjustStep:0];
         self.currentTexture = self.giraffeTexture;

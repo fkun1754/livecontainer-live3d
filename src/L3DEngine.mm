@@ -2,6 +2,7 @@
 #import "L3DPathAndHooks.h"
 #import "S3DApiBridge.h"
 #import <AVFoundation/AVFoundation.h>
+#import <exception>
 
 NSNotificationName const L3DEngineStateDidChangeNotification = @"L3DEngineStateDidChangeNotification";
 
@@ -562,7 +563,17 @@ NSNotificationName const L3DEngineStateDidChangeNotification = @"L3DEngineStateD
     [self.renderLock lock];
     int ret = 0;
     if (self.api && [self.api respondsToSelector:@selector(AutoAdjustProcess:)]) {
-        ret = [self.api AutoAdjustProcess:cameraImage];
+        // S3dapi's AutomaticCalibration::findphone calls cv::Canny which can throw cv::Exception
+        // on dark/unaligned frames. Catch C++ exceptions so the app NEVER crashes with SIGABRT!
+        try {
+            ret = [self.api AutoAdjustProcess:cameraImage];
+        } catch (const std::exception &ex) {
+            L3DDiagLog(@"AutoAdjustProcess caught C++ exception: %s", ex.what());
+            ret = 0;
+        } catch (...) {
+            L3DDiagLog(@"AutoAdjustProcess caught unknown C++ exception");
+            ret = 0;
+        }
     }
     [self.renderLock unlock];
     return ret;

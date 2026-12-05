@@ -59,7 +59,7 @@ static std::atomic<int> gGLBgRaSupport{0}; // 0=untested, 1=BGRA supported, -1=R
 - (void)registerEAGLLayer:(CAEAGLLayer *)layer;
 - (nullable CAEAGLLayer *)bestVisibleEAGLLayerMatchingWidth:(int)w height:(int)h preferred:(nullable CAEAGLLayer *)preferred;
 - (AVPlayerItemVideoOutput *)attachOutputIfNeededForPlayer:(AVPlayer *)player;
-- (void)syncOverlayFrameForLayer:(CALayer *)ownerLayer;
+- (void)syncOverlayFrameForLayer:(CALayer *)ownerLayer createIfNeeded:(BOOL)create;
 - (void)renderPixelBuffer:(CVPixelBufferRef)pixelBuffer ontoOwnerLayer:(CALayer *)ownerLayer backend:(NSString *)backend;
 - (void)submitGLTexture:(id<MTLTexture>)tex ontoOwnerLayer:(CALayer *)ownerLayer;
 - (nullable id<MTLTexture>)reusableTextureForOwner:(CALayer *)owner width:(NSUInteger)w height:(NSUInteger)h format:(MTLPixelFormat)fmt;
@@ -256,8 +256,17 @@ static std::atomic<int> gGLBgRaSupport{0}; // 0=untested, 1=BGRA supported, -1=R
 
 - (CAMetalLayer *)overlayLayerForOwner:(CALayer *)ownerLayer createIfNeeded:(BOOL)create {
     if (!ownerLayer) return nil;
+    // CRITICAL: Never attach a 3D overlay to our own CAMetalLayer (prevents infinite CALayer recursion!)
+    if ([ownerLayer isKindOfClass:[CAMetalLayer class]] && L3DIsOwnMetalLayer((CAMetalLayer *)ownerLayer)) {
+        return nil;
+    }
     CAMetalLayer *overlay = objc_getAssociatedObject(ownerLayer, kL3DVideoOverlayKey);
     if (!overlay && create && self.device) {
+        if (![ownerLayer isKindOfClass:[AVPlayerLayer class]] &&
+            ![ownerLayer isKindOfClass:[AVSampleBufferDisplayLayer class]] &&
+            ![ownerLayer isKindOfClass:[CAEAGLLayer class]]) {
+            return nil;
+        }
         overlay = [CAMetalLayer layer];
         overlay.device = self.device;
         overlay.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -287,11 +296,14 @@ static std::atomic<int> gGLBgRaSupport{0}; // 0=untested, 1=BGRA supported, -1=R
 
 // MUST run on Main Thread! Updates overlay frame + caches exact screen rect & orientation
 // so our off-main-thread Metal render queue NEVER has to touch UIKit/CALayer!
-- (void)syncOverlayFrameForLayer:(CALayer *)ownerLayer {
+- (void)syncOverlayFrameForLayer:(CALayer *)ownerLayer createIfNeeded:(BOOL)create {
     if (!ownerLayer) return;
+    if ([ownerLayer isKindOfClass:[CAMetalLayer class]] && L3DIsOwnMetalLayer((CAMetalLayer *)ownerLayer)) {
+        return;
+    }
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self syncOverlayFrameForLayer:ownerLayer];
+            [self syncOverlayFrameForLayer:ownerLayer createIfNeeded:create];
         });
         return;
     }
@@ -313,7 +325,7 @@ static std::atomic<int> gGLBgRaSupport{0}; // 0=untested, 1=BGRA supported, -1=R
         return;
     }
 
-    CAMetalLayer *overlay = [self overlayLayerForOwner:ownerLayer createIfNeeded:YES];
+    CAMetalLayer *overlay = [self overlayLayerForOwner:ownerLayer createIfNeeded:create];
     if (!overlay) return;
 
     CGRect targetFrame = ownerLayer.bounds;
@@ -413,7 +425,7 @@ static std::atomic<int> gGLBgRaSupport{0}; // 0=untested, 1=BGRA supported, -1=R
     // Refresh overlay creation/geometry on main thread only when needed (first time or every 0.25s)
     if (!overlay || !cache.isVisible || (now - cache.lastSyncTime) > 0.25) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self syncOverlayFrameForLayer:ownerLayer];
+            [self syncOverlayFrameForLayer:ownerLayer createIfNeeded:YES];
             CAMetalLayer *ov = [self overlayLayerForOwner:ownerLayer createIfNeeded:NO];
             L3DOverlayGeometryCache *c = [self geometryCacheForOwner:ownerLayer];
             if (!ov || !c.isVisible || ![L3DEngine shared].isActive) {
@@ -444,7 +456,7 @@ static std::atomic<int> gGLBgRaSupport{0}; // 0=untested, 1=BGRA supported, -1=R
 
     // Ensure overlay geometry is synced on main thread
     if ([NSThread isMainThread]) {
-        [self syncOverlayFrameForLayer:ownerLayer];
+        [self syncOverlayFrameForLayer:ownerLayer createIfNeeded:YES];
     } else {
         CVPixelBufferRetain(pixelBuffer);
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -593,6 +605,30 @@ static std::atomic<int> gGLBgRaSupport{0}; // 0=untested, 1=BGRA supported, -1=R
 
 @end
 
+// MARK: - Unified CALayer layoutSublayers Hook (SAFE: never double-swizzles CALayer!)
+// CRITICAL FIX: AVPlayerLayer / AVSampleBufferDisplayLayer / CAEAGLLayer inherit layoutSublayers
+// directly from CALayer. Calling method_setImplementation on all 3 previously overwrote CALayer's
+// layoutSublayers 3 times and ran overlay creation on EVERY CALayer in the app (causing infinite
+// sublayer recursion inside CA::Layer::collect_layers_!).
+
+static IMP orig_caLayerLayoutSublayers = NULL;
+static void swizzled_caLayerLayoutSublayers(CALayer *self, SEL _cmd) {
+    ((void (*)(id, SEL))orig_caLayerLayoutSublayers)(self, _cmd);
+    if ([self isKindOfClass:[CAEAGLLayer class]]) {
+        if (self.bounds.size.width >= 80 && self.bounds.size.height >= 80) {
+            [[L3DVideoHookManager shared] registerEAGLLayer:(CAEAGLLayer *)self];
+        }
+        if ([L3DEngine shared].isActive) {
+            [[L3DVideoHookManager shared] syncOverlayFrameForLayer:self createIfNeeded:NO];
+        }
+    } else if ([self isKindOfClass:[AVPlayerLayer class]] ||
+               [self isKindOfClass:[AVSampleBufferDisplayLayer class]]) {
+        if ([L3DEngine shared].isActive) {
+            [[L3DVideoHookManager shared] syncOverlayFrameForLayer:self createIfNeeded:NO];
+        }
+    }
+}
+
 // MARK: - 1. AVPlayerLayer & AVPlayer Hooks
 
 static IMP orig_setPlayer = NULL;
@@ -600,14 +636,6 @@ static void swizzled_setPlayer(AVPlayerLayer *self, SEL _cmd, AVPlayer *player) 
     ((void (*)(id, SEL, AVPlayer *))orig_setPlayer)(self, _cmd, player);
     if (player) {
         [[L3DVideoHookManager shared] registerPlayerLayer:self];
-    }
-}
-
-static IMP orig_layoutSublayers = NULL;
-static void swizzled_layoutSublayers(AVPlayerLayer *self, SEL _cmd) {
-    ((void (*)(id, SEL))orig_layoutSublayers)(self, _cmd);
-    if ([L3DEngine shared].isActive) {
-        [[L3DVideoHookManager shared] syncOverlayFrameForLayer:self];
     }
 }
 
@@ -647,14 +675,6 @@ static void swizzled_enqueueSampleBuffer(AVSampleBufferDisplayLayer *self, SEL _
                 });
             });
         });
-    }
-}
-
-static IMP orig_sbdlLayoutSublayers = NULL;
-static void swizzled_sbdlLayoutSublayers(AVSampleBufferDisplayLayer *self, SEL _cmd) {
-    ((void (*)(id, SEL))orig_sbdlLayoutSublayers)(self, _cmd);
-    if ([L3DEngine shared].isActive) {
-        [[L3DVideoHookManager shared] syncOverlayFrameForLayer:self];
     }
 }
 
@@ -718,17 +738,6 @@ static BOOL swizzled_renderbufferStorage(EAGLContext *self, SEL _cmd, NSUInteger
         }
     }
     return ok;
-}
-
-static IMP orig_eaglLayoutSublayers = NULL;
-static void swizzled_eaglLayoutSublayers(CAEAGLLayer *self, SEL _cmd) {
-    ((void (*)(id, SEL))orig_eaglLayoutSublayers)(self, _cmd);
-    if (self.bounds.size.width >= 80 && self.bounds.size.height >= 80) {
-        [[L3DVideoHookManager shared] registerEAGLLayer:self];
-    }
-    if ([L3DEngine shared].isActive) {
-        [[L3DVideoHookManager shared] syncOverlayFrameForLayer:self];
-    }
 }
 
 static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
@@ -884,11 +893,13 @@ void L3DInstallVideoHooks(void) {
     dispatch_once(&onceToken, ^{
         [L3DVideoHookManager shared];
 
+        // Hook CALayer layoutSublayers ONCE cleanly (guards exact video layer classes, never recurses!)
+        Method mLayout = class_getInstanceMethod([CALayer class], @selector(layoutSublayers));
+        if (mLayout) orig_caLayerLayoutSublayers = method_setImplementation(mLayout, (IMP)swizzled_caLayerLayoutSublayers);
+
         Class plCls = [AVPlayerLayer class];
         Method m1 = class_getInstanceMethod(plCls, @selector(setPlayer:));
         if (m1) orig_setPlayer = method_setImplementation(m1, (IMP)swizzled_setPlayer);
-        Method m2 = class_getInstanceMethod(plCls, @selector(layoutSublayers));
-        if (m2) orig_layoutSublayers = method_setImplementation(m2, (IMP)swizzled_layoutSublayers);
 
         Class pCls = [AVPlayer class];
         Method m3 = class_getInstanceMethod(pCls, @selector(replaceCurrentItemWithPlayerItem:));
@@ -897,8 +908,6 @@ void L3DInstallVideoHooks(void) {
         Class sbdlCls = [AVSampleBufferDisplayLayer class];
         Method m4 = class_getInstanceMethod(sbdlCls, @selector(enqueueSampleBuffer:));
         if (m4) orig_enqueueSampleBuffer = method_setImplementation(m4, (IMP)swizzled_enqueueSampleBuffer);
-        Method m5 = class_getInstanceMethod(sbdlCls, @selector(layoutSublayers));
-        if (m5) orig_sbdlLayoutSublayers = method_setImplementation(m5, (IMP)swizzled_sbdlLayoutSublayers);
         Method m5b = class_getInstanceMethod(sbdlCls, NSSelectorFromString(@"sampleBufferRenderer"));
         if (m5b) orig_sampleBufferRenderer = method_setImplementation(m5b, (IMP)swizzled_sampleBufferRenderer);
 
@@ -918,10 +927,6 @@ void L3DInstallVideoHooks(void) {
         Method m7c = class_getInstanceMethod(eaglCls, @selector(presentRenderbuffer:afterMinimumDuration:));
         if (m7c) orig_presentRenderbufferAfterMin = method_setImplementation(m7c, (IMP)swizzled_presentRenderbufferAfterMin);
 
-        Class glLayerCls = [CAEAGLLayer class];
-        Method m8 = class_getInstanceMethod(glLayerCls, @selector(layoutSublayers));
-        if (m8) orig_eaglLayoutSublayers = method_setImplementation(m8, (IMP)swizzled_eaglLayoutSublayers);
-
-        L3DDiagLog(@"Installed Video hooks (AVPlayerLayer + SampleBuffer + OpenGL ES off-main-thread pipeline)");
+        L3DDiagLog(@"Installed Video hooks (safe single CALayer layoutSublayers + OpenGL ES off-main-thread pipeline)");
     });
 }
