@@ -149,7 +149,7 @@ NSNotificationName const L3DEngineStateDidChangeNotification = @"L3DEngineStateD
         [api setDepthDisCount:self.depthStrength];
     }
 
-    __weak typeof(self) weakSelf = self;
+    __weak L3DEngine *weakSelf = self;
     if ([api respondsToSelector:@selector(SetEyesStatusCallback:)]) {
         [api SetEyesStatusCallback:^(int status) {
             weakSelf.eyeTrackStatus = status;

@@ -18,7 +18,7 @@ static const void *kL3DVideoOutputKey = &kL3DVideoOutputKey;
 @property (nonatomic, assign) CVMetalTextureCacheRef textureCache;
 + (instancetype)shared;
 - (void)registerPlayerLayer:(AVPlayerLayer *)layer;
-- (void)attachOutputIfNeededForPlayer:(AVPlayer *)player;
+- (AVPlayerItemVideoOutput *)attachOutputIfNeededForPlayer:(AVPlayer *)player;
 - (void)syncOverlayFrameForLayer:(AVPlayerLayer *)layer;
 - (void)refreshActiveState;
 @end

@@ -356,7 +356,7 @@
             spc.prefersGrabberVisible = YES;
         }
     }
-    __weak typeof(self) weakSelf = self;
+    __weak L3DFloatingUI *weakSelf = self;
     sheet.onHidePillBlock = ^{
         weakSelf.pillHiddenByUser = YES;
         weakSelf.pillButton.hidden = YES;
