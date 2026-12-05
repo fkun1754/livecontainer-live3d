@@ -24,6 +24,8 @@ NSNotificationName const L3DEngineStateDidChangeNotification = @"L3DEngineStateD
 @property (nonatomic, assign) int lastInType;
 @property (nonatomic, assign) MTLPixelFormat lastPixelFormat;
 @property (nonatomic, assign) BOOL mixParamsValid;
+@property (nonatomic, assign) int cachedShortSide;
+@property (nonatomic, assign) int cachedLongSide;
 @end
 
 @implementation L3DEngine
@@ -226,10 +228,14 @@ NSNotificationName const L3DEngineStateDidChangeNotification = @"L3DEngineStateD
     int drawH = (int)drawable.texture.height;
     if (texW < 2 || texH < 2 || drawW < 2 || drawH < 2) return NO;
 
-    // Exact official V3DMTKView screen metrics (from nativeBounds!)
-    CGRect nb = [UIScreen mainScreen].nativeBounds;
-    int shortSide = (int)round(MIN(nb.size.width, nb.size.height));
-    int longSide  = (int)round(MAX(nb.size.width, nb.size.height));
+    // Cache physical screen native pixels once (thread-safe for off-main-thread Metal rendering!)
+    if (self.cachedShortSide < 2 || self.cachedLongSide < 2) {
+        CGRect nb = [UIScreen mainScreen].nativeBounds;
+        self.cachedShortSide = (int)round(MIN(nb.size.width, nb.size.height));
+        self.cachedLongSide  = (int)round(MAX(nb.size.width, nb.size.height));
+    }
+    int shortSide = self.cachedShortSide;
+    int longSide  = self.cachedLongSide;
 
     // Official orientation mapping (verified from V3DMTKView & MS3DApi::SetTextureMixParam):
     // orientation == 0 -> Landscape (screenDispW = longSide, screenDispH = shortSide)
@@ -276,6 +282,13 @@ NSNotificationName const L3DEngineStateDidChangeNotification = @"L3DEngineStateD
         if (!forCalibMode && [self.api respondsToSelector:@selector(handAdjust:)]) {
             [self.api handAdjust:0];
         }
+        // CRITICAL S3dapi FIX (verified from iOSMetal3D::setTextureData: @ 0xc91a8):
+        // iOSMetal3D::setTextureData: early-returns without updating ScreenWidth/ScreenHeight
+        // whenever self->_drawable ([self + 0x50]) is non-nil!
+        // Clearing drawable to nil BEFORE SetTextureMixParam guarantees ScreenWidth/ScreenHeight
+        // always update on portrait <-> landscape transitions (eliminating right-half striping!).
+        [self.api setDrawable:(id _Nonnull)nil renderPassDescriptor:(id _Nonnull)nil];
+
         // Official V3DMTKView::updateS3DParams:
         // flipX = 1, outTextureType = 0 (3D output!), displaywidth/Height = full physical screen!
         int mixRet = [self.api SetTextureMixParam:1
@@ -308,6 +321,9 @@ NSNotificationName const L3DEngineStateDidChangeNotification = @"L3DEngineStateD
                                     viewY:viewY
                                     viewW:viewW
                                     viewH:viewH];
+    // Immediately release drawable reference inside iOSMetal3D so CoreAnimation's 3-drawable pool
+    // is never starved and future SetTextureMixParam calls always take effect!
+    [self.api setDrawable:(id _Nonnull)nil renderPassDescriptor:(id _Nonnull)nil];
     if (res >= 0) {
         self.renderedFrameCount += 1;
         if (self.renderedFrameCount == 1 || self.renderedFrameCount == 60) {
@@ -431,6 +447,20 @@ NSNotificationName const L3DEngineStateDidChangeNotification = @"L3DEngineStateD
     }
     self.mixParamsValid = NO;
     [self.renderLock unlock];
+}
+
+- (nullable id<MTLTexture>)createHandAdjustTextureWithPath:(NSString *)imagePath device:(id<MTLDevice>)device {
+    if (!imagePath.length) return nil;
+    if (!device) device = MTLCreateSystemDefaultDevice();
+    [self ensureInitializedWithDevice:device];
+    [self.renderLock lock];
+    id<MTLTexture> tex = nil;
+    if (self.api && [self.api respondsToSelector:@selector(setHandADImagePath:mtkDevice:)]) {
+        tex = [self.api setHandADImagePath:imagePath mtkDevice:device];
+    }
+    self.mixParamsValid = NO;
+    [self.renderLock unlock];
+    return tex;
 }
 
 - (double)userRotate {

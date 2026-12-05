@@ -9,8 +9,11 @@
 #import <OpenGLES/EAGL.h>
 #import <OpenGLES/EAGLDrawable.h>
 #import <OpenGLES/ES2/gl.h>
+#import <OpenGLES/ES2/glext.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
+#import <atomic>
+#import <cstring>
 #import <objc/runtime.h>
 #import <vector>
 
@@ -21,23 +24,45 @@ static const void *kL3DConvTextureKey = &kL3DConvTextureKey;
 static const void *kL3DBusyFlagKey = &kL3DBusyFlagKey;
 static const void *kL3DRendererOwnerLayerKey = &kL3DRendererOwnerLayerKey;
 static const void *kL3DReadFBOKey = &kL3DReadFBOKey;
-static __weak CAEAGLLayer *gLastActiveEAGLLayer = nil;
+static const void *kL3DGeometryCacheKey = &kL3DGeometryCacheKey;
+
+static std::atomic<bool> gGLInFlight{false};
+static std::atomic<double> gLastGLCaptureTime{0.0};
+static std::atomic<int> gGLBgRaSupport{0}; // 0=untested, 1=BGRA supported, -1=RGBA fallback
+
+@interface L3DOverlayGeometryCache : NSObject
+@property (nonatomic, assign) CGRect ownerBounds;
+@property (nonatomic, assign) CGRect rectPx;
+@property (nonatomic, assign) BOOL isLandscape;
+@property (nonatomic, assign) BOOL isVisible;
+@property (nonatomic, assign) CFTimeInterval lastSyncTime;
+@end
+
+@implementation L3DOverlayGeometryCache
+@end
 
 @interface L3DVideoHookManager : NSObject
 @property (nonatomic, strong) NSHashTable<AVPlayerLayer *> *playerLayers;
 @property (nonatomic, strong) NSHashTable<CALayer *> *allOverlayOwners;
+@property (nonatomic, strong) NSHashTable<CAEAGLLayer *> *trackedEAGLLayers;
+@property (nonatomic, strong) NSLock *layerTableLock;
+@property (nonatomic, strong) dispatch_queue_t renderQueue;
 @property (nonatomic, strong, nullable) CADisplayLink *displayLink;
 @property (nonatomic, strong, nullable) id<MTLDevice> device;
 @property (nonatomic, strong, nullable) id<MTLCommandQueue> convQueue;
 @property (nonatomic, strong, nullable) CIContext *ciContext;
 @property (nonatomic, assign) CVMetalTextureCacheRef textureCache;
 @property (nonatomic, assign) CGColorSpaceRef srgbSpace;
+@property (nonatomic, assign) CGFloat cachedNativeScale;
 + (instancetype)shared;
 - (void)registerPlayerLayer:(AVPlayerLayer *)layer;
+- (void)registerEAGLLayer:(CAEAGLLayer *)layer;
+- (nullable CAEAGLLayer *)bestVisibleEAGLLayerMatchingWidth:(int)w height:(int)h preferred:(nullable CAEAGLLayer *)preferred;
 - (AVPlayerItemVideoOutput *)attachOutputIfNeededForPlayer:(AVPlayer *)player;
 - (void)syncOverlayFrameForLayer:(CALayer *)ownerLayer;
 - (void)renderPixelBuffer:(CVPixelBufferRef)pixelBuffer ontoOwnerLayer:(CALayer *)ownerLayer backend:(NSString *)backend;
-- (void)renderGLRGBA:(const uint8_t *)rgba width:(int)w height:(int)h ontoOwnerLayer:(CALayer *)ownerLayer;
+- (void)submitGLTexture:(id<MTLTexture>)tex ontoOwnerLayer:(CALayer *)ownerLayer;
+- (nullable id<MTLTexture>)reusableTextureForOwner:(CALayer *)owner width:(NSUInteger)w height:(NSUInteger)h format:(MTLPixelFormat)fmt;
 - (void)scanAllWindowsForVideoLayers;
 - (void)refreshActiveState;
 @end
@@ -58,8 +83,14 @@ static __weak CAEAGLLayer *gLastActiveEAGLLayer = nil;
     if (self) {
         _playerLayers = [NSHashTable weakObjectsHashTable];
         _allOverlayOwners = [NSHashTable weakObjectsHashTable];
+        _trackedEAGLLayers = [NSHashTable weakObjectsHashTable];
+        _layerTableLock = [[NSLock alloc] init];
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        _renderQueue = dispatch_queue_create("com.live3d.metal.render", attr);
         _device = MTLCreateSystemDefaultDevice();
         _srgbSpace = CGColorSpaceCreateDeviceRGB();
+        _cachedNativeScale = [UIScreen mainScreen].nativeScale;
+        if (_cachedNativeScale < 1.0) _cachedNativeScale = 3.0;
         if (_device) {
             _convQueue = [_device newCommandQueue];
             _ciContext = [CIContext contextWithMTLDevice:_device options:@{
@@ -98,6 +129,52 @@ static __weak CAEAGLLayer *gLastActiveEAGLLayer = nil;
     });
 }
 
+- (void)registerEAGLLayer:(CAEAGLLayer *)layer {
+    if (!layer) return;
+    [self.layerTableLock lock];
+    [self.trackedEAGLLayers addObject:layer];
+    [self.layerTableLock unlock];
+}
+
+// Match an OpenGL renderbuffer (w x h) to the actual visible CAEAGLLayer that owns it!
+// This completely prevents hidden/background/mini players (e.g. 1184x666) from colliding
+// with the active fullscreen video player (e.g. 2080x1170) and thrashing SetTextureMixParam!
+- (nullable CAEAGLLayer *)bestVisibleEAGLLayerMatchingWidth:(int)w height:(int)h preferred:(nullable CAEAGLLayer *)preferred {
+    CGFloat scale = self.cachedNativeScale;
+
+    auto layerMatchesSize = ^BOOL(CAEAGLLayer *lay) {
+        if (!lay || lay.hidden || !lay.superlayer) return NO;
+        CGRect b = lay.bounds;
+        if (b.size.width < 80 || b.size.height < 80) return NO;
+        CGFloat lScale = lay.contentsScale > 0.5 ? lay.contentsScale : scale;
+        int ew = (int)round(b.size.width * lScale);
+        int eh = (int)round(b.size.height * lScale);
+        return (abs(ew - w) <= 24 && abs(eh - h) <= 24);
+    };
+
+    if (preferred && layerMatchesSize(preferred)) {
+        return preferred;
+    }
+
+    NSArray<CAEAGLLayer *> *snapshot = nil;
+    [self.layerTableLock lock];
+    snapshot = self.trackedEAGLLayers.allObjects;
+    [self.layerTableLock unlock];
+
+    CAEAGLLayer *best = nil;
+    CGFloat bestArea = 0;
+    for (CAEAGLLayer *lay in snapshot) {
+        if (layerMatchesSize(lay)) {
+            CGFloat area = lay.bounds.size.width * lay.bounds.size.height;
+            if (area > bestArea) {
+                bestArea = area;
+                best = lay;
+            }
+        }
+    }
+    return best;
+}
+
 - (void)scanSublayersRecursively:(CALayer *)layer depth:(int)depth summary:(NSMutableArray<NSString *> *)summary {
     if (!layer || depth > 25) return;
     NSString *clsName = NSStringFromClass(layer.class);
@@ -121,8 +198,8 @@ static __weak CAEAGLLayer *gLastActiveEAGLLayer = nil;
             [self attachOutputIfNeededForPlayer:pl.player];
         }
     } else if ([layer isKindOfClass:[CAEAGLLayer class]]) {
-        if (!layer.hidden && layer.bounds.size.width >= 80 && layer.bounds.size.height >= 80) {
-            gLastActiveEAGLLayer = (CAEAGLLayer *)layer;
+        if (layer.bounds.size.width >= 80 && layer.bounds.size.height >= 80) {
+            [self registerEAGLLayer:(CAEAGLLayer *)layer];
         }
     } else if ([layer isKindOfClass:[AVSampleBufferDisplayLayer class]]) {
         if (@available(iOS 17.0, *)) {
@@ -186,18 +263,57 @@ static __weak CAEAGLLayer *gLastActiveEAGLLayer = nil;
         overlay.pixelFormat = MTLPixelFormatBGRA8Unorm;
         overlay.framebufferOnly = NO;
         overlay.opaque = YES;
-        overlay.contentsScale = [UIScreen mainScreen].nativeScale;
+        overlay.allowsNextDrawableTimeout = YES;
+        overlay.contentsScale = self.cachedNativeScale;
         overlay.zPosition = 999.0;
         L3DMarkOwnMetalLayer(overlay);
         [ownerLayer addSublayer:overlay];
         objc_setAssociatedObject(ownerLayer, kL3DVideoOverlayKey, overlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [self.layerTableLock lock];
         [self.allOverlayOwners addObject:ownerLayer];
+        [self.layerTableLock unlock];
     }
     return overlay;
 }
 
+- (L3DOverlayGeometryCache *)geometryCacheForOwner:(CALayer *)ownerLayer {
+    L3DOverlayGeometryCache *cache = objc_getAssociatedObject(ownerLayer, kL3DGeometryCacheKey);
+    if (!cache) {
+        cache = [[L3DOverlayGeometryCache alloc] init];
+        objc_setAssociatedObject(ownerLayer, kL3DGeometryCacheKey, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return cache;
+}
+
+// MUST run on Main Thread! Updates overlay frame + caches exact screen rect & orientation
+// so our off-main-thread Metal render queue NEVER has to touch UIKit/CALayer!
 - (void)syncOverlayFrameForLayer:(CALayer *)ownerLayer {
-    CAMetalLayer *overlay = [self overlayLayerForOwner:ownerLayer createIfNeeded:NO];
+    if (!ownerLayer) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self syncOverlayFrameForLayer:ownerLayer];
+        });
+        return;
+    }
+
+    L3DOverlayGeometryCache *cache = [self geometryCacheForOwner:ownerLayer];
+    BOOL visible = (!ownerLayer.hidden && ownerLayer.superlayer != nil &&
+                    ownerLayer.bounds.size.width >= 80 && ownerLayer.bounds.size.height >= 80);
+    cache.isVisible = visible;
+    cache.lastSyncTime = CACurrentMediaTime();
+
+    if (!visible) {
+        CAMetalLayer *ov = [self overlayLayerForOwner:ownerLayer createIfNeeded:NO];
+        if (ov && !ov.hidden) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            ov.hidden = YES;
+            [CATransaction commit];
+        }
+        return;
+    }
+
+    CAMetalLayer *overlay = [self overlayLayerForOwner:ownerLayer createIfNeeded:YES];
     if (!overlay) return;
 
     CGRect targetFrame = ownerLayer.bounds;
@@ -207,17 +323,37 @@ static __weak CAEAGLLayer *gLastActiveEAGLLayer = nil;
             targetFrame = vr;
         }
     }
-    CGFloat scale = [UIScreen mainScreen].nativeScale;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    overlay.frame = targetFrame;
-    overlay.contentsScale = scale;
-    overlay.drawableSize = CGSizeMake(MAX(2.0, round(targetFrame.size.width * scale)),
-                                      MAX(2.0, round(targetFrame.size.height * scale)));
-    [CATransaction commit];
+
+    CGFloat scale = self.cachedNativeScale;
+    CGSize targetDrawableSize = CGSizeMake(MAX(2.0, round(targetFrame.size.width * scale)),
+                                           MAX(2.0, round(targetFrame.size.height * scale)));
+
+    BOOL needsLayerUpdate = (overlay.hidden ||
+                             !CGRectEqualToRect(overlay.frame, targetFrame) ||
+                             !CGSizeEqualToSize(overlay.drawableSize, targetDrawableSize));
+    if (needsLayerUpdate) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        overlay.hidden = NO;
+        overlay.frame = targetFrame;
+        overlay.contentsScale = scale;
+        overlay.drawableSize = targetDrawableSize;
+        [CATransaction commit];
+    }
+
+    CALayer *rootLayer = overlay;
+    while (rootLayer.superlayer) rootLayer = rootLayer.superlayer;
+    CGRect rectInRoot = [overlay convertRect:overlay.bounds toLayer:rootLayer];
+    cache.ownerBounds = ownerLayer.bounds;
+    cache.rectPx = CGRectMake(rectInRoot.origin.x * scale,
+                              rectInRoot.origin.y * scale,
+                              rectInRoot.size.width * scale,
+                              rectInRoot.size.height * scale);
+    cache.isLandscape = (rootLayer.bounds.size.width > rootLayer.bounds.size.height);
 }
 
-- (id<MTLTexture>)reusableTextureForOwner:(CALayer *)owner width:(NSUInteger)w height:(NSUInteger)h format:(MTLPixelFormat)fmt {
+- (nullable id<MTLTexture>)reusableTextureForOwner:(CALayer *)owner width:(NSUInteger)w height:(NSUInteger)h format:(MTLPixelFormat)fmt {
+    if (!owner || !self.device) return nil;
     id<MTLTexture> tex = objc_getAssociatedObject(owner, kL3DConvTextureKey);
     if (tex && tex.width == w && tex.height == h && tex.pixelFormat == fmt) {
         return tex;
@@ -235,51 +371,81 @@ static __weak CAEAGLLayer *gLastActiveEAGLLayer = nil;
     return tex;
 }
 
-- (void)presentInputTexture:(id<MTLTexture>)inputTex ontoOwnerLayer:(CALayer *)ownerLayer backend:(NSString *)backend {
-    if (!inputTex || !ownerLayer || ![L3DEngine shared].isActive) return;
-    if (ownerLayer.hidden || !ownerLayer.superlayer || ownerLayer.bounds.size.width < 80 || ownerLayer.bounds.size.height < 80) {
-        CAMetalLayer *ov = [self overlayLayerForOwner:ownerLayer createIfNeeded:NO];
-        ov.hidden = YES;
-        return;
+// Runs OFF main thread on self.renderQueue so TFLite 2D->3D AI & Metal never freeze UI!
+- (void)renderInputTextureOnRenderQueue:(id<MTLTexture>)inputTex
+                                overlay:(CAMetalLayer *)overlay
+                                 rectPx:(CGRect)rectPx
+                            isLandscape:(BOOL)isLandscape
+                                backend:(NSString *)backend {
+    if (!inputTex || !overlay || ![L3DEngine shared].isActive) return;
+
+    @autoreleasepool {
+        id<CAMetalDrawable> drawable = [overlay nextDrawable];
+        if (!drawable || !drawable.texture) return;
+
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = drawable.texture;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        [[L3DEngine shared] renderTexture:inputTex
+                               toDrawable:drawable
+                     renderPassDescriptor:rpd
+                               viewRectPx:rectPx
+                              isLandscape:isLandscape
+                           overrideSource:[L3DEngine shared].sourceFormat
+                             forCalibMode:NO
+                                  backend:backend];
     }
-    CAMetalLayer *overlay = [self overlayLayerForOwner:ownerLayer createIfNeeded:YES];
-    if (!overlay) return;
-    overlay.hidden = NO;
-    [self syncOverlayFrameForLayer:ownerLayer];
-    id<CAMetalDrawable> drawable = [overlay nextDrawable];
-    if (!drawable || !drawable.texture) return;
-
-    // Exact official V3DMTKView screen-space rect & orientation calculation!
-    CALayer *rootLayer = overlay;
-    while (rootLayer.superlayer) rootLayer = rootLayer.superlayer;
-    CGFloat scale = [UIScreen mainScreen].nativeScale;
-    CGRect rectInRoot = [overlay convertRect:overlay.bounds toLayer:rootLayer];
-    CGRect rectPx = CGRectMake(rectInRoot.origin.x * scale,
-                               rectInRoot.origin.y * scale,
-                               rectInRoot.size.width * scale,
-                               rectInRoot.size.height * scale);
-    BOOL isLandscape = (rootLayer.bounds.size.width > rootLayer.bounds.size.height);
-
-    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-    rpd.colorAttachments[0].texture = drawable.texture;
-    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-
-    [[L3DEngine shared] renderTexture:inputTex
-                           toDrawable:drawable
-                 renderPassDescriptor:rpd
-                           viewRectPx:rectPx
-                          isLandscape:isLandscape
-                       overrideSource:[L3DEngine shared].sourceFormat
-                         forCalibMode:NO
-                              backend:backend];
 }
 
-// Converts ANY CVPixelBuffer (BGRA, NV12 420v/420f, P010 HDR) to a BGRA8Unorm MTLTexture on GPU and renders 3D!
+- (void)submitGLTexture:(id<MTLTexture>)tex ontoOwnerLayer:(CALayer *)ownerLayer {
+    if (!tex || !ownerLayer || ![L3DEngine shared].isActive) {
+        gGLInFlight.store(false);
+        return;
+    }
+
+    CAMetalLayer *overlay = [self overlayLayerForOwner:ownerLayer createIfNeeded:NO];
+    L3DOverlayGeometryCache *cache = [self geometryCacheForOwner:ownerLayer];
+    CFTimeInterval now = CACurrentMediaTime();
+
+    // Refresh overlay creation/geometry on main thread only when needed (first time or every 0.25s)
+    if (!overlay || !cache.isVisible || (now - cache.lastSyncTime) > 0.25) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self syncOverlayFrameForLayer:ownerLayer];
+            CAMetalLayer *ov = [self overlayLayerForOwner:ownerLayer createIfNeeded:NO];
+            L3DOverlayGeometryCache *c = [self geometryCacheForOwner:ownerLayer];
+            if (!ov || !c.isVisible || ![L3DEngine shared].isActive) {
+                gGLInFlight.store(false);
+                return;
+            }
+            CGRect rPx = c.rectPx;
+            BOOL isLand = c.isLandscape;
+            dispatch_async(self.renderQueue, ^{
+                [self renderInputTextureOnRenderQueue:tex overlay:ov rectPx:rPx isLandscape:isLand backend:@"OpenGL"];
+                gGLInFlight.store(false);
+            });
+        });
+        return;
+    }
+
+    CGRect rPx = cache.rectPx;
+    BOOL isLand = cache.isLandscape;
+    dispatch_async(self.renderQueue, ^{
+        [self renderInputTextureOnRenderQueue:tex overlay:overlay rectPx:rPx isLandscape:isLand backend:@"OpenGL"];
+        gGLInFlight.store(false);
+    });
+}
+
+// Converts ANY CVPixelBuffer (BGRA, NV12 420v/420f, P010 HDR) to a BGRA8Unorm MTLTexture on GPU and renders 3D off main thread!
 - (void)renderPixelBuffer:(CVPixelBufferRef)pixelBuffer ontoOwnerLayer:(CALayer *)ownerLayer backend:(NSString *)backend {
     if (!pixelBuffer || !ownerLayer || !self.device || ![L3DEngine shared].isActive) return;
-    if (![NSThread isMainThread]) {
+
+    // Ensure overlay geometry is synced on main thread
+    if ([NSThread isMainThread]) {
+        [self syncOverlayFrameForLayer:ownerLayer];
+    } else {
         CVPixelBufferRetain(pixelBuffer);
         dispatch_async(dispatch_get_main_queue(), ^{
             [self renderPixelBuffer:pixelBuffer ontoOwnerLayer:ownerLayer backend:backend];
@@ -288,89 +454,71 @@ static __weak CAEAGLLayer *gLastActiveEAGLLayer = nil;
         return;
     }
 
-    size_t w = CVPixelBufferGetWidth(pixelBuffer);
-    size_t h = CVPixelBufferGetHeight(pixelBuffer);
-    if (w < 16 || h < 16) return;
+    CAMetalLayer *overlay = [self overlayLayerForOwner:ownerLayer createIfNeeded:NO];
+    L3DOverlayGeometryCache *cache = [self geometryCacheForOwner:ownerLayer];
+    if (!overlay || !cache.isVisible) return;
 
-    OSType pixFmt = CVPixelBufferGetPixelFormatType(pixelBuffer);
-    id<MTLTexture> inputTex = nil;
-    CVMetalTextureRef cvTex = NULL;
+    CGRect rectPx = cache.rectPx;
+    BOOL isLandscape = cache.isLandscape;
 
-    if (pixFmt == kCVPixelFormatType_32BGRA && self.textureCache) {
-        CVReturn st = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault,
-                                                                self.textureCache,
-                                                                pixelBuffer,
-                                                                NULL,
-                                                                MTLPixelFormatBGRA8Unorm,
-                                                                w, h, 0,
-                                                                &cvTex);
-        if (st == kCVReturnSuccess && cvTex) {
-            inputTex = CVMetalTextureGetTexture(cvTex);
+    CVPixelBufferRetain(pixelBuffer);
+    dispatch_async(self.renderQueue, ^{
+        @autoreleasepool {
+            size_t w = CVPixelBufferGetWidth(pixelBuffer);
+            size_t h = CVPixelBufferGetHeight(pixelBuffer);
+            if (w >= 16 && h >= 16 && [L3DEngine shared].isActive) {
+                OSType pixFmt = CVPixelBufferGetPixelFormatType(pixelBuffer);
+                id<MTLTexture> inputTex = nil;
+                CVMetalTextureRef cvTex = NULL;
+
+                if (pixFmt == kCVPixelFormatType_32BGRA && self.textureCache) {
+                    CVReturn st = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault,
+                                                                            self.textureCache,
+                                                                            pixelBuffer,
+                                                                            NULL,
+                                                                            MTLPixelFormatBGRA8Unorm,
+                                                                            w, h, 0,
+                                                                            &cvTex);
+                    if (st == kCVReturnSuccess && cvTex) {
+                        inputTex = CVMetalTextureGetTexture(cvTex);
+                    }
+                }
+
+                if (!inputTex && self.ciContext && self.convQueue) {
+                    id<MTLTexture> dstTex = [self reusableTextureForOwner:ownerLayer width:w height:h format:MTLPixelFormatBGRA8Unorm];
+                    if (dstTex) {
+                        CIImage *ci = [CIImage imageWithCVPixelBuffer:pixelBuffer];
+                        CGAffineTransform flip = CGAffineTransformMakeScale(1.0, -1.0);
+                        flip = CGAffineTransformTranslate(flip, 0.0, -(CGFloat)h);
+                        ci = [ci imageByApplyingTransform:flip];
+
+                        id<MTLCommandBuffer> cb = [self.convQueue commandBuffer];
+                        [self.ciContext render:ci
+                                  toMTLTexture:dstTex
+                                 commandBuffer:cb
+                                        bounds:CGRectMake(0, 0, (CGFloat)w, (CGFloat)h)
+                                    colorSpace:self.srgbSpace];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        inputTex = dstTex;
+                    }
+                }
+
+                if (inputTex) {
+                    [self renderInputTextureOnRenderQueue:inputTex
+                                                  overlay:overlay
+                                                   rectPx:rectPx
+                                              isLandscape:isLandscape
+                                                  backend:backend];
+                }
+
+                if (cvTex) {
+                    CFRelease(cvTex);
+                }
+            }
+            CVPixelBufferRelease(pixelBuffer);
         }
-    }
-
-    if (!inputTex && self.ciContext && self.convQueue) {
-        id<MTLTexture> dstTex = [self reusableTextureForOwner:ownerLayer width:w height:h format:MTLPixelFormatBGRA8Unorm];
-        if (dstTex) {
-            CIImage *ci = [CIImage imageWithCVPixelBuffer:pixelBuffer];
-            CGAffineTransform flip = CGAffineTransformMakeScale(1.0, -1.0);
-            flip = CGAffineTransformTranslate(flip, 0.0, -(CGFloat)h);
-            ci = [ci imageByApplyingTransform:flip];
-
-            id<MTLCommandBuffer> cb = [self.convQueue commandBuffer];
-            [self.ciContext render:ci
-                      toMTLTexture:dstTex
-                     commandBuffer:cb
-                            bounds:CGRectMake(0, 0, (CGFloat)w, (CGFloat)h)
-                        colorSpace:self.srgbSpace];
-            [cb commit];
-            [cb waitUntilCompleted];
-            inputTex = dstTex;
-        }
-    }
-
-    if (inputTex) {
-        [self presentInputTexture:inputTex ontoOwnerLayer:ownerLayer backend:backend];
-    }
-
-    if (cvTex) {
-        CFRelease(cvTex);
-    }
-}
-
-- (void)renderGLRGBA:(const uint8_t *)rgba width:(int)w height:(int)h ontoOwnerLayer:(CALayer *)ownerLayer {
-    if (!rgba || w < 16 || h < 16 || !ownerLayer || !self.device || ![L3DEngine shared].isActive) return;
-
-    // CRITICAL COLOR FIX: Official V3DMTKView::setupVideo: uses MTLPixelFormatBGRA8Unorm (80)!
-    // Convert glReadPixels (bottom-up RGBA) -> top-down BGRA so S3dapi colors match 100%!
-    id<MTLTexture> tex = [self reusableTextureForOwner:ownerLayer width:(NSUInteger)w height:(NSUInteger)h format:MTLPixelFormatBGRA8Unorm];
-    if (!tex) return;
-
-    NSUInteger rowBytes = (NSUInteger)w * 4;
-    std::vector<uint8_t> bgra((size_t)rowBytes * (size_t)h);
-    for (int y = 0; y < h; y++) {
-        const uint8_t *srcRow = rgba + (size_t)(h - 1 - y) * rowBytes;
-        uint8_t *dstRow = bgra.data() + (size_t)y * rowBytes;
-        for (int x = 0; x < w; x++) {
-            size_t o = (size_t)x * 4;
-            dstRow[o + 0] = srcRow[o + 2]; // B
-            dstRow[o + 1] = srcRow[o + 1]; // G
-            dstRow[o + 2] = srcRow[o + 0]; // R
-            dstRow[o + 3] = 255;           // A
-        }
-    }
-    [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h)
-           mipmapLevel:0
-             withBytes:bgra.data()
-           bytesPerRow:rowBytes];
-
-    if ([NSThread isMainThread]) {
-        [self presentInputTexture:tex ontoOwnerLayer:ownerLayer backend:@"OpenGL"];
-    } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self presentInputTexture:tex ontoOwnerLayer:ownerLayer backend:@"OpenGL"];
-        });
-    }
+    });
 }
 
 - (void)refreshActiveState {
@@ -380,15 +528,25 @@ static __weak CAEAGLLayer *gLastActiveEAGLLayer = nil;
             [self scanAllWindowsForVideoLayers];
             if (!self.displayLink) {
                 self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
+                if (@available(iOS 15.0, *)) {
+                    self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(24, 60, 30);
+                }
                 [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
             }
             self.displayLink.paused = NO;
         } else {
             self.displayLink.paused = YES;
-            for (CALayer *owner in self.allOverlayOwners.allObjects) {
+            NSArray<CALayer *> *owners = nil;
+            [self.layerTableLock lock];
+            owners = self.allOverlayOwners.allObjects;
+            [self.layerTableLock unlock];
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            for (CALayer *owner in owners) {
                 CAMetalLayer *overlay = [self overlayLayerForOwner:owner createIfNeeded:NO];
                 overlay.hidden = YES;
             }
+            [CATransaction commit];
         }
     });
 }
@@ -414,10 +572,22 @@ static __weak CAEAGLLayer *gLastActiveEAGLLayer = nil;
             continue;
         }
 
+        if ([objc_getAssociatedObject(pl, kL3DBusyFlagKey) boolValue]) {
+            continue;
+        }
+        objc_setAssociatedObject(pl, kL3DBusyFlagKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         CVPixelBufferRef pixelBuffer = [output copyPixelBufferForItemTime:itemTime itemTimeForDisplay:NULL];
-        if (!pixelBuffer) continue;
+        if (!pixelBuffer) {
+            objc_setAssociatedObject(pl, kL3DBusyFlagKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            continue;
+        }
         [self renderPixelBuffer:pixelBuffer ontoOwnerLayer:pl backend:@"AVPlayer"];
         CVPixelBufferRelease(pixelBuffer);
+        dispatch_async(self.renderQueue, ^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                objc_setAssociatedObject(pl, kL3DBusyFlagKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            });
+        });
     }
 }
 
@@ -451,7 +621,7 @@ static void swizzled_replaceCurrentItem(AVPlayer *self, SEL _cmd, AVPlayerItem *
     }
 }
 
-// MARK: - 2. AVSampleBufferDisplayLayer Hook (LiLite / KSPlayer / mpv / VideoToolbox players!)
+// MARK: - 2. AVSampleBufferDisplayLayer Hook (KSPlayer / VideoToolbox players)
 
 static IMP orig_enqueueSampleBuffer = NULL;
 static void swizzled_enqueueSampleBuffer(AVSampleBufferDisplayLayer *self, SEL _cmd, CMSampleBufferRef sampleBuffer) {
@@ -461,7 +631,7 @@ static void swizzled_enqueueSampleBuffer(AVSampleBufferDisplayLayer *self, SEL _
     CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (imgBuf && CFGetTypeID(imgBuf) == CVPixelBufferGetTypeID()) {
         if ([objc_getAssociatedObject(self, kL3DBusyFlagKey) boolValue]) {
-            return; // drop frame instead of backing up or deadlocking
+            return;
         }
         objc_setAssociatedObject(self, kL3DBusyFlagKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         CVPixelBufferRef pb = (CVPixelBufferRef)imgBuf;
@@ -471,7 +641,11 @@ static void swizzled_enqueueSampleBuffer(AVSampleBufferDisplayLayer *self, SEL _
                                              ontoOwnerLayer:self
                                                     backend:@"SampleBuffer"];
             CVPixelBufferRelease(pb);
-            objc_setAssociatedObject(self, kL3DBusyFlagKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            dispatch_async([L3DVideoHookManager shared].renderQueue, ^{
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    objc_setAssociatedObject(self, kL3DBusyFlagKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                });
+            });
         });
     }
 }
@@ -484,7 +658,7 @@ static void swizzled_sbdlLayoutSublayers(AVSampleBufferDisplayLayer *self, SEL _
     }
 }
 
-// MARK: - 2b. AVSampleBufferVideoRenderer Hook (iOS 17+ / LiLite / SwiftUI VideoToolbox!)
+// MARK: - 2b. AVSampleBufferVideoRenderer Hook (iOS 17+ VideoToolbox)
 
 static IMP orig_sampleBufferRenderer = NULL;
 static id swizzled_sampleBufferRenderer(AVSampleBufferDisplayLayer *self, SEL _cmd) {
@@ -505,10 +679,6 @@ static void swizzled_rendererEnqueueSampleBuffer(id self, SEL _cmd, CMSampleBuff
 
     AVSampleBufferDisplayLayer *ownerLayer = objc_getAssociatedObject(self, kL3DRendererOwnerLayerKey);
     if (!ownerLayer) {
-        static int missingOwnerLogs = 0;
-        if (missingOwnerLogs++ < 3) {
-            L3DDiagLog(@"SampleBufferVideoRenderer enqueue called without ownerLayer; scanning windows...");
-        }
         [[L3DVideoHookManager shared] scanAllWindowsForVideoLayers];
         return;
     }
@@ -524,7 +694,11 @@ static void swizzled_rendererEnqueueSampleBuffer(id self, SEL _cmd, CMSampleBuff
                                          ontoOwnerLayer:ownerLayer
                                                 backend:@"SampleBufferRenderer"];
         CVPixelBufferRelease(pb);
-        objc_setAssociatedObject(ownerLayer, kL3DBusyFlagKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        dispatch_async([L3DVideoHookManager shared].renderQueue, ^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                objc_setAssociatedObject(ownerLayer, kL3DBusyFlagKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            });
+        });
     });
 }
 
@@ -536,9 +710,9 @@ static BOOL swizzled_renderbufferStorage(EAGLContext *self, SEL _cmd, NSUInteger
     if (ok && [(id)drawable isKindOfClass:[CAEAGLLayer class]]) {
         CAEAGLLayer *glLayer = (CAEAGLLayer *)drawable;
         objc_setAssociatedObject(self, kL3DEAGLLayerKey, glLayer, OBJC_ASSOCIATION_ASSIGN);
-        gLastActiveEAGLLayer = glLayer;
+        [[L3DVideoHookManager shared] registerEAGLLayer:glLayer];
         static int storageLogs = 0;
-        if (storageLogs++ < 5) {
+        if (storageLogs++ < 6) {
             L3DDiagLog(@"EAGL renderbufferStorage bound CAEAGLLayer(%.0fx%.0f) ctx=%p",
                        glLayer.bounds.size.width, glLayer.bounds.size.height, (__bridge void *)self);
         }
@@ -549,6 +723,9 @@ static BOOL swizzled_renderbufferStorage(EAGLContext *self, SEL _cmd, NSUInteger
 static IMP orig_eaglLayoutSublayers = NULL;
 static void swizzled_eaglLayoutSublayers(CAEAGLLayer *self, SEL _cmd) {
     ((void (*)(id, SEL))orig_eaglLayoutSublayers)(self, _cmd);
+    if (self.bounds.size.width >= 80 && self.bounds.size.height >= 80) {
+        [[L3DVideoHookManager shared] registerEAGLLayer:self];
+    }
     if ([L3DEngine shared].isActive) {
         [[L3DVideoHookManager shared] syncOverlayFrameForLayer:self];
     }
@@ -557,15 +734,14 @@ static void swizzled_eaglLayoutSublayers(CAEAGLLayer *self, SEL _cmd) {
 static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
     if (![L3DEngine shared].isActive) return;
 
-    CAEAGLLayer *glLayer = objc_getAssociatedObject(ctx, kL3DEAGLLayerKey);
-    if (!glLayer) {
-        glLayer = gLastActiveEAGLLayer;
+    // 1. Atomic drop guard & 30fps cap BEFORE touching OpenGL state -> ZERO stalls, ZERO frame buildup!
+    double now = CACurrentMediaTime();
+    double prev = gLastGLCaptureTime.load(std::memory_order_relaxed);
+    if ((now - prev) < (1.0 / 30.0)) {
+        return;
     }
-    if (!glLayer) {
-        static int noLayerLogs = 0;
-        if (noLayerLogs++ < 3) {
-            L3DDiagLog(@"EAGL presentRenderbuffer: no CAEAGLLayer yet (ctx=%p)", (__bridge void *)ctx);
-        }
+    bool expected = false;
+    if (!gGLInFlight.compare_exchange_strong(expected, true)) {
         return;
     }
 
@@ -574,18 +750,28 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
     glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &w);
     glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &h);
 
-    static int presLogs = 0;
-    if (presLogs++ < 5) {
-        L3DDiagLog(@"EAGL presentRenderbuffer: rb=%d size=%dx%d layer=(%.0fx%.0f) ctx=%p",
-                   rbId, w, h, glLayer.bounds.size.width, glLayer.bounds.size.height, (__bridge void *)ctx);
-    }
-
     if (rbId == 0 || w < 120 || h < 120 || w > 4096 || h > 4096) {
+        gGLInFlight.store(false);
         return;
     }
 
-    // Bind a dedicated readback FBO attached to the exact presented color renderbuffer
-    // so glReadPixels ALWAYS reads the real displayed video frame without touching mpv's FBO!
+    // 2. Match (w, h) to the exact visible CAEAGLLayer!
+    // Rejects mismatched background/mini-player renderbuffers so two contexts NEVER fight over one overlay!
+    CAEAGLLayer *preferred = objc_getAssociatedObject(ctx, kL3DEAGLLayerKey);
+    CAEAGLLayer *glLayer = [[L3DVideoHookManager shared] bestVisibleEAGLLayerMatchingWidth:w height:h preferred:preferred];
+    if (!glLayer) {
+        gGLInFlight.store(false);
+        return;
+    }
+
+    gLastGLCaptureTime.store(now, std::memory_order_relaxed);
+
+    static int presLogs = 0;
+    if (presLogs++ < 5) {
+        L3DDiagLog(@"EAGL matched renderbuffer: rb=%d size=%dx%d layer=(%.0fx%.0f) ctx=%p",
+                   rbId, w, h, glLayer.bounds.size.width, glLayer.bounds.size.height, (__bridge void *)ctx);
+    }
+
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFBO);
     NSNumber *fboNum = objc_getAssociatedObject(ctx, kL3DReadFBOKey);
     GLuint readFBO = fboNum ? (GLuint)fboNum.unsignedIntValue : 0;
@@ -596,17 +782,83 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
     glBindFramebuffer(GL_FRAMEBUFFER, readFBO);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, (GLuint)rbId);
 
+    id<MTLTexture> uploadTex = nil;
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
-        static std::vector<uint8_t> glBuf;
-        glBuf.resize((size_t)w * (size_t)h * 4);
+        size_t rowBytes = (size_t)w * 4;
+        size_t totalBytes = rowBytes * (size_t)h;
+        static std::vector<uint8_t> rawBuf;
+        static std::vector<uint8_t> flipBuf;
+        if (rawBuf.size() < totalBytes) rawBuf.resize(totalBytes);
+        if (flipBuf.size() < totalBytes) flipBuf.resize(totalBytes);
+
         glPixelStorei(GL_PACK_ALIGNMENT, 4);
-        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, glBuf.data());
-        [[L3DVideoHookManager shared] renderGLRGBA:glBuf.data() width:w height:h ontoOwnerLayer:glLayer];
-    } else if (presLogs <= 6) {
-        L3DDiagLog(@"EAGL readFBO incomplete status=0x%x", glCheckFramebufferStatus(GL_FRAMEBUFFER));
+
+        // Fast path: native iOS GL_BGRA_EXT (0x80E1) avoids per-pixel CPU channel swapping!
+        int bgraMode = gGLBgRaSupport.load(std::memory_order_relaxed);
+        BOOL readIsBGRA = NO;
+        if (bgraMode >= 0) {
+            while (glGetError() != GL_NO_ERROR) {}
+            glReadPixels(0, 0, w, h, GL_BGRA_EXT, GL_UNSIGNED_BYTE, rawBuf.data());
+            if (bgraMode == 0) {
+                GLenum err = glGetError();
+                if (err == GL_NO_ERROR) {
+                    gGLBgRaSupport.store(1);
+                    readIsBGRA = YES;
+                    L3DDiagLog(@"EAGL fast path enabled: GL_BGRA_EXT");
+                } else {
+                    gGLBgRaSupport.store(-1);
+                    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rawBuf.data());
+                    readIsBGRA = NO;
+                    L3DDiagLog(@"EAGL fallback to GL_RGBA (err=0x%x)", err);
+                }
+            } else {
+                readIsBGRA = YES;
+            }
+        } else {
+            glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rawBuf.data());
+            readIsBGRA = NO;
+        }
+
+        // Fast vertical flip (memcpy rows for BGRA, or swap R/B for fallback RGBA)
+        if (readIsBGRA) {
+            for (int y = 0; y < h; y++) {
+                const uint8_t *srcRow = rawBuf.data() + (size_t)(h - 1 - y) * rowBytes;
+                uint8_t *dstRow = flipBuf.data() + (size_t)y * rowBytes;
+                std::memcpy(dstRow, srcRow, rowBytes);
+            }
+        } else {
+            for (int y = 0; y < h; y++) {
+                const uint8_t *srcRow = rawBuf.data() + (size_t)(h - 1 - y) * rowBytes;
+                uint8_t *dstRow = flipBuf.data() + (size_t)y * rowBytes;
+                for (int x = 0; x < w; x++) {
+                    size_t o = (size_t)x * 4;
+                    dstRow[o + 0] = srcRow[o + 2];
+                    dstRow[o + 1] = srcRow[o + 1];
+                    dstRow[o + 2] = srcRow[o + 0];
+                    dstRow[o + 3] = 255;
+                }
+            }
+        }
+
+        uploadTex = [[L3DVideoHookManager shared] reusableTextureForOwner:glLayer
+                                                                    width:(NSUInteger)w
+                                                                   height:(NSUInteger)h
+                                                                   format:MTLPixelFormatBGRA8Unorm];
+        if (uploadTex) {
+            [uploadTex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h)
+                         mipmapLevel:0
+                           withBytes:flipBuf.data()
+                         bytesPerRow:rowBytes];
+        }
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFBO);
+
+    if (uploadTex) {
+        [[L3DVideoHookManager shared] submitGLTexture:uploadTex ontoOwnerLayer:glLayer];
+    } else {
+        gGLInFlight.store(false);
+    }
 }
 
 static IMP orig_presentRenderbuffer = NULL;
@@ -630,10 +882,8 @@ static BOOL swizzled_presentRenderbufferAfterMin(EAGLContext *self, SEL _cmd, NS
 void L3DInstallVideoHooks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        // CRITICAL: Instantiate manager immediately so L3DEngineStateDidChangeNotification is observed!
         [L3DVideoHookManager shared];
 
-        // 1. AVPlayerLayer & AVPlayer
         Class plCls = [AVPlayerLayer class];
         Method m1 = class_getInstanceMethod(plCls, @selector(setPlayer:));
         if (m1) orig_setPlayer = method_setImplementation(m1, (IMP)swizzled_setPlayer);
@@ -644,7 +894,6 @@ void L3DInstallVideoHooks(void) {
         Method m3 = class_getInstanceMethod(pCls, @selector(replaceCurrentItemWithPlayerItem:));
         if (m3) orig_replaceCurrentItem = method_setImplementation(m3, (IMP)swizzled_replaceCurrentItem);
 
-        // 2. AVSampleBufferDisplayLayer + iOS 17+ AVSampleBufferVideoRenderer
         Class sbdlCls = [AVSampleBufferDisplayLayer class];
         Method m4 = class_getInstanceMethod(sbdlCls, @selector(enqueueSampleBuffer:));
         if (m4) orig_enqueueSampleBuffer = method_setImplementation(m4, (IMP)swizzled_enqueueSampleBuffer);
@@ -659,7 +908,6 @@ void L3DInstallVideoHooks(void) {
             if (m5c) orig_rendererEnqueueSampleBuffer = method_setImplementation(m5c, (IMP)swizzled_rendererEnqueueSampleBuffer);
         }
 
-        // 3. EAGLContext + CAEAGLLayer (OpenGL ES — LiLite libmpv / IJKPlayer / 皮皮喵)
         Class eaglCls = [EAGLContext class];
         Method m6 = class_getInstanceMethod(eaglCls, @selector(renderbufferStorage:fromDrawable:));
         if (m6) orig_renderbufferStorage = method_setImplementation(m6, (IMP)swizzled_renderbufferStorage);
@@ -674,7 +922,6 @@ void L3DInstallVideoHooks(void) {
         Method m8 = class_getInstanceMethod(glLayerCls, @selector(layoutSublayers));
         if (m8) orig_eaglLayoutSublayers = method_setImplementation(m8, (IMP)swizzled_eaglLayoutSublayers);
 
-        L3DDiagLog(@"Installed Video hooks (AVPlayerLayer + AVSampleBufferDisplayLayer + AVSampleBufferVideoRenderer=%d + OpenGL ES)",
-                   (int)(sbvrCls != nil));
+        L3DDiagLog(@"Installed Video hooks (AVPlayerLayer + SampleBuffer + OpenGL ES off-main-thread pipeline)");
     });
 }

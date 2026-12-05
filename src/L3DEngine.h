@@ -67,6 +67,7 @@ extern NSNotificationName const L3DEngineStateDidChangeNotification;
 
 // Official Manual Calibration (matching TDHandAdjustVCV2)
 - (void)beginManualAdjustStep:(int)step; // 1=step1 stripes, 2=step2 fine stripes, 0=step3/normal
+- (nullable id<MTLTexture>)createHandAdjustTextureWithPath:(NSString *)imagePath device:(id<MTLDevice>)device;
 - (double)userRotate;
 - (double)userRotateStep;
 - (void)setUserRotate:(double)val;

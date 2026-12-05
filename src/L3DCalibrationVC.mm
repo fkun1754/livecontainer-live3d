@@ -25,6 +25,7 @@
 @property (nonatomic, assign) BOOL isRunning;
 @property (nonatomic, assign) BOOL isFinished;
 @property (nonatomic, assign) NSTimeInterval lastProcessTime;
+@property (nonatomic, assign) int lastStatusLogged;
 @end
 
 @implementation L3DAutoCalibVC
@@ -34,6 +35,7 @@
     self.view.backgroundColor = [UIColor blackColor];
     self.cameraQueue = dispatch_queue_create("com.live3d.autocalib.camera", DISPATCH_QUEUE_SERIAL);
     self.ciContext = [CIContext contextWithOptions:nil];
+    self.lastStatusLogged = -999;
 
     // Fullscreen container where MS3DApi's AutoAdjustInit: attaches iOSMetalView
     self.patternContainer = [[UIView alloc] initWithFrame:self.view.bounds];
@@ -111,6 +113,7 @@
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    L3DEnsureAppDelegateWindowMethod();
     [L3DEngine shared].isCalibrating = YES;
     L3DSetForceLandscapeForCalibration(YES);
 }
@@ -118,6 +121,13 @@
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [self stopCamera];
+    // Pause any MTKView attached by S3dapi's AutoAdjustInit: before dismissing
+    for (UIView *sub in self.patternContainer.subviews) {
+        if ([sub isKindOfClass:[MTKView class]]) {
+            ((MTKView *)sub).paused = YES;
+        }
+        [sub removeFromSuperview];
+    }
     [L3DEngine shared].isCalibrating = NO;
     L3DSetForceLandscapeForCalibration(NO);
 }
@@ -128,6 +138,9 @@
 - (BOOL)prefersStatusBarHidden { return YES; }
 
 - (void)onStartAutoCalib {
+    // Ensure -window exists on UIApplicationDelegate before S3dapi's iOSMetalView draws!
+    L3DEnsureAppDelegateWindowMethod();
+
     AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
     if (auth == AVAuthorizationStatusNotDetermined) {
         [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
@@ -148,9 +161,20 @@
 - (void)beginAutoCalibrationSession {
     self.isFinished = NO;
     self.isRunning = YES;
+    self.lastStatusLogged = -999;
+
+    // Clear any previous AutoAdjustInit subview before re-initializing
+    for (UIView *sub in self.patternContainer.subviews) {
+        if ([sub isKindOfClass:[MTKView class]]) {
+            ((MTKView *)sub).paused = YES;
+        }
+        [sub removeFromSuperview];
+    }
 
     int initRet = [[L3DEngine shared] autoAdjustInitWithView:self.patternContainer];
     [self markAllMetalLayersUnder:self.patternContainer.layer];
+    L3DDiagLog(@"AutoAdjustInit returned %d (container=%.0fx%.0f)",
+               initRet, self.patternContainer.bounds.size.width, self.patternContainer.bounds.size.height);
 
     if (initRet < 0) {
         self.statusLabel.text = @"自动校准初始化失败，请确认资源完整或改用手动校准。";
@@ -241,6 +265,10 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     CGImageRelease(cgImg);
 
     int status = [[L3DEngine shared] autoAdjustProcessImage:uiImg];
+    if (status != self.lastStatusLogged) {
+        self.lastStatusLogged = status;
+        L3DDiagLog(@"AutoAdjustProcess status=%d", status);
+    }
     if (status == 104 || status == 1) {
         self.isFinished = YES;
         [self stopCamera];
@@ -271,21 +299,25 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 @end
 
 // ============================================================================
-// MARK: - 2. 1:1 Official Manual Calibration V2 (Landscape, Left Vertical Slider,
-//            Top Eye Distance mm, Green Guide Lines, Official 3D Giraffe adjust08.png)
+// MARK: - 2. 1:1 Official Manual Calibration V2 (TDHandAdjust2ViewV2 + TDHandAdjustVCV2)
+//   - Step 1: handAdjust:1 + setHandADImagePath:adjust08.png + 2 vertical green lines
+//             slider [-150..150], setUserRotate: initRotate + rate * rotateStep * 3.0
+//   - Step 2: handAdjust:2 + setHandADImagePath:adjust08.png + 1 horizontal green line
+//             slider [-150..150], setHandADCotFix: rate * getHandADCotFix
+//   - Step 3: handAdjust:0 + preview1.png (3D SBS Giraffe!) + no green lines
+//             slider [-150..150], setUserMove: initMove + rate * 0.03
 // ============================================================================
 
 @interface L3DManualCalibVC : UIViewController <MTKViewDelegate>
 @property (nonatomic, strong) MTKView *mtkView;
+@property (nonatomic, strong, nullable) id<MTLTexture> currentTexture;
 @property (nonatomic, strong, nullable) id<MTLTexture> giraffeTexture;
-@property (nonatomic, assign) NSInteger step; // 1 = Rotate + Vertical Lines, 2 = Cot + Horizontal Line, 3 = Move + Giraffe
+@property (nonatomic, assign) NSInteger step; // 1, 2, 3
 
-@property (nonatomic, assign) double baseRotate;
-@property (nonatomic, assign) double baseCot;
-@property (nonatomic, assign) double baseMove;
+@property (nonatomic, assign) double initLcdRotate;
+@property (nonatomic, assign) double initLcdMove;
 
-// Official V2 HUD (matches screen recording sheet2.jpg 1:1!)
-@property (nonatomic, strong) UIView *hudContainer; // rotated 90 deg automatically if host app forbids native landscape!
+@property (nonatomic, strong) UIView *hudContainer;
 @property (nonatomic, strong) UIButton *backBtn;
 @property (nonatomic, strong) UILabel *eyeDistLabel;
 @property (nonatomic, strong) UILabel *hintLabel;
@@ -320,7 +352,12 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     }
     [self.view addSubview:self.mtkView];
 
-    [[L3DEngine shared] ensureInitializedWithDevice:device];
+    L3DEngine *e = [L3DEngine shared];
+    [e ensureInitializedWithDevice:device];
+    // Official TDHandAdjustVCV2.viewDidLoad reads initial params BEFORE handAdjust:1 resets!
+    self.initLcdRotate = e.userRotate;
+    self.initLcdMove = e.userMove;
+
     [self loadGiraffeTexture];
     [self buildOfficialV2HUD];
     [self enterStep:1];
@@ -357,8 +394,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     id<MTLDevice> dev = self.mtkView.device;
     if (!dev) return;
 
-    // Official V2 Step 3 uses TDBundle.bundle/adjust08.png (3D Giraffe!)
-    for (NSString *fname in @[@"adjust08.png", @"newredblue.png"]) {
+    // Official TDHandAdjust2ViewV2 Step 3 uses TDBundle.bundle/preview1.png (3D SBS Giraffe 1836x1075)!
+    for (NSString *fname in @[@"preview1.png", @"adjust03.jpg", @"adjust02.jpg"]) {
         NSString *path = L3DPathForResourceFile(fname);
         if (path) {
             MTKTextureLoader *loader = [[MTKTextureLoader alloc] initWithDevice:dev];
@@ -369,20 +406,39 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             id<MTLTexture> tex = [loader newTextureWithContentsOfURL:[NSURL fileURLWithPath:path] options:opts error:nil];
             if (tex) {
                 self.giraffeTexture = tex;
+                L3DDiagLog(@"ManualCalib loaded Step 3 giraffe texture: %@ (%lux%lu)",
+                           fname, (unsigned long)tex.width, (unsigned long)tex.height);
                 return;
             }
         }
     }
 }
 
+- (nullable id<MTLTexture>)loadOfficialHandAdjustTexture {
+    // Official TDHandAdjust2ViewV2 Step 1 & Step 2 call:
+    // [renderView setHandADImagePath:pathToAdjust08Png] -> [s3dapi setHandADImagePath:path mtkDevice:device]
+    // S3dapi internally synthesizes the official green-square striped pattern from adjust08.png!
+    NSString *path = L3DPathForResourceFile(@"adjust08.png");
+    if (path) {
+        id<MTLTexture> tex = [[L3DEngine shared] createHandAdjustTextureWithPath:path device:self.mtkView.device];
+        if (tex) {
+            L3DDiagLog(@"ManualCalib setHandADImagePath OK: %@ (%lux%lu fmt=%lu)",
+                       path.lastPathComponent, (unsigned long)tex.width, (unsigned long)tex.height, (unsigned long)tex.pixelFormat);
+            return tex;
+        }
+    }
+    L3DDiagLog(@"ManualCalib setHandADImagePath returned nil, falling back to giraffeTexture");
+    return self.giraffeTexture;
+}
+
 - (UIButton *)makeCircleBtn:(NSString *)title action:(SEL)sel {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     [b setTitle:title forState:UIControlStateNormal];
-    [b setTitleColor:[UIColor systemTealColor] forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor colorWithRed:0.14 green:0.71 blue:0.84 alpha:1.0] forState:UIControlStateNormal];
     b.titleLabel.font = [UIFont boldSystemFontOfSize:22];
     b.layer.cornerRadius = 18;
     b.layer.borderWidth = 1.5;
-    b.layer.borderColor = [UIColor systemTealColor].CGColor;
+    b.layer.borderColor = [UIColor colorWithRed:0.14 green:0.71 blue:0.84 alpha:1.0].CGColor;
     b.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.35];
     [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
     return b;
@@ -391,11 +447,11 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 - (UIButton *)makePillActionBtn:(NSString *)title action:(SEL)sel {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     [b setTitle:title forState:UIControlStateNormal];
-    [b setTitleColor:[UIColor systemTealColor] forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor colorWithRed:0.14 green:0.71 blue:0.84 alpha:1.0] forState:UIControlStateNormal];
     b.titleLabel.font = [UIFont boldSystemFontOfSize:14];
     b.layer.cornerRadius = 8;
     b.layer.borderWidth = 1.2;
-    b.layer.borderColor = [UIColor systemTealColor].CGColor;
+    b.layer.borderColor = [UIColor colorWithRed:0.14 green:0.71 blue:0.84 alpha:1.0].CGColor;
     b.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
     [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
     return b;
@@ -423,10 +479,11 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     self.guideLineH.userInteractionEnabled = NO;
     [self.hudContainer addSubview:self.guideLineH];
 
-    // Top bar: ← 返回 + Eye distance (e.g. 278mm)
+    // Top bar: ← 返回 + Eye distance (mm) + step hint
+    UIColor *cyan = [UIColor colorWithRed:0.14 green:0.71 blue:0.84 alpha:1.0]; // Official #24B6D5
     self.backBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.backBtn setTitle:@"← 返回" forState:UIControlStateNormal];
-    [self.backBtn setTitleColor:[UIColor systemTealColor] forState:UIControlStateNormal];
+    [self.backBtn setTitleColor:cyan forState:UIControlStateNormal];
     self.backBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
     [self.backBtn addTarget:self action:@selector(onCancel) forControlEvents:UIControlEventTouchUpInside];
     [self.hudContainer addSubview:self.backBtn];
@@ -438,32 +495,33 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     [self.hudContainer addSubview:self.eyeDistLabel];
 
     self.hintLabel = [[UILabel alloc] init];
-    self.hintLabel.textColor = [UIColor colorWithWhite:0.92 alpha:0.9];
+    self.hintLabel.textColor = [UIColor colorWithWhite:0.94 alpha:0.92];
     self.hintLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     self.hintLabel.textAlignment = NSTextAlignmentCenter;
-    self.hintLabel.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.35];
+    self.hintLabel.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.42];
     self.hintLabel.layer.cornerRadius = 8;
     self.hintLabel.clipsToBounds = YES;
     [self.hudContainer addSubview:self.hintLabel];
 
-    // Left vertical slider + top (−) & bottom (+) buttons (1:1 official TDHandAdjust2ViewV2!)
+    // Official TDHandAdjust2ViewV2.sliderView: range [-150..+150], step +-1, #24B6D5!
     self.minusBtn = [self makeCircleBtn:@"−" action:@selector(onSliderDec)];
     self.plusBtn = [self makeCircleBtn:@"+" action:@selector(onSliderInc)];
     [self.hudContainer addSubview:self.minusBtn];
     [self.hudContainer addSubview:self.plusBtn];
 
     self.verticalSlider = [[UISlider alloc] init];
-    self.verticalSlider.minimumValue = -10.0f;
-    self.verticalSlider.maximumValue = 10.0f;
+    self.verticalSlider.minimumValue = -150.0f;
+    self.verticalSlider.maximumValue = 150.0f;
     self.verticalSlider.value = 0.0f;
-    self.verticalSlider.minimumTrackTintColor = [UIColor systemTealColor];
+    self.verticalSlider.continuous = YES;
+    self.verticalSlider.minimumTrackTintColor = cyan;
     self.verticalSlider.maximumTrackTintColor = [UIColor whiteColor];
-    // Rotate standard horizontal UISlider by +90 deg so it runs vertically along the left edge!
+    self.verticalSlider.thumbTintColor = [UIColor whiteColor];
     self.verticalSlider.transform = CGAffineTransformMakeRotation(M_PI_2);
     [self.verticalSlider addTarget:self action:@selector(onSliderChanged) forControlEvents:UIControlEventValueChanged];
     [self.hudContainer addSubview:self.verticalSlider];
 
-    // Bottom-right buttons: 上一步 / 下一步 / 保存
+    // Bottom-right action buttons: 上一步 / 下一步 / 保存
     self.prevBtn = [self makePillActionBtn:@"上一步" action:@selector(onPrev)];
     self.nextBtn = [self makePillActionBtn:@"下一步" action:@selector(onNext)];
     self.saveBtn = [self makePillActionBtn:@"保存" action:@selector(onSave)];
@@ -476,8 +534,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     [super viewDidLayoutSubviews];
     CGRect vb = self.view.bounds;
 
-    // If the host app's Info.plist refused native landscape rotation (bounds still portrait),
-    // rotate hudContainer 90° so the user can still hold the phone horizontally like official 3DFan!
     BOOL isNativeLandscape = (vb.size.width > vb.size.height);
     CGFloat W, H;
     if (isNativeLandscape) {
@@ -494,17 +550,14 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         self.hudContainer.transform = CGAffineTransformMakeRotation(M_PI_2);
     }
 
-    // Guide lines
     self.guideLineV1.frame = CGRectMake(round(W * 0.32), 0, 1.5, H);
     self.guideLineV2.frame = CGRectMake(round(W * 0.68), 0, 1.5, H);
     self.guideLineH.frame  = CGRectMake(0, round(H * 0.50), W, 1.5);
 
-    // Top bar
     self.backBtn.frame = CGRectMake(28, 16, 76, 32);
     self.eyeDistLabel.frame = CGRectMake(116, 16, 130, 32);
     self.hintLabel.frame = CGRectMake(250, 16, MAX(200, W - 310), 32);
 
-    // Left vertical slider + (−) top + (+) bottom
     CGFloat leftX = 48.0;
     self.minusBtn.frame = CGRectMake(leftX - 18, 66, 36, 36);
     self.plusBtn.frame  = CGRectMake(leftX - 18, H - 56, 36, 36);
@@ -512,7 +565,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     self.verticalSlider.bounds = CGRectMake(0, 0, sliderLen, 32);
     self.verticalSlider.center = CGPointMake(leftX, (66 + 36 + (H - 56)) * 0.5);
 
-    // Bottom-right action buttons
     CGFloat btnW = 76, btnH = 36, rightEdge = W - 28;
     self.nextBtn.frame = CGRectMake(rightEdge - btnW, H - 56, btnW, btnH);
     self.saveBtn.frame = CGRectMake(rightEdge - btnW, H - 56, btnW, btnH);
@@ -531,63 +583,61 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 - (void)enterStep:(NSInteger)step {
     self.step = step;
     L3DEngine *e = [L3DEngine shared];
+    self.verticalSlider.value = 0.0f;
 
     if (step == 1) {
         [e beginManualAdjustStep:1];
+        self.currentTexture = [self loadOfficialHandAdjustTexture];
         self.guideLineV1.hidden = NO;
         self.guideLineV2.hidden = NO;
         self.guideLineH.hidden = YES;
         self.prevBtn.hidden = YES;
         self.nextBtn.hidden = NO;
         self.saveBtn.hidden = YES;
-        self.baseRotate = e.userRotate;
-        self.verticalSlider.value = 0.0f;
         self.hintLabel.text = @"第 1/3 步：拖动左侧滑杆，使方块内竖向明暗条纹与绿线平行";
     } else if (step == 2) {
         [e beginManualAdjustStep:2];
+        self.currentTexture = [self loadOfficialHandAdjustTexture];
         self.guideLineV1.hidden = YES;
         self.guideLineV2.hidden = YES;
         self.guideLineH.hidden = NO;
         self.prevBtn.hidden = NO;
         self.nextBtn.hidden = NO;
         self.saveBtn.hidden = YES;
-        self.baseCot = e.handADCotFix;
-        self.verticalSlider.value = 0.0f;
         self.hintLabel.text = @"第 2/3 步：微调左侧滑杆，使方块内条纹与水平绿线对齐均匀";
     } else {
         [e beginManualAdjustStep:0];
+        self.currentTexture = self.giraffeTexture;
         self.guideLineV1.hidden = YES;
         self.guideLineV2.hidden = YES;
         self.guideLineH.hidden = YES;
         self.prevBtn.hidden = NO;
         self.nextBtn.hidden = YES;
         self.saveBtn.hidden = NO;
-        self.baseMove = e.userMove;
-        self.verticalSlider.value = 0.0f;
         self.hintLabel.text = @"第 3/3 步：微调滑杆至 3D 长颈鹿清晰无重影，点「保存」";
     }
 }
 
 - (void)applySliderValue {
+    // 1:1 verified from Runner TDHandAdjustVCV2.didSliderValueChangd: @ 0x100090f40!
     L3DEngine *e = [L3DEngine shared];
     double rate = (double)self.verticalSlider.value;
     if (self.step == 1) {
-        [e setUserRotate:(self.baseRotate + rate * e.userRotateStep * 3.0)];
+        [e setUserRotate:(self.initLcdRotate + rate * e.userRotateStep * 3.0)];
     } else if (self.step == 2) {
-        double cotStep = (fabs(self.baseCot) > 1e-6) ? (fabs(self.baseCot) * 0.05) : 0.002;
-        [e setHandADCotFix:(self.baseCot + rate * cotStep)];
+        [e setHandADCotFix:(rate * e.handADCotFix)];
     } else {
-        [e setUserMove:(self.baseMove + rate * 0.5)];
+        [e setUserMove:(self.initLcdMove + rate * 0.03)];
     }
 }
 
 - (void)onSliderChanged { [self applySliderValue]; }
 - (void)onSliderDec {
-    self.verticalSlider.value = MAX(self.verticalSlider.minimumValue, self.verticalSlider.value - 0.25f);
+    self.verticalSlider.value = MAX(self.verticalSlider.minimumValue, self.verticalSlider.value - 1.0f);
     [self applySliderValue];
 }
 - (void)onSliderInc {
-    self.verticalSlider.value = MIN(self.verticalSlider.maximumValue, self.verticalSlider.value + 0.25f);
+    self.verticalSlider.value = MIN(self.verticalSlider.maximumValue, self.verticalSlider.value + 1.0f);
     [self applySliderValue];
 }
 - (void)onPrev { if (self.step > 1) [self enterStep:self.step - 1]; }
@@ -603,7 +653,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {}
 
 - (void)drawInMTKView:(MTKView *)view {
-    if (!self.giraffeTexture) return;
+    id<MTLTexture> tex = self.currentTexture;
+    if (!tex) return;
     id<CAMetalDrawable> drawable = view.currentDrawable;
     MTLRenderPassDescriptor *rpd = view.currentRenderPassDescriptor;
     if (!drawable || !rpd) return;
@@ -611,7 +662,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     CGSize ds = view.drawableSize;
     BOOL isLandscape = (ds.width > ds.height);
     CGRect fullPx = CGRectMake(0, 0, ds.width, ds.height);
-    [[L3DEngine shared] renderTexture:self.giraffeTexture
+    // Official V3DMTKView initializes inTextureType = 1 (L3DSourceFormatLR) for ALL 3 manual calibration steps!
+    [[L3DEngine shared] renderTexture:tex
                            toDrawable:drawable
                  renderPassDescriptor:rpd
                            viewRectPx:fullPx

@@ -16,4 +16,8 @@ void L3DRequest3DFanSync(UIViewController *presenter);
 // during official 3D calibration (even in portrait-locked apps).
 void L3DSetForceLandscapeForCalibration(BOOL forceLandscape);
 
+// Ensures UIApplication.sharedApplication.delegate responds to -window (required by
+// S3dapi's -[iOSMetalView drawRect:] during Auto Calibration in SwiftUI/SceneDelegate apps!).
+void L3DEnsureAppDelegateWindowMethod(void);
+
 NS_ASSUME_NONNULL_END

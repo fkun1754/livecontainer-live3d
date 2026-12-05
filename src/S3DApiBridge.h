@@ -70,6 +70,7 @@
 - (void)setUserDFix:(double)val;
 
 - (void)handAdjust:(int)mode;
+- (nullable id<MTLTexture>)setHandADImagePath:(NSString *)path mtkDevice:(id<MTLDevice>)device;
 - (double)getHandADCotFix;
 - (void)setHandADCotFix:(double)val;
 - (void)handADSave;

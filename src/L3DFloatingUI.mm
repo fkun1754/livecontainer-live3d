@@ -6,6 +6,7 @@
 // MARK: - Pass-through Overlay Window (stays above ALL app/game/video windows!)
 
 @interface L3DOverlayRootVC : UIViewController
+@property (nonatomic, weak) UIView *pillView;
 @end
 
 @implementation L3DOverlayRootVC
@@ -24,6 +25,16 @@
         return [cur supportedInterfaceOrientations];
     }
     return UIInterfaceOrientationMaskAll;
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    UIView *v = self.pillView;
+    if (v && self.view.bounds.size.width > 60 && self.view.bounds.size.height > 60) {
+        CGPoint c = v.center;
+        c.x = MAX(28, MIN(self.view.bounds.size.width - 28, c.x));
+        c.y = MAX(52, MIN(self.view.bounds.size.height - 52, c.y));
+        v.center = c;
+    }
 }
 @end
 
@@ -429,6 +440,7 @@
         [btn addGestureRecognizer:pan];
 
         [rootVC.view addSubview:btn];
+        rootVC.pillView = btn;
         win.interactiveView = btn;
         win.hidden = NO;
 
