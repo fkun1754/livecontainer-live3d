@@ -4,9 +4,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-// Fullscreen 1:1 native-scale lenticular 3D calibration view controller.
-// Renders official test patterns (adjust00..06 / newredblue) through MS3DApi and
-// persists calibration into LiveContainer's shared config directory.
+// Entry menu for official calibration (Auto Mirror Calibration / Manual 3-Step Stripe+RedBlue Calibration / 3DFan Sync).
 @interface L3DCalibrationVC : UIViewController
 @end
 

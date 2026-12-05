@@ -31,50 +31,56 @@ extern NSNotificationName const L3DEngineStateDidChangeNotification;
 @property (nonatomic, assign) BOOL eyeTrackingEnabled;
 @property (nonatomic, assign) BOOL plusModeEnabled;
 @property (nonatomic, assign) BOOL flipX;
-@property (nonatomic, assign) float offsetX;
-@property (nonatomic, assign) int depthStrength; // 1..20, maps to setDepthDisCount:
 
 @property (nonatomic, readonly) BOOL isActive;
 @property (nonatomic, readonly) BOOL isS3DReady;
-@property (nonatomic, readonly) int eyeTrackStatus; // 0=off/not found, >0=locked/distance
+@property (nonatomic, readonly) BOOL isCalibrated;
+@property (nonatomic, readonly) int eyeTrackStatus;
 @property (nonatomic, readonly, nullable) NSString *lastErrorMessage;
+@property (nonatomic, readonly, copy) NSString *lastRenderBackend;
+@property (nonatomic, readonly) NSUInteger renderedFrameCount;
 
-// Ensure MS3DApi is initialized for the given Metal device (safe to call repeatedly)
+// Ensure MS3DApi is initialized for the given Metal device
 - (BOOL)ensureInitializedWithDevice:(id<MTLDevice>)device;
 
+// Reload S3D parameters after calibration or 3DFan sync
+- (void)reloadAfterCalibrationSync;
+
 // Render an input MTLTexture into a CAMetalDrawable using S3dapi's Metal 3D pipeline.
-// Returns YES on success.
 - (BOOL)renderTexture:(id<MTLTexture>)inputTexture
            toDrawable:(id<CAMetalDrawable>)drawable
  renderPassDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor
-            overrideMode:(L3DInputMode)overrideMode;
+         overrideMode:(L3DInputMode)overrideMode
+              backend:(NSString *)backendName;
 
-// Convenience using current inputMode
 - (BOOL)renderTexture:(id<MTLTexture>)inputTexture
            toDrawable:(id<CAMetalDrawable>)drawable
- renderPassDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor;
+ renderPassDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor
+              backend:(NSString *)backendName;
 
-// Calibration getters/setters (proxied to MS3DApi)
-- (double)userMove;
-- (void)setUserMove:(double)val;
-
+// Official Manual Calibration (matching TDHandAdjustVCV2)
+- (void)beginManualAdjustStep:(int)step; // 1=slanted stripes (rotate), 2=fine stripes (cot), 0=normal/step3 red-blue
 - (double)userRotate;
 - (double)userRotateStep;
 - (void)setUserRotate:(double)val;
 
-- (double)userWpFix;
-- (double)userWpFixStep;
-- (void)setUserWpFix:(double)val;
-
-- (double)userDFix;
-- (double)userDFixStep;
-- (void)setUserDFix:(double)val;
-
 - (double)handADCotFix;
 - (void)setHandADCotFix:(double)val;
 
+- (double)userMove;
+- (void)setUserMove:(double)val;
+
 - (void)saveCalibration;
 - (void)resetCalibration;
+
+// Official Auto Calibration (mirror + front camera)
+- (int)autoAdjustInitWithView:(UIView *)containerView;
+- (int)autoAdjustProcessImage:(UIImage *)cameraImage;
+
+// Apply calibration params string received from 3DFan (tdconnect://)
+- (BOOL)apply3DFanParamsString:(NSString *)paramsStr;
+- (nullable NSString *)exportCurrentParamsString;
+- (BOOL)trySyncFromCloudOrLocal;
 
 - (void)saveSharedPreferences;
 - (void)reloadSharedPreferences;

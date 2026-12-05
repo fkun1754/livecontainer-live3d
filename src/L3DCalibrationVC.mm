@@ -1,40 +1,307 @@
 #import "L3DCalibrationVC.h"
+#import "L3DConnectSync.h"
 #import "L3DEngine.h"
 #import "L3DMetalHook.h"
 #import "L3DPathAndHooks.h"
+#import <AVFoundation/AVFoundation.h>
+#import <CoreImage/CoreImage.h>
 #import <Metal/Metal.h>
 #import <MetalKit/MetalKit.h>
 
-@interface L3DCalibrationVC () <MTKViewDelegate>
-@property (nonatomic, strong) MTKView *mtkView;
-@property (nonatomic, strong, nullable) id<MTLTexture> patternTexture;
-@property (nonatomic, strong) NSArray<NSString *> *patternFiles;
-@property (nonatomic, assign) NSInteger patternIndex;
+// ============================================================================
+// MARK: - 1. Official Auto Calibration (Mirror + Front Camera)
+// ============================================================================
 
-@property (nonatomic, strong) UIView *panelView;
+@interface L3DAutoCalibVC : UIViewController <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property (nonatomic, strong) UIView *patternContainer;
+@property (nonatomic, strong) UIView *guideCard;
 @property (nonatomic, strong) UILabel *statusLabel;
-@property (nonatomic, strong) UILabel *moveLabel;
-@property (nonatomic, strong) UILabel *rotateLabel;
-@property (nonatomic, strong) UILabel *wpLabel;
-@property (nonatomic, strong) UILabel *dLabel;
-@property (nonatomic, strong) UILabel *cotLabel;
+@property (nonatomic, strong) UIButton *startButton;
+@property (nonatomic, strong) UIButton *closeButton;
+@property (nonatomic, strong, nullable) AVCaptureSession *captureSession;
+@property (nonatomic, strong) dispatch_queue_t cameraQueue;
+@property (nonatomic, strong) CIContext *ciContext;
+@property (nonatomic, assign) BOOL isRunning;
+@property (nonatomic, assign) BOOL isFinished;
+@property (nonatomic, assign) NSTimeInterval lastProcessTime;
 @end
 
-@implementation L3DCalibrationVC
+@implementation L3DAutoCalibVC
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor blackColor];
+    self.cameraQueue = dispatch_queue_create("com.live3d.autocalib.camera", DISPATCH_QUEUE_SERIAL);
+    self.ciContext = [CIContext contextWithOptions:nil];
 
-    self.patternFiles = @[
-        @"newredblue.png",
-        @"adjust00.jpg",
-        @"adjust02.jpg",
-        @"adjust03.jpg",
-        @"adjust05.jpg",
-        @"adjust06.jpg",
-    ];
-    self.patternIndex = 0;
+    // Fullscreen container where MS3DApi's AutoAdjustInit: attaches iOSMetalView
+    self.patternContainer = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.patternContainer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.patternContainer.backgroundColor = [UIColor blackColor];
+    [self.view addSubview:self.patternContainer];
+
+    // Overlay guide card
+    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark];
+    UIVisualEffectView *card = [[UIVisualEffectView alloc] initWithEffect:blur];
+    card.layer.cornerRadius = 16;
+    card.clipsToBounds = YES;
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:card];
+    self.guideCard = card;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [card.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:16],
+        [card.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-16],
+        [card.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-18],
+    ]];
+
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 12;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [card.contentView addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:card.contentView.topAnchor constant:16],
+        [stack.bottomAnchor constraintEqualToAnchor:card.contentView.bottomAnchor constant:-16],
+        [stack.leadingAnchor constraintEqualToAnchor:card.contentView.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:card.contentView.trailingAnchor constant:-16],
+    ]];
+
+    UILabel *title = [[UILabel alloc] init];
+    title.text = @"自动校准（镜子校准）";
+    title.textColor = [UIColor whiteColor];
+    title.font = [UIFont boldSystemFontOfSize:17];
+    [stack addArrangedSubview:title];
+
+    self.statusLabel = [[UILabel alloc] init];
+    self.statusLabel.text = @"请将手机屏幕朝上平放在校准盒子的镜子正下方，调高屏幕亮度并保持手机静止，点击「开始自动校准」。";
+    self.statusLabel.textColor = [UIColor colorWithWhite:0.9 alpha:1.0];
+    self.statusLabel.font = [UIFont systemFontOfSize:14];
+    self.statusLabel.numberOfLines = 0;
+    [stack addArrangedSubview:self.statusLabel];
+
+    UIStackView *row = [[UIStackView alloc] init];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 10;
+    row.distribution = UIStackViewDistributionFillEqually;
+
+    self.startButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.startButton setTitle:@"开始自动校准" forState:UIControlStateNormal];
+    [self.startButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.startButton.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    self.startButton.backgroundColor = [UIColor systemIndigoColor];
+    self.startButton.layer.cornerRadius = 10;
+    [self.startButton.heightAnchor constraintEqualToConstant:42].active = YES;
+    [self.startButton addTarget:self action:@selector(onStartAutoCalib) forControlEvents:UIControlEventTouchUpInside];
+
+    self.closeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.closeButton setTitle:@"返回" forState:UIControlStateNormal];
+    [self.closeButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.closeButton.titleLabel.font = [UIFont systemFontOfSize:15];
+    self.closeButton.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
+    self.closeButton.layer.cornerRadius = 10;
+    [self.closeButton.heightAnchor constraintEqualToConstant:42].active = YES;
+    [self.closeButton addTarget:self action:@selector(onClose) forControlEvents:UIControlEventTouchUpInside];
+
+    [row addArrangedSubview:self.closeButton];
+    [row addArrangedSubview:self.startButton];
+    [stack addArrangedSubview:row];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self stopCamera];
+}
+
+- (BOOL)prefersStatusBarHidden {
+    return YES;
+}
+
+- (void)onStartAutoCalib {
+    AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    if (auth == AVAuthorizationStatusNotDetermined) {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (granted) {
+                    [self beginAutoCalibrationSession];
+                } else {
+                    self.statusLabel.text = @"未授权摄像头权限，无法执行自动校准。请在系统设置中开启摄像头权限或改用手动校准。";
+                }
+            });
+        }];
+        return;
+    }
+    if (auth != AVAuthorizationStatusAuthorized) {
+        self.statusLabel.text = @"未授权摄像头权限，请在系统设置中开启摄像头权限或改用手动校准。";
+        return;
+    }
+    [self beginAutoCalibrationSession];
+}
+
+- (void)beginAutoCalibrationSession {
+    self.isFinished = NO;
+    self.isRunning = YES;
+    self.startButton.enabled = NO;
+    self.statusLabel.text = @"正在初始化镜面校准程序，请保持手机对准镜子静止不动...";
+
+    // Official AutoAdjustInit attaches S3dapi's own calibration metal view to patternContainer
+    int initRet = [[L3DEngine shared] autoAdjustInitWithView:self.patternContainer];
+    // Mark any CAMetalLayer sublayers added by S3dapi so our Metal hook won't intercept them
+    [self markAllMetalLayersUnder:self.patternContainer.layer];
+
+    if (initRet < 0) {
+        self.statusLabel.text = @"自动校准初始化失败，请确认 Live3DResources 完整，或改用手动校准。";
+        self.startButton.enabled = YES;
+        self.isRunning = NO;
+        return;
+    }
+
+    // Dim the guide card slightly so maximum screen area reflects into the mirror
+    self.guideCard.alpha = 0.72;
+    self.statusLabel.text = @"正在通过前置摄像头自动扫描镜面条纹，请勿移动手机...";
+    [self startFrontCamera];
+}
+
+- (void)markAllMetalLayersUnder:(CALayer *)layer {
+    if (!layer) return;
+    if ([layer isKindOfClass:[CAMetalLayer class]]) {
+        L3DMarkOwnMetalLayer((CAMetalLayer *)layer);
+    }
+    for (CALayer *sub in layer.sublayers) {
+        [self markAllMetalLayersUnder:sub];
+    }
+}
+
+- (void)startFrontCamera {
+    dispatch_async(self.cameraQueue, ^{
+        AVCaptureSession *session = [[AVCaptureSession alloc] init];
+        session.sessionPreset = AVCaptureSessionPresetHigh;
+
+        AVCaptureDevice *frontCam = [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                                                       mediaType:AVMediaTypeVideo
+                                                                        position:AVCaptureDevicePositionFront];
+        if (!frontCam) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.statusLabel.text = @"未找到前置摄像头，请改用手动校准。";
+                self.startButton.enabled = YES;
+                self.isRunning = NO;
+            });
+            return;
+        }
+
+        NSError *err = nil;
+        AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:frontCam error:&err];
+        if (!input || ![session canAddInput:input]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.statusLabel.text = @"前置摄像头启动失败，请重试或改用手动校准。";
+                self.startButton.enabled = YES;
+                self.isRunning = NO;
+            });
+            return;
+        }
+        [session addInput:input];
+
+        AVCaptureVideoDataOutput *output = [[AVCaptureVideoDataOutput alloc] init];
+        output.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA) };
+        output.alwaysDiscardsLateVideoFrames = YES;
+        [output setSampleBufferDelegate:self queue:self.cameraQueue];
+        if ([session canAddOutput:output]) {
+            [session addOutput:output];
+        }
+
+        self.captureSession = session;
+        [session startRunning];
+    });
+}
+
+- (void)stopCamera {
+    self.isRunning = NO;
+    AVCaptureSession *session = self.captureSession;
+    self.captureSession = nil;
+    if (session) {
+        dispatch_async(self.cameraQueue, ^{
+            if (session.isRunning) {
+                [session stopRunning];
+            }
+        });
+    }
+}
+
+- (void)captureOutput:(AVCaptureOutput *)output
+didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+       fromConnection:(AVCaptureConnection *)connection {
+    if (!self.isRunning || self.isFinished) return;
+
+    NSTimeInterval now = CACurrentMediaTime();
+    if (now - self.lastProcessTime < 0.12) return; // ~8fps throttle for OpenCV AutoAdjustProcess
+    self.lastProcessTime = now;
+
+    CVImageBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!pixelBuffer) return;
+
+    CIImage *ciImage = [CIImage imageWithCVPixelBuffer:pixelBuffer];
+    CGImageRef cgImg = [self.ciContext createCGImage:ciImage fromRect:ciImage.extent];
+    if (!cgImg) return;
+    UIImage *uiImg = [UIImage imageWithCGImage:cgImg];
+    CGImageRelease(cgImg);
+
+    int status = [[L3DEngine shared] autoAdjustProcessImage:uiImg];
+    if (status == 104 || status == 1) {
+        // Auto calibration succeeded!
+        self.isFinished = YES;
+        [self stopCamera];
+        [[L3DEngine shared] saveCalibration];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.guideCard.alpha = 1.0;
+            self.statusLabel.text = @"自动校准成功！校准参数已保存至 LiveContainer 全局共享目录，所有应用通用。";
+            [self.startButton setTitle:@"已完成" forState:UIControlStateNormal];
+            self.startButton.backgroundColor = [UIColor systemGreenColor];
+        });
+    } else if (status < 0) {
+        self.isFinished = YES;
+        [self stopCamera];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.guideCard.alpha = 1.0;
+            self.statusLabel.text = [NSString stringWithFormat:@"自动校准未能识别镜面图像 (码 %d)。请调整手机与镜子距离、确保光线充足后点击重试，或改用手动校准。", status];
+            [self.startButton setTitle:@"重新自动校准" forState:UIControlStateNormal];
+            self.startButton.enabled = YES;
+        });
+    }
+}
+
+- (void)onClose {
+    [self stopCamera];
+    [[L3DEngine shared] beginManualAdjustStep:0];
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+@end
+
+// ============================================================================
+// MARK: - 2. Official 3-Step Manual Calibration (Slanted Stripes -> Fine Cot -> Red/Blue)
+// ============================================================================
+
+@interface L3DManualCalibVC : UIViewController <MTKViewDelegate>
+@property (nonatomic, strong) MTKView *mtkView;
+@property (nonatomic, strong, nullable) id<MTLTexture> redBlueTexture;
+@property (nonatomic, assign) NSInteger step; // 1 = Stripes Rotate, 2 = Fine Cot, 3 = Red/Blue Move
+
+@property (nonatomic, assign) double baseRotate;
+@property (nonatomic, assign) double baseCot;
+@property (nonatomic, assign) double baseMove;
+
+@property (nonatomic, strong) UILabel *stepTitleLabel;
+@property (nonatomic, strong) UILabel *hintLabel;
+@property (nonatomic, strong) UISlider *slider;
+@property (nonatomic, strong) UIButton *prevBtn;
+@property (nonatomic, strong) UIButton *nextOrSaveBtn;
+@end
+
+@implementation L3DManualCalibVC
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor blackColor];
 
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     self.mtkView = [[MTKView alloc] initWithFrame:self.view.bounds device:device];
@@ -50,41 +317,45 @@
     [self.view addSubview:self.mtkView];
 
     [[L3DEngine shared] ensureInitializedWithDevice:device];
-    [self loadCurrentPatternTexture];
+    [self loadRedBlueTexture];
     [self buildOverlayUI];
-    [self refreshLabels];
+    [self enterStep:1];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [[L3DEngine shared] beginManualAdjustStep:0];
 }
 
 - (BOOL)prefersStatusBarHidden {
     return YES;
 }
 
-- (void)loadCurrentPatternTexture {
+- (void)loadRedBlueTexture {
     id<MTLDevice> dev = self.mtkView.device;
     if (!dev) return;
 
-    NSString *fname = self.patternFiles[self.patternIndex % self.patternFiles.count];
-    NSString *path = L3DPathForResourceFile(fname);
-    if (path) {
-        MTKTextureLoader *loader = [[MTKTextureLoader alloc] initWithDevice:dev];
-        NSError *err = nil;
-        NSDictionary *opts = @{
-            MTKTextureLoaderOptionSRGB: @NO,
-            MTKTextureLoaderOptionTextureUsage: @(MTLTextureUsageShaderRead),
-        };
-        id<MTLTexture> tex = [loader newTextureWithContentsOfURL:[NSURL fileURLWithPath:path] options:opts error:&err];
-        if (tex) {
-            self.patternTexture = tex;
-            return;
+    // Prefer official newredblue.png / adjust08.png
+    for (NSString *fname in @[@"newredblue.png", @"adjust08.png"]) {
+        NSString *path = L3DPathForResourceFile(fname);
+        if (path) {
+            MTKTextureLoader *loader = [[MTKTextureLoader alloc] initWithDevice:dev];
+            NSDictionary *opts = @{
+                MTKTextureLoaderOptionSRGB: @NO,
+                MTKTextureLoaderOptionTextureUsage: @(MTLTextureUsageShaderRead),
+            };
+            id<MTLTexture> tex = [loader newTextureWithContentsOfURL:[NSURL fileURLWithPath:path] options:opts error:nil];
+            if (tex) {
+                self.redBlueTexture = tex;
+                return;
+            }
         }
     }
 
-    // Fallback: procedural Red (Left) / Blue (Right) SBS calibration texture (1024x512)
+    // Fallback: procedural Left=Pure Red / Right=Pure Blue SBS texture
     NSUInteger w = 1024, h = 512;
     MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                    width:w
-                                                                                   height:h
-                                                                                mipmapped:NO];
+                                                                                    width:w height:h mipmapped:NO];
     desc.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> tex = [dev newTextureWithDescriptor:desc];
     NSMutableData *pixels = [NSMutableData dataWithLength:w * h * 4];
@@ -93,220 +364,318 @@
         for (NSUInteger x = 0; x < w; x++) {
             NSUInteger idx = (y * w + x) * 4;
             if (x < w / 2) {
-                // Left eye: Red
-                buf[idx + 0] = 30;  // B
-                buf[idx + 1] = 30;  // G
-                buf[idx + 2] = 240; // R
-                buf[idx + 3] = 255; // A
+                buf[idx + 0] = 0; buf[idx + 1] = 0; buf[idx + 2] = 255; buf[idx + 3] = 255;
             } else {
-                // Right eye: Blue
-                buf[idx + 0] = 240; // B
-                buf[idx + 1] = 80;  // G
-                buf[idx + 2] = 30;  // R
-                buf[idx + 3] = 255; // A
+                buf[idx + 0] = 255; buf[idx + 1] = 0; buf[idx + 2] = 0; buf[idx + 3] = 255;
             }
         }
     }
     [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:buf bytesPerRow:w * 4];
-    self.patternTexture = tex;
+    self.redBlueTexture = tex;
 }
 
 - (void)buildOverlayUI {
     UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark];
-    UIVisualEffectView *blurView = [[UIVisualEffectView alloc] initWithEffect:blur];
-    blurView.layer.cornerRadius = 16;
-    blurView.clipsToBounds = YES;
-    blurView.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:blurView];
-    self.panelView = blurView;
+    UIVisualEffectView *card = [[UIVisualEffectView alloc] initWithEffect:blur];
+    card.layer.cornerRadius = 16;
+    card.clipsToBounds = YES;
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:card];
 
     [NSLayoutConstraint activateConstraints:@[
-        [blurView.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:14],
-        [blurView.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-14],
-        [blurView.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-14],
+        [card.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:14],
+        [card.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-14],
+        [card.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-14],
     ]];
 
     UIStackView *stack = [[UIStackView alloc] init];
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 8;
+    stack.spacing = 10;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [blurView.contentView addSubview:stack];
-
+    [card.contentView addSubview:stack];
     [NSLayoutConstraint activateConstraints:@[
-        [stack.topAnchor constraintEqualToAnchor:blurView.contentView.topAnchor constant:12],
-        [stack.bottomAnchor constraintEqualToAnchor:blurView.contentView.bottomAnchor constant:-12],
-        [stack.leadingAnchor constraintEqualToAnchor:blurView.contentView.leadingAnchor constant:14],
-        [stack.trailingAnchor constraintEqualToAnchor:blurView.contentView.trailingAnchor constant:-14],
+        [stack.topAnchor constraintEqualToAnchor:card.contentView.topAnchor constant:14],
+        [stack.bottomAnchor constraintEqualToAnchor:card.contentView.bottomAnchor constant:-14],
+        [stack.leadingAnchor constraintEqualToAnchor:card.contentView.leadingAnchor constant:14],
+        [stack.trailingAnchor constraintEqualToAnchor:card.contentView.trailingAnchor constant:-14],
     ]];
 
-    // Header row
-    UIStackView *header = [[UIStackView alloc] init];
-    header.axis = UILayoutConstraintAxisHorizontal;
-    header.distribution = UIStackViewDistributionEqualSpacing;
+    UIStackView *topRow = [[UIStackView alloc] init];
+    topRow.axis = UILayoutConstraintAxisHorizontal;
+    topRow.distribution = UIStackViewDistributionEqualSpacing;
 
-    UILabel *title = [[UILabel alloc] init];
-    title.text = @"裸眼 3D 光学膜校准 (全局共享)";
-    title.textColor = [UIColor whiteColor];
-    title.font = [UIFont boldSystemFontOfSize:15];
-    [header addArrangedSubview:title];
+    self.stepTitleLabel = [[UILabel alloc] init];
+    self.stepTitleLabel.textColor = [UIColor whiteColor];
+    self.stepTitleLabel.font = [UIFont boldSystemFontOfSize:16];
+    [topRow addArrangedSubview:self.stepTitleLabel];
 
-    UIButton *nextImgBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [nextImgBtn setTitle:@"切换校准图" forState:UIControlStateNormal];
-    [nextImgBtn setTitleColor:[UIColor systemTealColor] forState:UIControlStateNormal];
-    nextImgBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
-    [nextImgBtn addTarget:self action:@selector(onNextPattern) forControlEvents:UIControlEventTouchUpInside];
-    [header addArrangedSubview:nextImgBtn];
+    UIButton *cancelBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [cancelBtn setTitle:@"取消" forState:UIControlStateNormal];
+    [cancelBtn setTitleColor:[UIColor lightGrayColor] forState:UIControlStateNormal];
+    [cancelBtn addTarget:self action:@selector(onCancel) forControlEvents:UIControlEventTouchUpInside];
+    [topRow addArrangedSubview:cancelBtn];
+    [stack addArrangedSubview:topRow];
 
-    [stack addArrangedSubview:header];
+    self.hintLabel = [[UILabel alloc] init];
+    self.hintLabel.textColor = [UIColor colorWithWhite:0.92 alpha:1.0];
+    self.hintLabel.font = [UIFont systemFontOfSize:13];
+    self.hintLabel.numberOfLines = 0;
+    [stack addArrangedSubview:self.hintLabel];
 
-    self.statusLabel = [[UILabel alloc] init];
-    self.statusLabel.textColor = [UIColor lightGrayColor];
-    self.statusLabel.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
-    self.statusLabel.numberOfLines = 1;
-    [stack addArrangedSubview:self.statusLabel];
+    // Single official adjustment slider with − / + fine buttons (NO raw technical numbers!)
+    UIStackView *sliderRow = [[UIStackView alloc] init];
+    sliderRow.axis = UILayoutConstraintAxisHorizontal;
+    sliderRow.spacing = 10;
+    sliderRow.alignment = UIStackViewAlignmentCenter;
 
-    self.moveLabel = [self addStepperRowTo:stack title:@"相位 (Move)" decAction:@selector(onMoveDec) incAction:@selector(onMoveInc)];
-    self.rotateLabel = [self addStepperRowTo:stack title:@"倾角 (Rotate)" decAction:@selector(onRotateDec) incAction:@selector(onRotateInc)];
-    self.wpLabel = [self addStepperRowTo:stack title:@"节距 (WpFix)" decAction:@selector(onWpDec) incAction:@selector(onWpInc)];
-    self.dLabel = [self addStepperRowTo:stack title:@"视距 (DFix)" decAction:@selector(onDDec) incAction:@selector(onDInc)];
-    self.cotLabel = [self addStepperRowTo:stack title:@"斜率 (CotFix)" decAction:@selector(onCotDec) incAction:@selector(onCotInc)];
+    UIButton *decBtn = [self makeFineBtn:@"−" action:@selector(onSliderDec)];
+    UIButton *incBtn = [self makeFineBtn:@"+" action:@selector(onSliderInc)];
 
-    // Footer buttons
-    UIStackView *footer = [[UIStackView alloc] init];
-    footer.axis = UILayoutConstraintAxisHorizontal;
-    footer.spacing = 10;
-    footer.distribution = UIStackViewDistributionFillEqually;
+    self.slider = [[UISlider alloc] init];
+    self.slider.minimumValue = -10.0f;
+    self.slider.maximumValue = 10.0f;
+    self.slider.value = 0.0f;
+    [self.slider addTarget:self action:@selector(onSliderChanged) forControlEvents:UIControlEventValueChanged];
 
-    UIButton *resetBtn = [self makeActionButton:@"重置" color:[UIColor systemOrangeColor] action:@selector(onReset)];
-    UIButton *saveBtn = [self makeActionButton:@"保存全局配置" color:[UIColor systemGreenColor] action:@selector(onSave)];
-    UIButton *closeBtn = [self makeActionButton:@"完成返回" color:[UIColor systemBlueColor] action:@selector(onClose)];
-    [footer addArrangedSubview:resetBtn];
-    [footer addArrangedSubview:saveBtn];
-    [footer addArrangedSubview:closeBtn];
-    [stack addArrangedSubview:footer];
+    [sliderRow addArrangedSubview:decBtn];
+    [sliderRow addArrangedSubview:self.slider];
+    [sliderRow addArrangedSubview:incBtn];
+    [stack addArrangedSubview:sliderRow];
+
+    UIStackView *btnRow = [[UIStackView alloc] init];
+    btnRow.axis = UILayoutConstraintAxisHorizontal;
+    btnRow.spacing = 10;
+    btnRow.distribution = UIStackViewDistributionFillEqually;
+
+    self.prevBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.prevBtn setTitle:@"上一步" forState:UIControlStateNormal];
+    [self.prevBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.prevBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
+    self.prevBtn.layer.cornerRadius = 10;
+    [self.prevBtn.heightAnchor constraintEqualToConstant:40].active = YES;
+    [self.prevBtn addTarget:self action:@selector(onPrev) forControlEvents:UIControlEventTouchUpInside];
+
+    self.nextOrSaveBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.nextOrSaveBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.nextOrSaveBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    self.nextOrSaveBtn.backgroundColor = [UIColor systemIndigoColor];
+    self.nextOrSaveBtn.layer.cornerRadius = 10;
+    [self.nextOrSaveBtn.heightAnchor constraintEqualToConstant:40].active = YES;
+    [self.nextOrSaveBtn addTarget:self action:@selector(onNextOrSave) forControlEvents:UIControlEventTouchUpInside];
+
+    [btnRow addArrangedSubview:self.prevBtn];
+    [btnRow addArrangedSubview:self.nextOrSaveBtn];
+    [stack addArrangedSubview:btnRow];
 }
 
-- (UILabel *)addStepperRowTo:(UIStackView *)parent title:(NSString *)title decAction:(SEL)dec incAction:(SEL)inc {
-    UIStackView *row = [[UIStackView alloc] init];
-    row.axis = UILayoutConstraintAxisHorizontal;
-    row.spacing = 8;
-    row.alignment = UIStackViewAlignmentCenter;
-
-    UILabel *lbl = [[UILabel alloc] init];
-    lbl.text = title;
-    lbl.textColor = [UIColor whiteColor];
-    lbl.font = [UIFont systemFontOfSize:13];
-    [lbl setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-
-    UILabel *valLbl = [[UILabel alloc] init];
-    valLbl.textColor = [UIColor systemYellowColor];
-    valLbl.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
-    valLbl.textAlignment = NSTextAlignmentRight;
-    [valLbl.widthAnchor constraintGreaterThanOrEqualToConstant:74].active = YES;
-
-    UIButton *btnDec = [self makeStepButton:@"−" action:dec];
-    UIButton *btnInc = [self makeStepButton:@"+" action:inc];
-
-    [row addArrangedSubview:lbl];
-    [row addArrangedSubview:valLbl];
-    [row addArrangedSubview:btnDec];
-    [row addArrangedSubview:btnInc];
-    [parent addArrangedSubview:row];
-    return valLbl;
-}
-
-- (UIButton *)makeStepButton:(NSString *)title action:(SEL)action {
+- (UIButton *)makeFineBtn:(NSString *)title action:(SEL)sel {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     [b setTitle:title forState:UIControlStateNormal];
     [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont boldSystemFontOfSize:18];
-    b.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
-    b.layer.cornerRadius = 8;
-    [b.widthAnchor constraintEqualToConstant:44].active = YES;
-    [b.heightAnchor constraintEqualToConstant:32].active = YES;
-    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
-    return b;
-}
-
-- (UIButton *)makeActionButton:(NSString *)title color:(UIColor *)color action:(SEL)action {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    [b setTitle:title forState:UIControlStateNormal];
-    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    b.backgroundColor = [color colorWithAlphaComponent:0.85];
-    b.layer.cornerRadius = 10;
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:20];
+    b.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.2];
+    b.layer.cornerRadius = 18;
+    [b.widthAnchor constraintEqualToConstant:36].active = YES;
     [b.heightAnchor constraintEqualToConstant:36].active = YES;
-    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
     return b;
 }
 
-- (void)refreshLabels {
+- (void)enterStep:(NSInteger)step {
+    self.step = step;
     L3DEngine *e = [L3DEngine shared];
-    NSString *fname = self.patternFiles[self.patternIndex % self.patternFiles.count];
-    CGSize ds = self.mtkView.drawableSize;
-    self.statusLabel.text = [NSString stringWithFormat:@"图:%@ | 物理像素:%.0fx%.0f | S3D:%@",
-                             fname, ds.width, ds.height, e.isS3DReady ? @"就绪" : (e.lastErrorMessage ?: @"未加载")];
-    self.moveLabel.text = [NSString stringWithFormat:@"%.3f", e.userMove];
-    self.rotateLabel.text = [NSString stringWithFormat:@"%.4f", e.userRotate];
-    self.wpLabel.text = [NSString stringWithFormat:@"%.5f", e.userWpFix];
-    self.dLabel.text = [NSString stringWithFormat:@"%.4f", e.userDFix];
-    self.cotLabel.text = [NSString stringWithFormat:@"%.5f", e.handADCotFix];
+
+    if (step == 1) {
+        // Official Step 1: handAdjust:1 renders built-in slanted black/white stripes!
+        [e beginManualAdjustStep:1];
+        self.baseRotate = e.userRotate;
+        self.slider.minimumValue = -10.0f;
+        self.slider.maximumValue = 10.0f;
+        self.slider.value = 0.0f;
+        self.stepTitleLabel.text = @"手动校准 (第 1/3 步：调直斜纹)";
+        self.hintLabel.text = @"人眼距离手机中心约 35cm 正视屏幕，滑动滑杆或点 +/- 按钮，使黑白条纹完全竖直平行于手机边框。";
+        self.prevBtn.hidden = YES;
+        [self.nextOrSaveBtn setTitle:@"下一步" forState:UIControlStateNormal];
+        self.nextOrSaveBtn.backgroundColor = [UIColor systemIndigoColor];
+    } else if (step == 2) {
+        // Official Step 2: handAdjust:2 renders fine stripe pattern for cot slope alignment!
+        [e beginManualAdjustStep:2];
+        self.baseCot = e.handADCotFix;
+        self.slider.minimumValue = -10.0f;
+        self.slider.maximumValue = 10.0f;
+        self.slider.value = 0.0f;
+        self.stepTitleLabel.text = @"手动校准 (第 2/3 步：精调条纹)";
+        self.hintLabel.text = @"保持 35cm 正视屏幕，微调滑杆消除残余斜纹或摩尔纹，使条纹分布均匀笔直。";
+        self.prevBtn.hidden = NO;
+        [self.nextOrSaveBtn setTitle:@"下一步" forState:UIControlStateNormal];
+        self.nextOrSaveBtn.backgroundColor = [UIColor systemIndigoColor];
+    } else {
+        // Official Step 3: handAdjust:0 + Red/Blue left-right separation alignment!
+        [e beginManualAdjustStep:0];
+        self.baseMove = e.userMove;
+        self.slider.minimumValue = -10.0f;
+        self.slider.maximumValue = 10.0f;
+        self.slider.value = 0.0f;
+        self.stepTitleLabel.text = @"手动校准 (第 3/3 步：红蓝双眼对齐)";
+        self.hintLabel.text = @"请微调滑杆，使得闭上右眼时左眼单独看到纯红色、闭上左眼时右眼单独看到纯蓝色，然后点「保存校准」。";
+        self.prevBtn.hidden = NO;
+        [self.nextOrSaveBtn setTitle:@"保存校准" forState:UIControlStateNormal];
+        self.nextOrSaveBtn.backgroundColor = [UIColor systemGreenColor];
+    }
 }
 
-// MARK: - Actions
-
-- (void)onNextPattern {
-    self.patternIndex = (self.patternIndex + 1) % self.patternFiles.count;
-    [self loadCurrentPatternTexture];
-    [self refreshLabels];
+- (void)applySliderValue {
+    L3DEngine *e = [L3DEngine shared];
+    double rate = (double)self.slider.value;
+    if (self.step == 1) {
+        // Exact official TDHandAdjustVCV2 formula: initRotate + rate * getUserRotateStep * 3.0
+        double stepVal = e.userRotateStep;
+        [e setUserRotate:(self.baseRotate + rate * stepVal * 3.0)];
+    } else if (self.step == 2) {
+        // Fine cot adjustment
+        double cotStep = (fabs(self.baseCot) > 1e-6) ? (fabs(self.baseCot) * 0.05) : 0.002;
+        [e setHandADCotFix:(self.baseCot + rate * cotStep)];
+    } else {
+        // Exact phase move alignment for Red/Blue eye separation
+        [e setUserMove:(self.baseMove + rate * 0.5)];
+    }
 }
 
-- (void)onMoveDec { L3DEngine *e = [L3DEngine shared]; [e setUserMove:e.userMove - 0.1]; [self refreshLabels]; }
-- (void)onMoveInc { L3DEngine *e = [L3DEngine shared]; [e setUserMove:e.userMove + 0.1]; [self refreshLabels]; }
-
-- (void)onRotateDec { L3DEngine *e = [L3DEngine shared]; [e setUserRotate:e.userRotate - e.userRotateStep]; [self refreshLabels]; }
-- (void)onRotateInc { L3DEngine *e = [L3DEngine shared]; [e setUserRotate:e.userRotate + e.userRotateStep]; [self refreshLabels]; }
-
-- (void)onWpDec { L3DEngine *e = [L3DEngine shared]; [e setUserWpFix:e.userWpFix - e.userWpFixStep]; [self refreshLabels]; }
-- (void)onWpInc { L3DEngine *e = [L3DEngine shared]; [e setUserWpFix:e.userWpFix + e.userWpFixStep]; [self refreshLabels]; }
-
-- (void)onDDec { L3DEngine *e = [L3DEngine shared]; [e setUserDFix:e.userDFix - e.userDFixStep]; [self refreshLabels]; }
-- (void)onDInc { L3DEngine *e = [L3DEngine shared]; [e setUserDFix:e.userDFix + e.userDFixStep]; [self refreshLabels]; }
-
-- (void)onCotDec { L3DEngine *e = [L3DEngine shared]; [e setHandADCotFix:e.handADCotFix - 0.0005]; [self refreshLabels]; }
-- (void)onCotInc { L3DEngine *e = [L3DEngine shared]; [e setHandADCotFix:e.handADCotFix + 0.0005]; [self refreshLabels]; }
-
-- (void)onReset {
-    [[L3DEngine shared] resetCalibration];
-    [self refreshLabels];
+- (void)onSliderChanged {
+    [self applySliderValue];
 }
 
-- (void)onSave {
-    [[L3DEngine shared] saveCalibration];
-    self.statusLabel.text = @"已保存到 LiveContainer 全局共享目录！";
+- (void)onSliderDec {
+    self.slider.value = MAX(self.slider.minimumValue, self.slider.value - 0.25f);
+    [self applySliderValue];
 }
 
-- (void)onClose {
+- (void)onSliderInc {
+    self.slider.value = MIN(self.slider.maximumValue, self.slider.value + 0.25f);
+    [self applySliderValue];
+}
+
+- (void)onPrev {
+    if (self.step > 1) {
+        [self enterStep:self.step - 1];
+    }
+}
+
+- (void)onNextOrSave {
+    if (self.step < 3) {
+        [self enterStep:self.step + 1];
+    } else {
+        [[L3DEngine shared] saveCalibration];
+        [self dismissViewControllerAnimated:YES completion:nil];
+    }
+}
+
+- (void)onCancel {
+    [[L3DEngine shared] beginManualAdjustStep:0];
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
-// MARK: - MTKViewDelegate
-
-- (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {
-    [self refreshLabels];
-}
+- (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {}
 
 - (void)drawInMTKView:(MTKView *)view {
-    if (!self.patternTexture) return;
+    if (!self.redBlueTexture) return;
     id<CAMetalDrawable> drawable = view.currentDrawable;
     MTLRenderPassDescriptor *rpd = view.currentRenderPassDescriptor;
     if (!drawable || !rpd) return;
 
-    // Render calibration image in SBS (Left/Right) 3D mode directly via MS3DApi
-    [[L3DEngine shared] renderTexture:self.patternTexture
+    // When step == 1 or 2, S3dapi's GetADJustMode() is 100/101 so iOSMetalDraw automatically
+    // substitutes its internal slanted-stripe calibration texture (GetAJTextureId)!
+    // When step == 3, GetADJustMode() is 0 so it renders redBlueTexture in SBS 3D mode!
+    [[L3DEngine shared] renderTexture:self.redBlueTexture
                            toDrawable:drawable
                  renderPassDescriptor:rpd
-                         overrideMode:L3DInputModeSBS];
+                         overrideMode:L3DInputModeSBS
+                              backend:@"Calibration"];
+}
+
+@end
+
+// ============================================================================
+// MARK: - 3. Calibration Mode Picker (Auto Mirror / Manual Stripes / 3DFan Sync)
+// ============================================================================
+
+@implementation L3DCalibrationVC
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.98];
+
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 14;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:stack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+        [stack.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:22],
+        [stack.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-22],
+    ]];
+
+    UILabel *title = [[UILabel alloc] init];
+    title.text = @"选择 3D 光学膜校准方式";
+    title.textColor = [UIColor whiteColor];
+    title.font = [UIFont boldSystemFontOfSize:20];
+    title.textAlignment = NSTextAlignmentCenter;
+    [stack addArrangedSubview:title];
+
+    UILabel *sub = [[UILabel alloc] init];
+    sub.text = @"校准或同步一次后将自动保存至 LiveContainer 共享配置，所有应用通用，无需重复校准。";
+    sub.textColor = [UIColor lightGrayColor];
+    sub.font = [UIFont systemFontOfSize:13];
+    sub.numberOfLines = 0;
+    sub.textAlignment = NSTextAlignmentCenter;
+    [stack addArrangedSubview:sub];
+
+    [stack addArrangedSubview:[self makeCardButton:@"从 3DFan 读取已有校准参数（免校准）"
+                                             color:[UIColor systemTealColor]
+                                            action:@selector(onSync3DFan)]];
+    [stack addArrangedSubview:[self makeCardButton:@"自动校准（将手机置于镜子下方）"
+                                             color:[UIColor systemIndigoColor]
+                                            action:@selector(onAutoCalib)]];
+    [stack addArrangedSubview:[self makeCardButton:@"手动校准（调直黑白斜纹 + 红蓝对齐）"
+                                             color:[UIColor systemBlueColor]
+                                            action:@selector(onManualCalib)]];
+    [stack addArrangedSubview:[self makeCardButton:@"返回"
+                                             color:[UIColor colorWithWhite:0.25 alpha:1.0]
+                                            action:@selector(onClose)]];
+}
+
+- (UIButton *)makeCardButton:(NSString *)title color:(UIColor *)color action:(SEL)sel {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    b.backgroundColor = color;
+    b.layer.cornerRadius = 12;
+    [b.heightAnchor constraintEqualToConstant:48].active = YES;
+    [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+- (void)onSync3DFan {
+    L3DRequest3DFanSync(self);
+}
+
+- (void)onAutoCalib {
+    L3DAutoCalibVC *vc = [[L3DAutoCalibVC alloc] init];
+    vc.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)onManualCalib {
+    L3DManualCalibVC *vc = [[L3DManualCalibVC alloc] init];
+    vc.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)onClose {
+    [self dismissViewControllerAnimated:YES completion:nil];
 }
 
 @end

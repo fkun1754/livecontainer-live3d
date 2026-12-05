@@ -7,6 +7,7 @@ SRCS := \
 	src/L3DEngine.mm \
 	src/L3DMetalHook.mm \
 	src/L3DVideoHook.mm \
+	src/L3DConnectSync.mm \
 	src/L3DCalibrationVC.mm \
 	src/L3DFloatingUI.mm \
 	src/Live3DEntry.mm
@@ -32,8 +33,10 @@ LDFLAGS := \
 	-framework MetalKit \
 	-framework AVFoundation \
 	-framework CoreGraphics \
+	-framework CoreImage \
 	-framework CoreMedia \
-	-framework CoreVideo
+	-framework CoreVideo \
+	-framework OpenGLES
 
 all: $(TARGET)
 

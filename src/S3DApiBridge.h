@@ -73,6 +73,9 @@
 - (void)setHandADCotFix:(double)val;
 - (void)handADSave;
 
+- (int)AutoAdjustInit:(UIView *)view;
+- (int)AutoAdjustProcess:(UIImage *)image;
+
 - (double)getLcdLineWidth;
 - (double)getLcdD;
 - (double)getLcdWp;

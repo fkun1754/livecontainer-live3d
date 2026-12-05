@@ -84,7 +84,8 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
 
     BOOL ok = [[L3DEngine shared] renderTexture:self.captureTexture
                                      toDrawable:self.realDrawable
-                           renderPassDescriptor:rpd];
+                           renderPassDescriptor:rpd
+                                        backend:@"Metal"];
     if (!ok) {
         // Safe fallback: blit captureTexture directly to realDrawable so screen never freezes black
         id<MTLDevice> dev = dstTex.device;

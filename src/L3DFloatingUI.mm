@@ -1,6 +1,7 @@
 #import "L3DFloatingUI.h"
 #import "L3DEngine.h"
 #import "L3DCalibrationVC.h"
+#import "L3DConnectSync.h"
 
 // MARK: - Pass-through Overlay Window (stays above ALL app/game/video windows!)
 
@@ -23,11 +24,9 @@
 @implementation L3DOverlayWindow
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    // When presenting a modal (Control Sheet or Calibration VC), accept all touches normally
     if (self.rootViewController.presentedViewController != nil) {
         return [super hitTest:point withEvent:event];
     }
-    // Otherwise ONLY intercept touches on the floating pill button; pass everything else through!
     if (self.interactiveView && !self.interactiveView.hidden && self.interactiveView.alpha > 0.01) {
         CGPoint localPt = [self convertPoint:point toView:self.interactiveView];
         if ([self.interactiveView pointInside:localPt withEvent:event]) {
@@ -39,7 +38,7 @@
 
 @end
 
-// MARK: - Control Sheet View Controller
+// MARK: - Clean User Control Sheet (NO raw calibration parameters exposed!)
 
 @interface L3DControlSheetVC : UIViewController
 @property (nonatomic, strong) UISegmentedControl *modeSegment;
@@ -47,9 +46,8 @@
 @property (nonatomic, strong) UISwitch *eyeTrackSwitch;
 @property (nonatomic, strong) UISwitch *plusModeSwitch;
 @property (nonatomic, strong) UISwitch *flipXSwitch;
-@property (nonatomic, strong) UISlider *offsetSlider;
-@property (nonatomic, strong) UISlider *depthSlider;
-@property (nonatomic, strong) UILabel *eyeStatusLabel;
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong, nullable) NSTimer *statusTimer;
 @property (nonatomic, copy, nullable) void (^onHidePillBlock)(void);
 @end
 
@@ -57,7 +55,7 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.95];
+    self.view.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.96];
 
     UIScrollView *scroll = [[UIScrollView alloc] init];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
@@ -83,7 +81,7 @@
     ]];
 
     UILabel *title = [[UILabel alloc] init];
-    title.text = @"Live3D 裸眼 3D 控制台";
+    title.text = @"Live3D 裸眼 3D";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:18];
     [stack addArrangedSubview:title];
@@ -100,28 +98,43 @@
     [self.scaleSegment addTarget:self action:@selector(onScaleChanged:) forControlEvents:UIControlEventValueChanged];
     [stack addArrangedSubview:self.scaleSegment];
 
-    self.eyeTrackSwitch = [self addSwitchRowTo:stack title:@"前置人眼追踪 (EyeTrack)" on:e.eyeTrackingEnabled action:@selector(onEyeTrackChanged:)];
-    self.plusModeSwitch = [self addSwitchRowTo:stack title:@"3D 效果增强模式 (Plus)" on:e.plusModeEnabled action:@selector(onPlusChanged:)];
-    self.flipXSwitch = [self addSwitchRowTo:stack title:@"左右眼互换 (FlipX)" on:e.flipX action:@selector(onFlipXChanged:)];
+    self.eyeTrackSwitch = [self addSwitchRowTo:stack title:@"前置人眼追踪" on:e.eyeTrackingEnabled action:@selector(onEyeTrackChanged:)];
+    self.plusModeSwitch = [self addSwitchRowTo:stack title:@"3D 效果增强模式" on:e.plusModeEnabled action:@selector(onPlusChanged:)];
+    self.flipXSwitch = [self addSwitchRowTo:stack title:@"左右眼互换" on:e.flipX action:@selector(onFlipXChanged:)];
 
-    self.eyeStatusLabel = [[UILabel alloc] init];
-    self.eyeStatusLabel.font = [UIFont systemFontOfSize:12];
-    self.eyeStatusLabel.textColor = [UIColor systemTealColor];
-    self.eyeStatusLabel.numberOfLines = 0;
-    [stack addArrangedSubview:self.eyeStatusLabel];
+    // Calibration & 3DFan sync row
+    UIStackView *calibRow = [[UIStackView alloc] init];
+    calibRow.axis = UILayoutConstraintAxisHorizontal;
+    calibRow.spacing = 10;
+    calibRow.distribution = UIStackViewDistributionFillEqually;
 
-    self.offsetSlider = [self addSliderRowTo:stack title:@"相位微调 (Offset)" min:-1.0f max:1.0f value:e.offsetX action:@selector(onOffsetChanged:)];
-    self.depthSlider = [self addSliderRowTo:stack title:@"景深强度 (Depth)" min:1.0f max:20.0f value:(float)e.depthStrength action:@selector(onDepthChanged:)];
+    UIButton *syncBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [syncBtn setTitle:@"从 3DFan 同步参数" forState:UIControlStateNormal];
+    [syncBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    syncBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    syncBtn.backgroundColor = [UIColor systemTealColor];
+    syncBtn.layer.cornerRadius = 11;
+    [syncBtn.heightAnchor constraintEqualToConstant:42].active = YES;
+    [syncBtn addTarget:self action:@selector(onSync3DFan) forControlEvents:UIControlEventTouchUpInside];
 
     UIButton *calibBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [calibBtn setTitle:@"打开 3D 光学膜校准界面" forState:UIControlStateNormal];
+    [calibBtn setTitle:@"3D 膜校准" forState:UIControlStateNormal];
     [calibBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    calibBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    calibBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
     calibBtn.backgroundColor = [UIColor systemIndigoColor];
-    calibBtn.layer.cornerRadius = 12;
-    [calibBtn.heightAnchor constraintEqualToConstant:44].active = YES;
+    calibBtn.layer.cornerRadius = 11;
+    [calibBtn.heightAnchor constraintEqualToConstant:42].active = YES;
     [calibBtn addTarget:self action:@selector(onOpenCalibration) forControlEvents:UIControlEventTouchUpInside];
-    [stack addArrangedSubview:calibBtn];
+
+    [calibRow addArrangedSubview:syncBtn];
+    [calibRow addArrangedSubview:calibBtn];
+    [stack addArrangedSubview:calibRow];
+
+    self.statusLabel = [[UILabel alloc] init];
+    self.statusLabel.font = [UIFont systemFontOfSize:12];
+    self.statusLabel.textColor = [UIColor lightGrayColor];
+    self.statusLabel.numberOfLines = 0;
+    [stack addArrangedSubview:self.statusLabel];
 
     UIStackView *bottom = [[UIStackView alloc] init];
     bottom.axis = UILayoutConstraintAxisHorizontal;
@@ -138,7 +151,7 @@
     [hidePillBtn addTarget:self action:@selector(onHidePill) forControlEvents:UIControlEventTouchUpInside];
 
     UIButton *doneBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [doneBtn setTitle:@"关闭面板" forState:UIControlStateNormal];
+    [doneBtn setTitle:@"关闭" forState:UIControlStateNormal];
     [doneBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     doneBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
     doneBtn.backgroundColor = [UIColor systemBlueColor];
@@ -150,7 +163,18 @@
     [bottom addArrangedSubview:doneBtn];
     [stack addArrangedSubview:bottom];
 
-    [self refreshEyeStatus];
+    [self refreshStatus];
+    self.statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.8
+                                                        target:self
+                                                      selector:@selector(refreshStatus)
+                                                      userInfo:nil
+                                                       repeats:YES];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self.statusTimer invalidate];
+    self.statusTimer = nil;
 }
 
 - (UISwitch *)addSwitchRowTo:(UIStackView *)parent title:(NSString *)title on:(BOOL)on action:(SEL)action {
@@ -173,44 +197,22 @@
     return sw;
 }
 
-- (UISlider *)addSliderRowTo:(UIStackView *)parent title:(NSString *)title min:(float)min max:(float)max value:(float)val action:(SEL)action {
-    UIStackView *box = [[UIStackView alloc] init];
-    box.axis = UILayoutConstraintAxisVertical;
-    box.spacing = 4;
-
-    UILabel *lbl = [[UILabel alloc] init];
-    lbl.text = title;
-    lbl.textColor = [UIColor lightGrayColor];
-    lbl.font = [UIFont systemFontOfSize:12];
-
-    UISlider *sl = [[UISlider alloc] init];
-    sl.minimumValue = min;
-    sl.maximumValue = max;
-    sl.value = val;
-    [sl addTarget:self action:action forControlEvents:UIControlEventValueChanged];
-
-    [box addArrangedSubview:lbl];
-    [box addArrangedSubview:sl];
-    [parent addArrangedSubview:box];
-    return sl;
-}
-
-- (void)refreshEyeStatus {
+- (void)refreshStatus {
     L3DEngine *e = [L3DEngine shared];
+    NSString *calibStr = e.isCalibrated ? @"已校准" : @"未校准(建议同步3DFan或校准)";
+    NSString *eyeStr = !e.eyeTrackingEnabled ? @"关" : (e.eyeTrackStatus > 0 ? @"已锁定" : @"搜索中");
     if (e.lastErrorMessage.length) {
-        self.eyeStatusLabel.text = [NSString stringWithFormat:@"状态: %@", e.lastErrorMessage];
-    } else if (!e.eyeTrackingEnabled) {
-        self.eyeStatusLabel.text = @"人眼追踪: 已关闭";
-    } else if (e.eyeTrackStatus > 0) {
-        self.eyeStatusLabel.text = [NSString stringWithFormat:@"人眼追踪: 已锁定 (距离 %d)", e.eyeTrackStatus];
+        self.statusLabel.text = [NSString stringWithFormat:@"异常: %@\n校准: %@ | 渲染: %@ (%lu帧)",
+                                 e.lastErrorMessage, calibStr, e.lastRenderBackend, (unsigned long)e.renderedFrameCount];
     } else {
-        self.eyeStatusLabel.text = @"人眼追踪: 搜索中...";
+        self.statusLabel.text = [NSString stringWithFormat:@"校准: %@ | 人眼: %@\n画面源: %@ (%lu 帧)",
+                                 calibStr, eyeStr, e.lastRenderBackend, (unsigned long)e.renderedFrameCount];
     }
 }
 
 - (void)onModeChanged:(UISegmentedControl *)seg {
     [L3DEngine shared].inputMode = (L3DInputMode)seg.selectedSegmentIndex;
-    [self refreshEyeStatus];
+    [self refreshStatus];
 }
 
 - (void)onScaleChanged:(UISegmentedControl *)seg {
@@ -219,7 +221,7 @@
 
 - (void)onEyeTrackChanged:(UISwitch *)sw {
     [L3DEngine shared].eyeTrackingEnabled = sw.on;
-    [self refreshEyeStatus];
+    [self refreshStatus];
 }
 
 - (void)onPlusChanged:(UISwitch *)sw {
@@ -230,12 +232,8 @@
     [L3DEngine shared].flipX = sw.on;
 }
 
-- (void)onOffsetChanged:(UISlider *)sl {
-    [L3DEngine shared].offsetX = sl.value;
-}
-
-- (void)onDepthChanged:(UISlider *)sl {
-    [L3DEngine shared].depthStrength = (int)roundf(sl.value);
+- (void)onSync3DFan {
+    L3DRequest3DFanSync(self);
 }
 
 - (void)onOpenCalibration {
@@ -384,7 +382,6 @@
         self.pillButton = btn;
         self.overlayWindow = win;
         [self updatePillAppearance];
-        NSLog(@"[Live3D] Overlay window attached to scene %@", scene);
     } else if (self.overlayWindow.windowScene != scene) {
         self.overlayWindow.windowScene = scene;
         self.overlayWindow.hidden = NO;
@@ -398,7 +395,7 @@
     BOOL active = [L3DEngine shared].isActive;
     self.pillButton.backgroundColor = active
         ? [[UIColor systemIndigoColor] colorWithAlphaComponent:0.92]
-        : [[UIColor colorWithWhite:0.08 alpha:0.68] copy];
+        : [UIColor colorWithWhite:0.08 alpha:0.68];
 }
 
 - (void)onPillPan:(UIPanGestureRecognizer *)pan {
