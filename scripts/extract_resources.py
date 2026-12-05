@@ -1,7 +1,6 @@
 import os
 import sys
 import zipfile
-import shutil
 
 REQUIRED_FILES = [
     "Payload/Runner.app/v3dstar.metallib",
@@ -17,37 +16,34 @@ REQUIRED_FILES = [
     "Payload/Runner.app/adjust06.jpg",
 ]
 
-REQUIRED_PREFIXES = [
-    "Payload/Runner.app/Frameworks/S3dapi.framework/",
-    "Payload/Runner.app/TDBundle.bundle/",
-]
-
 def extract_resources(ipa_path: str, out_dir: str) -> None:
     res_dir = os.path.join(out_dir, "Live3DResources")
     os.makedirs(res_dir, exist_ok=True)
-    os.makedirs(os.path.join(out_dir, "SharedConfig"), exist_ok=True)
+    os.makedirs(os.path.join(out_dir, "Live3DConfig"), exist_ok=True)
 
     extracted = 0
     with zipfile.ZipFile(ipa_path, "r") as z:
-        names = z.namelist()
-        for name in names:
+        for name in z.namelist():
             if name.endswith("/"):
                 continue
-            rel = None
+            dst = None
             if name in REQUIRED_FILES:
-                rel = os.path.basename(name)
+                dst = os.path.join(res_dir, os.path.basename(name))
             elif name.startswith("Payload/Runner.app/Frameworks/S3dapi.framework/"):
+                # Place S3dapi.framework right beside Live3D.dylib so LiveContainer's
+                # Sign button & TweakLoader automatically sign and load it!
                 rel = name.replace("Payload/Runner.app/Frameworks/", "")
+                dst = os.path.join(out_dir, rel)
             elif name.startswith("Payload/Runner.app/TDBundle.bundle/"):
                 rel = name.replace("Payload/Runner.app/", "")
-            if rel:
                 dst = os.path.join(res_dir, rel)
+            if dst:
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 with open(dst, "wb") as f:
                     f.write(z.read(name))
                 extracted += 1
 
-    print(f"Extracted {extracted} resource files into: {res_dir}")
+    print(f"Extracted {extracted} resource files into: {out_dir}")
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:

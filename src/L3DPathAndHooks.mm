@@ -8,6 +8,7 @@ static NSString *gResourceDir = nil;
 static NSString *gSharedConfigDir = nil;
 static void *gS3DHandle = NULL;
 static BOOL gHooksInstalled = NO;
+static BOOL gUtilHooked = NO;
 static __thread BOOL tlsSpoofBundleID = NO;
 
 static void L3DAnchorSymbol(void) {}
@@ -28,7 +29,6 @@ static void L3DInitDirectoriesIfNeeded(void) {
             gTweakRootDir = [docs stringByAppendingPathComponent:@"Live3D"];
         }
 
-        // Check both <tweakDir>/Live3DResources and <tweakDir>/../Live3DResources
         NSFileManager *fm = [NSFileManager defaultManager];
         NSString *candidate1 = [gTweakRootDir stringByAppendingPathComponent:@"Live3DResources"];
         NSString *candidate2 = [[gTweakRootDir stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"Live3DResources"];
@@ -40,20 +40,26 @@ static void L3DInitDirectoriesIfNeeded(void) {
             gResourceDir = candidate1;
         }
 
-        // Shared config directory lives right next to Live3D.dylib inside LiveContainer's Tweaks folder,
-        // which is shared and writable across all LiveContainer guest apps.
-        gSharedConfigDir = [gTweakRootDir stringByAppendingPathComponent:@"SharedConfig"];
+        gSharedConfigDir = [gTweakRootDir stringByAppendingPathComponent:@"Live3DConfig"];
         NSError *err = nil;
         if (![fm fileExistsAtPath:gSharedConfigDir]) {
             [fm createDirectoryAtPath:gSharedConfigDir withIntermediateDirectories:YES attributes:nil error:&err];
             if (err) {
-                // Fallback to app Documents if Tweaks folder is read-only
                 NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
                 gSharedConfigDir = [docs stringByAppendingPathComponent:@"Live3DConfig"];
                 [fm createDirectoryAtPath:gSharedConfigDir withIntermediateDirectories:YES attributes:nil error:nil];
             }
         }
-        NSLog(@"[Live3D] TweakRoot=%@ ResourceDir=%@ SharedConfig=%@", gTweakRootDir, gResourceDir, gSharedConfigDir);
+        NSString *bootInfo = [NSString stringWithFormat:@"Loaded in %@ at %@\nRoot=%@\nRes=%@\n",
+                              [NSBundle mainBundle].bundleIdentifier ?: @"unknown",
+                              [NSDate date],
+                              gTweakRootDir,
+                              gResourceDir];
+        [bootInfo writeToFile:[gSharedConfigDir stringByAppendingPathComponent:@"live3d_boot.log"]
+                   atomically:YES
+                     encoding:NSUTF8StringEncoding
+                        error:nil];
+        NSLog(@"[Live3D] %@", bootInfo);
     });
 }
 
@@ -163,6 +169,19 @@ static void L3DInstallBundleHooks(void) {
     }
 }
 
+static void L3DHookS3DUtilIfNeeded(void) {
+    if (gUtilHooked) return;
+    Class utilCls = NSClassFromString(@"S3DUtil");
+    if (utilCls) {
+        Method mCfg = class_getClassMethod(utilCls, NSSelectorFromString(@"getConfigPath"));
+        if (mCfg) {
+            method_setImplementation(mCfg, (IMP)swizzled_getConfigPath);
+            gUtilHooked = YES;
+            NSLog(@"[Live3D] Redirected +[S3DUtil getConfigPath] -> %@", L3DGetSharedConfigDir());
+        }
+    }
+}
+
 BOOL L3DLoadS3DApiAndInstallResourceHooks(void) {
     L3DInitDirectoriesIfNeeded();
 
@@ -171,32 +190,33 @@ BOOL L3DLoadS3DApiAndInstallResourceHooks(void) {
         gHooksInstalled = YES;
     }
 
-    if (gS3DHandle == NULL) {
-        NSString *s3dPath = [[L3DGetResourceDir() stringByAppendingPathComponent:@"S3dapi.framework"]
-                             stringByAppendingPathComponent:@"S3dapi"];
-        if (![[NSFileManager defaultManager] fileExistsAtPath:s3dPath]) {
-            NSLog(@"[Live3D] ERROR: S3dapi binary not found at %@", s3dPath);
-            return NO;
-        }
-        // RTLD_LOCAL isolates S3dapi's embedded OpenCV/TFLite C++ symbols from the host app!
-        gS3DHandle = dlopen(s3dPath.UTF8String, RTLD_LAZY | RTLD_LOCAL);
-        if (!gS3DHandle) {
-            NSLog(@"[Live3D] ERROR: dlopen S3dapi failed: %s", dlerror());
-            return NO;
-        }
-        NSLog(@"[Live3D] Successfully loaded S3dapi.framework via dlopen(RTLD_LOCAL)");
+    // Case 1: LiveContainer's TweakLoader already loaded S3dapi.framework (recommended, auto-signed!)
+    if (NSClassFromString(@"MS3DApi") != nil) {
+        L3DHookS3DUtilIfNeeded();
+        return YES;
+    }
 
-        // Redirect +[S3DUtil getConfigPath] to our shared LiveContainer config directory
-        Class utilCls = NSClassFromString(@"S3DUtil");
-        if (utilCls) {
-            Method mCfg = class_getClassMethod(utilCls, NSSelectorFromString(@"getConfigPath"));
-            if (mCfg) {
-                method_setImplementation(mCfg, (IMP)swizzled_getConfigPath);
-                NSLog(@"[Live3D] Redirected +[S3DUtil getConfigPath] -> %@", L3DGetSharedConfigDir());
+    // Case 2: Load S3dapi.framework dynamically from Tweaks/ or Live3DResources/
+    if (gS3DHandle == NULL) {
+        NSArray<NSString *> *candidates = @[
+            [[L3DGetTweakRootDir() stringByAppendingPathComponent:@"S3dapi.framework"] stringByAppendingPathComponent:@"S3dapi"],
+            [[L3DGetResourceDir() stringByAppendingPathComponent:@"S3dapi.framework"] stringByAppendingPathComponent:@"S3dapi"],
+        ];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (NSString *s3dPath in candidates) {
+            if ([fm fileExistsAtPath:s3dPath]) {
+                gS3DHandle = dlopen(s3dPath.UTF8String, RTLD_LAZY | RTLD_LOCAL);
+                if (gS3DHandle) {
+                    NSLog(@"[Live3D] Loaded S3dapi via dlopen(%@)", s3dPath);
+                    break;
+                } else {
+                    NSLog(@"[Live3D] dlopen(%@) failed: %s", s3dPath, dlerror());
+                }
             }
         }
     }
 
+    L3DHookS3DUtilIfNeeded();
     return (NSClassFromString(@"MS3DApi") != nil);
 }
 
