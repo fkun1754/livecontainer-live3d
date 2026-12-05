@@ -31,9 +31,9 @@ LDFLAGS := \
 	-framework Metal \
 	-framework MetalKit \
 	-framework AVFoundation \
+	-framework CoreGraphics \
 	-framework CoreMedia \
-	-framework CoreVideo \
-	-lobjc
+	-framework CoreVideo
 
 all: $(TARGET)
 
