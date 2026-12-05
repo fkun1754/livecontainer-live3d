@@ -17,16 +17,19 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Build Live3D.dylib (arm64 iOS 15.6+)
+      - name: Build Live3D.dylib & Live3DPrototype (arm64 iOS 15.6+)
         run: make
 
       - name: Verify Mach-O dependencies
         run: |
-          file build/Live3D.dylib
+          file build/Live3D.dylib build/Live3DPrototype
           otool -L build/Live3D.dylib
+          otool -L build/Live3DPrototype
 
-      - name: Upload Live3D.dylib artifact
+      - name: Upload Live3D artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Live3D-dylib
-          path: build/Live3D.dylib
+          path: |
+            build/Live3D.dylib
+            build/Live3DPrototype
