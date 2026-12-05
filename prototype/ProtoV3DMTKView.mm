@@ -15,6 +15,11 @@
 @property (nonatomic, assign) int mScreenWidth;
 @property (nonatomic, assign) int mScreenHeight;
 
+// Track last-applied SetTextureMixParam values so ANY change is guaranteed to re-apply cleanly on draw
+@property (nonatomic, assign) BOOL paramsDirty;
+@property (nonatomic, assign) int lastMixParamRet;
+@property (nonatomic, assign) int lastRenderRet;
+
 @property (nonatomic, assign) float vrRatioX;
 @property (nonatomic, assign) float vrRatioY;
 @property (nonatomic, assign) float vrFov;
@@ -27,6 +32,8 @@
 @property (nonatomic, assign) NSUInteger fpsFrameCount;
 @property (nonatomic, assign) CGRect lastViewRectPx;
 @property (nonatomic, strong) NSLock *apiLock;
+@property (nonatomic, assign) int captureSkipFrames;
+@property (nonatomic, copy, nullable) void (^pendingCaptureBlock)(UIImage * _Nullable image, int dw, int dh, int viewW, int viewH);
 @end
 
 @implementation ProtoV3DMTKView
@@ -44,8 +51,8 @@
 
         // Exact official V3DMTKView defaults (verified from 0x100040d6c..0x100040d9c):
         _outTextureType = 0; // 0 = 3D output
-        _outscaleType = 1;   // 1 = 标准 (Fit, matches official default for photos/videos; 0 = 满屏, 2 = 3D全宽)
-        _s3dOrientation = 0; // 0 = Landscape
+        _outscaleType = 1;   // 1 = 标准 (Fit); 0 = 满屏, 2 = 3D全宽
+        _s3dOrientation = (frame.size.width >= frame.size.height) ? 0 : 1; // 0 = Landscape, 1 = Portrait
         _inTextureType = 1;  // 1 = 3D 左右 (SBS)
         _eyeTrackingEnabled = YES;
         _plusModeEnabled = NO;
@@ -57,6 +64,7 @@
         _vrFov = 80.0f;
         _zoomScale = 1.0f;
         _initReturnCode = -99;
+        _paramsDirty = YES;
 
         [self createMTKView];
     }
@@ -138,11 +146,11 @@
 - (void)layoutSubviews {
     [super layoutSubviews];
     self.mtkView.frame = self.bounds;
-    UIWindow *win = self.window;
-    if (win) {
-        int newOri = (win.bounds.size.width >= win.bounds.size.height) ? 0 : 1;
+    if (!self.lockOrientationForTest && self.bounds.size.width > 10 && self.bounds.size.height > 10) {
+        int newOri = (self.bounds.size.width >= self.bounds.size.height) ? 0 : 1;
         if (newOri != _s3dOrientation) {
             _s3dOrientation = newOri;
+            self.paramsDirty = YES;
             [self updateS3DParams];
         }
     }
@@ -165,21 +173,26 @@
     }
 }
 
+- (void)applyMixParamsLocked {
+    if (!self.s3dapi || self.mTextureWidth < 2 || self.mTextureHeight < 2) return;
+    // Clear retained drawable before SetTextureMixParam so iOSMetal3D::setTextureData: NEVER skips update!
+    [self.s3dapi setDrawable:nil renderPassDescriptor:nil];
+    int r = [self.s3dapi SetTextureMixParam:1
+                               texturewidth:self.mTextureWidth
+                              textureHeight:self.mTextureHeight
+                             outTextureType:self.outTextureType
+                               displaywidth:self.mScreenWidth
+                              displayHeight:self.mScreenHeight
+                               outscaleType:self.outscaleType
+                                orientation:self.s3dOrientation
+                           colorPixelFormat:self.mtkView.colorPixelFormat];
+    self.lastMixParamRet = r;
+    self.paramsDirty = NO;
+}
+
 - (void)updateS3DParams {
     [self.apiLock lock];
-    if (self.s3dapi && self.mTextureWidth >= 2 && self.mTextureHeight >= 2) {
-        // Clear retained drawable before SetTextureMixParam so iOSMetal3D::setTextureData: NEVER skips update!
-        [self.s3dapi setDrawable:nil renderPassDescriptor:nil];
-        [self.s3dapi SetTextureMixParam:1
-                           texturewidth:self.mTextureWidth
-                          textureHeight:self.mTextureHeight
-                         outTextureType:self.outTextureType
-                           displaywidth:self.mScreenWidth
-                          displayHeight:self.mScreenHeight
-                           outscaleType:self.outscaleType
-                            orientation:self.s3dOrientation
-                       colorPixelFormat:self.mtkView.colorPixelFormat];
-    }
+    [self applyMixParamsLocked];
     [self.apiLock unlock];
 }
 
@@ -190,8 +203,9 @@
         [self.s3dapi initS3DParam:self.isManualCalibration];
         ProtoSetSpoofBundleID(NO);
     }
+    self.paramsDirty = YES;
+    [self applyMixParamsLocked];
     [self.apiLock unlock];
-    [self updateS3DParams];
 }
 
 - (void)resetCalibrationToDefaults {
@@ -207,14 +221,14 @@
 // MARK: - Property Setters
 
 - (void)setOutTextureType:(int)outTextureType {
-    if (_outTextureType == outTextureType) return;
     _outTextureType = outTextureType;
+    self.paramsDirty = YES;
     [self updateS3DParams];
 }
 
 - (void)setInTextureType:(int)inTextureType {
-    if (_inTextureType == inTextureType) return;
     _inTextureType = inTextureType;
+    self.paramsDirty = YES;
     [self updateS3DParams];
     if ([self isPanoramaFormat]) {
         [self operatePanoramaRatioX:0.0f ratioY:0.0f fov:80.0f];
@@ -222,14 +236,14 @@
 }
 
 - (void)setOutscaleType:(int)outscaleType {
-    if (_outscaleType == outscaleType) return;
     _outscaleType = outscaleType;
+    self.paramsDirty = YES;
     [self updateS3DParams];
 }
 
 - (void)setS3dOrientation:(int)s3dOrientation {
-    if (_s3dOrientation == s3dOrientation) return;
     _s3dOrientation = s3dOrientation;
+    self.paramsDirty = YES;
     [self updateS3DParams];
 }
 
@@ -306,7 +320,6 @@
 // MARK: - VR Panorama & Zoom/Pan Controls
 
 - (void)operatePanoramaRatioX:(float)ratioX ratioY:(float)ratioY fov:(float)fov {
-    // Clamp pitch (ratioX) to [-pi/2, +pi/2] and FOV to [40, 115] degrees
     float clampedX = MAX(-(float)M_PI_2 * 0.95f, MIN((float)M_PI_2 * 0.95f, ratioX));
     float clampedFov = MAX(40.0f, MIN(115.0f, fov));
     self.vrRatioX = clampedX;
@@ -346,7 +359,7 @@
     [self operatePanoramaRatioX:0.0f ratioY:0.0f fov:80.0f];
 }
 
-// MARK: - 3D Screenshot & Auto-Detect
+// MARK: - 3D Screenshot & Offscreen GPU Pixel Readback (for Self-Test!)
 
 - (nullable UIImage *)capture3DScreenshot {
     UIImage *shot = nil;
@@ -365,6 +378,62 @@
         }];
     }
     return shot;
+}
+
+- (void)captureNextLiveFrameAfterFrames:(int)skipFrames completion:(void (^)(UIImage * _Nullable image, int dw, int dh, int viewW, int viewH))completion {
+    self.captureSkipFrames = MAX(0, skipFrames);
+    self.pendingCaptureBlock = completion;
+}
+
+- (nullable UIImage *)imageFromMTLTexture:(id<MTLTexture>)tex {
+    if (!tex) return nil;
+    NSUInteger tw = tex.width;
+    NSUInteger th = tex.height;
+    if (tw < 4 || th < 4) return nil;
+
+    size_t bpr = tw * 4;
+    uint8_t *buf = (uint8_t *)calloc(th, bpr);
+    if (!buf) return nil;
+
+    // Blit into a dedicated MTLStorageModeShared texture and waitUntilCompleted so GPU output is 100% synchronized!
+    MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:tex.pixelFormat
+                                                                                  width:tw
+                                                                                 height:th
+                                                                              mipmapped:NO];
+    sd.storageMode = MTLStorageModeShared;
+    sd.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> sharedTex = [self.mtkView.device newTextureWithDescriptor:sd];
+    id<MTLCommandQueue> q = [self.mtkView.device newCommandQueue];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromTexture:tex
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(tw, th, 1)
+                toTexture:sharedTex
+         destinationSlice:0
+         destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    [sharedTex getBytes:buf bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, tw, th) mipmapLevel:0];
+
+    CGBitmapInfo bi = (tex.pixelFormat == MTLPixelFormatRGBA8Unorm)
+        ? (kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast)
+        : (kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(buf, tw, th, 8, bpr, cs, bi);
+    CGImageRef cg = ctx ? CGBitmapContextCreateImage(ctx) : NULL;
+    if (ctx) CGContextRelease(ctx);
+    CGColorSpaceRelease(cs);
+    free(buf);
+    if (!cg) return nil;
+    UIImage *res = [UIImage imageWithCGImage:cg];
+    CGImageRelease(cg);
+    return res;
 }
 
 - (BOOL)detectIs3DImage:(UIImage *)image {
@@ -400,9 +469,9 @@
 
     [s appendFormat:@"SDK 版本: %@\n", ver ?: @"?"];
     [s appendFormat:@"机型识别: %@ (支持=%@)\n", dev ?: @"?", sup ? @"YES" : @"NO"];
-    [s appendFormat:@"校准状态: %@ (InitRet=%d)\n", cal ? @"已校准 ✓" : @"未校准 ✗", self.initReturnCode];
+    [s appendFormat:@"校准状态: %@ (InitRet=%d MixRet=%d DrawRet=%d)\n", cal ? @"已校准 ✓" : @"未校准 ✗", self.initReturnCode, self.lastMixParamRet, self.lastRenderRet];
     [s appendFormat:@"UUID: %@\n", uuid];
-    [s appendFormat:@"物理屏参数: %dx%d | 渲染目标: %dx%d\n", self.mScreenWidth, self.mScreenHeight, self.mTextureWidth, self.mTextureHeight];
+    [s appendFormat:@"物理屏参数: %dx%d | 渲染目标: %dx%d | 方向:%d\n", self.mScreenWidth, self.mScreenHeight, self.mTextureWidth, self.mTextureHeight, self.s3dOrientation];
 
     [self.apiLock lock];
     id<ProtoMS3DApi> api = self.s3dapi;
@@ -445,7 +514,7 @@
         desc.usage = MTLTextureUsageShaderRead;
         tex = [self.mtkView.device newTextureWithDescriptor:desc];
         self.currentTexture = tex;
-        [self updateS3DParams];
+        self.paramsDirty = YES;
     }
 
     CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
@@ -465,7 +534,6 @@
     CGImageRef cgImg = image.CGImage;
     if (!cgImg) return;
 
-    // Normalize orientation if UIImage has EXIF rotation
     size_t w = CGImageGetWidth(cgImg);
     size_t h = CGImageGetHeight(cgImg);
     if (image.imageOrientation != UIImageOrientationUp) {
@@ -507,7 +575,7 @@
     free(pixels);
 
     self.currentTexture = tex;
-    [self updateS3DParams];
+    self.paramsDirty = YES;
 }
 
 - (void)setHandADImagePath:(NSString *)imagePath {
@@ -520,15 +588,21 @@
     [self.apiLock unlock];
     if (tex) {
         self.currentTexture = tex;
-        [self updateS3DParams];
+        self.paramsDirty = YES;
     }
 }
 
-// MARK: - MTKViewDelegate (1:1 official V3DMTKView)
+// MARK: - MTKViewDelegate (1:1 official V3DMTKView + strict atomic param sync!)
 
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {
-    self.mTextureWidth = (int)MAX(2.0, round(size.width));
-    self.mTextureHeight = (int)MAX(2.0, round(size.height));
+    int dw = (int)MAX(2.0, round(size.width));
+    int dh = (int)MAX(2.0, round(size.height));
+    self.mTextureWidth = dw;
+    self.mTextureHeight = dh;
+    if (!self.lockOrientationForTest) {
+        _s3dOrientation = (dw >= dh) ? 0 : 1;
+    }
+    self.paramsDirty = YES;
     [self updateS3DParams];
 }
 
@@ -539,6 +613,10 @@
     id<CAMetalDrawable> drawable = view.currentDrawable;
     MTLRenderPassDescriptor *rpd = view.currentRenderPassDescriptor;
     if (!drawable || !rpd) return;
+
+    int dw = (int)drawable.texture.width;
+    int dh = (int)drawable.texture.height;
+    if (dw < 2 || dh < 2) return;
 
     UIWindow *win = self.window;
     CGRect rectInWin = win ? [self convertRect:self.bounds toView:win] : self.bounds;
@@ -551,16 +629,49 @@
     self.lastViewRectPx = CGRectMake(viewX, viewY, viewW, viewH);
 
     [self.apiLock lock];
+    // GUARANTEE orientation & drawable size are ALWAYS 100% in sync with real physical drawable!
+    if (dw != self.mTextureWidth || dh != self.mTextureHeight) {
+        self.mTextureWidth = dw;
+        self.mTextureHeight = dh;
+        self.paramsDirty = YES;
+    }
+    if (!self.lockOrientationForTest) {
+        int actualOri = (dw >= dh) ? 0 : 1;
+        if (actualOri != _s3dOrientation) {
+            _s3dOrientation = actualOri;
+            self.paramsDirty = YES;
+        }
+    }
+    if (self.paramsDirty) {
+        [self applyMixParamsLocked];
+    }
+
     [self.s3dapi setDrawable:drawable renderPassDescriptor:rpd];
-    [self.s3dapi RenderByTextureId:tex
-                     inTextureType:self.inTextureType
-                             viewX:viewX
-                             viewY:viewY
-                             viewW:viewW
-                             viewH:viewH];
+    int r = [self.s3dapi RenderByTextureId:tex
+                             inTextureType:self.inTextureType
+                                     viewX:viewX
+                                     viewY:viewY
+                                     viewW:viewW
+                                     viewH:viewH];
+    self.lastRenderRet = r;
     // Immediately clear drawable reference inside iOSMetal3D to prevent pool starvation & SetTextureMixParam skips!
     [self.s3dapi setDrawable:nil renderPassDescriptor:nil];
     [self.apiLock unlock];
+
+    if (self.pendingCaptureBlock) {
+        if (self.captureSkipFrames > 0) {
+            self.captureSkipFrames -= 1;
+        } else {
+            void (^cb)(UIImage * _Nullable, int, int, int, int) = self.pendingCaptureBlock;
+            self.pendingCaptureBlock = nil;
+            // Wait briefly for S3dapi's Metal commandBuffer to finish writing to drawable.texture, then blit!
+            id<MTLTexture> dTex = drawable.texture;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                UIImage *snap = [self imageFromMTLTexture:dTex];
+                cb(snap, dw, dh, viewW, viewH);
+            });
+        }
+    }
 
     self.fpsFrameCount += 1;
     CFTimeInterval now = CACurrentMediaTime();
@@ -579,9 +690,9 @@
     NSString *scaleStr = (self.outscaleType == 0) ? @"满屏" : ((self.outscaleType == 1) ? @"标准" : @"全宽");
     NSString *oriStr = (self.s3dOrientation == 0) ? @"横" : @"竖";
     NSString *eyeStr = self.eyeTrackingEnabled ? (self.eyeDistanceMM > 0 ? [NSString stringWithFormat:@"%dmm", self.eyeDistanceMM] : @"搜眼") : @"关";
-    return [NSString stringWithFormat:@"%.0ffps | %@·%@·%@·%@ | 眼:%@ | %lux%lu",
+    return [NSString stringWithFormat:@"%.0ffps | %@·%@·%@·%@ | 眼:%@ | %dx%d",
             self.renderFPS, modeStr, srcStr, scaleStr, oriStr, eyeStr,
-            (unsigned long)self.currentTexture.width, (unsigned long)self.currentTexture.height];
+            self.mTextureWidth, self.mTextureHeight];
 }
 
 - (void)shutdown {

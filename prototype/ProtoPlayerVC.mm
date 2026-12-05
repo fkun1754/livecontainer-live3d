@@ -126,6 +126,15 @@
                                                    selector:@selector(refreshHUD)
                                                    userInfo:nil
                                                     repeats:YES];
+
+    // Check if USB automation planted Documents/run_selftest.flag -> auto-run GPU pixel self-test!
+    NSString *flagPath = [ProtoDocumentsDir() stringByAppendingPathComponent:@"run_selftest.flag"];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:flagPath]) {
+        [[NSFileManager defaultManager] removeItemAtPath:flagPath error:nil];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self onRunSelfTest];
+        });
+    }
 }
 
 - (void)dealloc {
@@ -136,7 +145,24 @@
 
 - (BOOL)prefersStatusBarHidden { return !self.hudVisible; }
 - (BOOL)shouldAutorotate { return YES; }
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAllButUpsideDown; }
+// 1:1 with official 3DFan Runner/Info.plist: ONLY Portrait & LandscapeRight (slanted lenticular film is asymmetric!)
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskLandscapeRight;
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    int targetOri = (size.width >= size.height) ? 0 : 1;
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        self.v3dView.frame = CGRectMake(0, 0, size.width, size.height);
+        self.v3dView.mtkView.frame = self.v3dView.bounds;
+        self.v3dView.s3dOrientation = targetOri;
+    } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        self.v3dView.frame = self.view.bounds;
+        self.v3dView.mtkView.frame = self.v3dView.bounds;
+        self.v3dView.s3dOrientation = (self.view.bounds.size.width >= self.view.bounds.size.height) ? 0 : 1;
+    }];
+}
 
 // MARK: - HUD Construction
 
@@ -207,6 +233,7 @@
     [btnRow addArrangedSubview:[self makeTopBtn:@"截屏" color:[UIColor colorWithWhite:0.26 alpha:0.95] action:@selector(onCaptureScreenshot)]];
     [btnRow addArrangedSubview:[self makeTopBtn:@"横竖屏" color:[UIColor colorWithWhite:0.26 alpha:0.95] action:@selector(onToggleOrientation)]];
     [btnRow addArrangedSubview:[self makeTopBtn:@"切换测试图" color:[UIColor colorWithWhite:0.26 alpha:0.95] action:@selector(onCycleSample)]];
+    [btnRow addArrangedSubview:[self makeTopBtn:@"GPU自测" color:[UIColor colorWithRed:0.75 green:0.42 blue:0.10 alpha:1.0] action:@selector(onRunSelfTest)]];
     [vStack addArrangedSubview:btnScroll];
 
     self.diagLabel = [[UILabel alloc] init];
@@ -1008,6 +1035,187 @@
 - (void)reloadAfter3DFanSync {
     [self.v3dView reloadCalibrationParams];
     [self showToast:@"已加载 3D饭 同步参数"];
+}
+
+// MARK: - Automated On-Device GPU Pixel Self-Test
+
+static void ProtoAnalyzeImageMetrics(UIImage *img, double *outHGrad, double *outVGrad, double *outMeanLuma, uint64_t *outHash) {
+    *outHGrad = 0; *outVGrad = 0; *outMeanLuma = 0; *outHash = 0;
+    if (!img.CGImage) return;
+    CGImageRef cg = img.CGImage;
+    size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+    if (w < 64 || h < 64) return;
+
+    // Sample a 256x256 center region at 1:1 native pixel resolution!
+    size_t cw = MIN((size_t)256, w);
+    size_t ch = MIN((size_t)256, h);
+    size_t ox = (w - cw) / 2;
+    size_t oy = (h - ch) / 2;
+    CGImageRef sub = CGImageCreateWithImageInRect(cg, CGRectMake(ox, oy, cw, ch));
+    if (!sub) return;
+
+    size_t bpr = cw * 4;
+    uint8_t *px = (uint8_t *)calloc(ch, bpr);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(px, cw, ch, 8, bpr, cs, kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, cw, ch), sub);
+    CGContextRelease(ctx);
+    CGColorSpaceRelease(cs);
+    CGImageRelease(sub);
+
+    double sumH = 0, sumV = 0, sumL = 0;
+    uint64_t hval = 1469598103934665603ULL;
+    for (size_t y = 0; y < ch - 1; y++) {
+        for (size_t x = 0; x < cw - 1; x++) {
+            const uint8_t *p  = px + y * bpr + x * 4;
+            const uint8_t *pr = px + y * bpr + (x + 1) * 4;
+            const uint8_t *pd = px + (y + 1) * bpr + x * 4;
+            int drh = abs((int)p[0] - (int)pr[0]) + abs((int)p[1] - (int)pr[1]) + abs((int)p[2] - (int)pr[2]);
+            int drv = abs((int)p[0] - (int)pd[0]) + abs((int)p[1] - (int)pd[1]) + abs((int)p[2] - (int)pd[2]);
+            sumH += drh / 3.0;
+            sumV += drv / 3.0;
+            sumL += (p[0] + p[1] + p[2]) / 3.0;
+            if ((x & 3) == 0 && (y & 3) == 0) {
+                hval ^= ((uint64_t)p[0] << 16) ^ ((uint64_t)p[1] << 8) ^ (uint64_t)p[2];
+                hval *= 1099511628211ULL;
+            }
+        }
+    }
+    double cnt = (double)((cw - 1) * (ch - 1));
+    *outHGrad = sumH / cnt;
+    *outVGrad = sumV / cnt;
+    *outMeanLuma = sumL / cnt;
+    *outHash = hval;
+    free(px);
+}
+
+static void ProtoSaveCropAndPreview(UIImage *img, NSString *baseName) {
+    if (!img.CGImage) return;
+    NSString *docs = ProtoDocumentsDir();
+    CGImageRef cg = img.CGImage;
+    size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+    // 1. 1:1 native 256x256 center crop (shows exact lenticular pixel stripes!)
+    size_t cw = MIN((size_t)256, w), ch = MIN((size_t)256, h);
+    CGImageRef sub = CGImageCreateWithImageInRect(cg, CGRectMake((w - cw) / 2, (h - ch) / 2, cw, ch));
+    if (sub) {
+        UIImage *crop = [UIImage imageWithCGImage:sub];
+        CGImageRelease(sub);
+        NSData *png = UIImagePNGRepresentation(crop);
+        [png writeToFile:[docs stringByAppendingPathComponent:[NSString stringWithFormat:@"selftest_%@_crop.png", baseName]] atomically:YES];
+    }
+    // 2. Full-frame 640px preview JPEG
+    CGFloat scale = MIN(1.0, 640.0 / MAX((CGFloat)w, (CGFloat)h));
+    CGSize dst = CGSizeMake(round(w * scale), round(h * scale));
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1.0;
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:dst format:fmt];
+    UIImage *prev = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [img drawInRect:CGRectMake(0, 0, dst.width, dst.height)];
+    }];
+    [UIImageJPEGRepresentation(prev, 0.85) writeToFile:[docs stringByAppendingPathComponent:[NSString stringWithFormat:@"selftest_%@_full.jpg", baseName]] atomically:YES];
+}
+
+- (void)onRunSelfTest {
+    [self showToast:@"正在执行实机 GPU 交织全模式自测..."];
+    self.v3dView.lockOrientationForTest = YES;
+
+    int savedOut = self.v3dView.outTextureType;
+    int savedIn  = self.v3dView.inTextureType;
+    int savedSc  = self.v3dView.outscaleType;
+    int savedOri = self.v3dView.s3dOrientation;
+
+    NSString *p1 = ProtoPathForBundleResource(@"preview1.png");
+    NSString *pBg = ProtoPathForBundleResource(@"adjust_bg.jpg");
+    UIImage *imgSBS = p1 ? [UIImage imageWithContentsOfFile:p1] : nil;
+    UIImage *imgTB  = imgSBS ? ([self repackSBSImageToTB:imgSBS] ?: imgSBS) : nil;
+    UIImage *img2D  = pBg ? [UIImage imageWithContentsOfFile:pBg] : imgSBS;
+
+    NSArray<NSDictionary *> *cases = @[
+        @{@"n": @"01_3d_sbs_land",  @"out": @0, @"in": @1, @"sc": @0, @"ori": @0, @"skip": @4,  @"img": @"sbs"},
+        @{@"n": @"02_2d_sbs_land",  @"out": @1, @"in": @1, @"sc": @0, @"ori": @0, @"skip": @4,  @"img": @"sbs"},
+        @{@"n": @"03_3d_tb_land",   @"out": @0, @"in": @2, @"sc": @0, @"ori": @0, @"skip": @4,  @"img": @"tb"},
+        @{@"n": @"04_3d_ai2d_land", @"out": @0, @"in": @0, @"sc": @0, @"ori": @0, @"skip": @14, @"img": @"2d"},
+        @{@"n": @"05_vr180_land",   @"out": @0, @"in": @5, @"sc": @0, @"ori": @0, @"skip": @4,  @"img": @"sbs"},
+        @{@"n": @"06_vr360_land",   @"out": @0, @"in": @7, @"sc": @0, @"ori": @0, @"skip": @4,  @"img": @"sbs"},
+        @{@"n": @"07_3d_sbs_port",  @"out": @0, @"in": @1, @"sc": @0, @"ori": @1, @"skip": @4,  @"img": @"sbs"},
+        @{@"n": @"08_3d_scale_std", @"out": @0, @"in": @1, @"sc": @1, @"ori": @0, @"skip": @4,  @"img": @"sbs"},
+        @{@"n": @"09_3d_scale_fw",  @"out": @0, @"in": @1, @"sc": @2, @"ori": @0, @"skip": @4,  @"img": @"sbs"},
+    ];
+
+    NSMutableString *report = [NSMutableString string];
+    [report appendFormat:@"=== Live3DPrototype LIVE MTKView GPU Self-Test ===\n"];
+    [report appendFormat:@"InitRet=%d | Window=%.0fx%.0f\n", self.v3dView.initReturnCode, self.view.bounds.size.width, self.view.bounds.size.height];
+
+    NSMutableDictionary<NSString *, NSNumber *> *hashes = [NSMutableDictionary dictionary];
+    __block void (^runCase)(NSUInteger idx) = nil;
+    __weak ProtoPlayerVC *weakSelf = self;
+
+    runCase = ^(NSUInteger idx) {
+        ProtoPlayerVC *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (idx >= cases.count) {
+            BOOL diff3Dvs2D = ![hashes[@"01_3d_sbs_land"] isEqualToNumber:hashes[@"02_2d_sbs_land"]];
+            BOOL diffSBSvsTB = ![hashes[@"01_3d_sbs_land"] isEqualToNumber:hashes[@"03_3d_tb_land"]];
+            BOOL diffLandVsPort = ![hashes[@"01_3d_sbs_land"] isEqualToNumber:hashes[@"07_3d_sbs_port"]];
+            BOOL diffVR = ![hashes[@"01_3d_sbs_land"] isEqualToNumber:hashes[@"05_vr180_land"]];
+            BOOL diffScale = ![hashes[@"01_3d_sbs_land"] isEqualToNumber:hashes[@"08_3d_scale_std"]];
+            [report appendString:@"\n--- Automated Pass/Fail ---\n"];
+            [report appendFormat:@"3D vs 2D 切换生效: %@\n", diff3Dvs2D ? @"PASS" : @"FAIL"];
+            [report appendFormat:@"SBS vs TB 切换生效: %@\n", diffSBSvsTB ? @"PASS" : @"FAIL"];
+            [report appendFormat:@"横屏 vs 竖屏 交织旋转生效: %@\n", diffLandVsPort ? @"PASS" : @"FAIL"];
+            [report appendFormat:@"VR 180° 畸变渲染生效: %@\n", diffVR ? @"PASS" : @"FAIL"];
+            [report appendFormat:@"满屏 vs 标准 比例切换生效: %@\n", diffScale ? @"PASS" : @"FAIL"];
+
+            NSString *repPath = [ProtoDocumentsDir() stringByAppendingPathComponent:@"selftest_report.txt"];
+            [report writeToFile:repPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+            strongSelf.v3dView.lockOrientationForTest = NO;
+            strongSelf.v3dView.outTextureType = savedOut;
+            strongSelf.v3dView.inTextureType  = savedIn;
+            strongSelf.v3dView.outscaleType   = savedSc;
+            strongSelf.v3dView.s3dOrientation = savedOri;
+            if (imgSBS) [strongSelf.v3dView showImage:imgSBS];
+
+            UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"GPU 自测完成"
+                                                                        message:report
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+            [ac addAction:[UIAlertAction actionWithTitle:@"复制报告" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                [UIPasteboard generalPasteboard].string = report;
+            }]];
+            [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
+            [strongSelf presentViewController:ac animated:YES completion:nil];
+            runCase = nil;
+            return;
+        }
+
+        NSDictionary *c = cases[idx];
+        NSString *name = c[@"n"];
+        NSString *imgKey = c[@"img"];
+        UIImage *srcImg = [imgKey isEqualToString:@"tb"] ? imgTB : ([imgKey isEqualToString:@"2d"] ? img2D : imgSBS);
+        if (srcImg) [strongSelf.v3dView showImage:srcImg];
+        strongSelf.v3dView.outTextureType = [c[@"out"] intValue];
+        strongSelf.v3dView.inTextureType  = [c[@"in"] intValue];
+        strongSelf.v3dView.outscaleType   = [c[@"sc"] intValue];
+        strongSelf.v3dView.s3dOrientation = [c[@"ori"] intValue];
+        int skip = [c[@"skip"] intValue];
+
+        [strongSelf.v3dView captureNextLiveFrameAfterFrames:skip completion:^(UIImage * _Nullable snap, int dw, int dh, int vw, int vh) {
+            double hg = 0, vg = 0, luma = 0;
+            uint64_t hv = 0;
+            if (snap) {
+                ProtoAnalyzeImageMetrics(snap, &hg, &vg, &luma, &hv);
+                ProtoSaveCropAndPreview(snap, name);
+                hashes[name] = @(hv);
+            }
+            [report appendFormat:@"%-16s | drw:%dx%d vw:%dx%d | H=%.1f V=%.1f H/V=%.2f | L=%.1f | hash=%016llx | mix=%d draw=%d\n",
+             name.UTF8String, dw, dh, vw, vh,
+             hg, vg, (vg > 0.01 ? hg / vg : 0.0), luma, hv,
+             strongSelf.v3dView.lastMixParamRet, strongSelf.v3dView.lastRenderRet];
+            runCase(idx + 1);
+        }];
+    };
+
+    runCase(0);
 }
 
 // MARK: - HUD Refresh Loop

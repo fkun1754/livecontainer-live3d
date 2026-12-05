@@ -29,6 +29,15 @@ renderPassDescriptor:(nullable MTLRenderPassDescriptor *)rpd;
              displaywidth:(int)dispW
             displayHeight:(int)dispH
              outscaleType:(int)scaleType
+              orientation:(int)orientation;
+
+- (int)SetTextureMixParam:(int)flipX
+             texturewidth:(int)texW
+            textureHeight:(int)texH
+           outTextureType:(int)outType
+             displaywidth:(int)dispW
+            displayHeight:(int)dispH
+             outscaleType:(int)scaleType
               orientation:(int)orientation
          colorPixelFormat:(MTLPixelFormat)pixelFormat;
 
@@ -38,6 +47,7 @@ renderPassDescriptor:(nullable MTLRenderPassDescriptor *)rpd;
                    viewY:(int)viewY
                    viewW:(int)viewW
                    viewH:(int)viewH;
+- (nullable id<MTLTexture>)GetOutTextureId;
 
 // VR Panorama, Zoom, Pan, Rotate, AI Depth, Screenshot
 - (void)swipeGesture:(float)ratioX ratioY:(float)ratioY fov:(float)fov;

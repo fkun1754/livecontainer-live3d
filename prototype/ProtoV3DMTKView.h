@@ -32,6 +32,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) int outscaleType;
 // orientation: 0 = Landscape, 1 = Portrait
 @property (nonatomic, assign) int s3dOrientation;
+// When YES, drawInMTKView will NOT auto-override s3dOrientation (used for self-test)
+@property (nonatomic, assign) BOOL lockOrientationForTest;
 
 @property (nonatomic, assign) BOOL plusModeEnabled;
 @property (nonatomic, assign) BOOL eyeTrackingEnabled;
@@ -48,6 +50,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) int eyeDistanceMM;
 @property (nonatomic, readonly) float renderFPS;
 @property (nonatomic, readonly) int initReturnCode;
+@property (nonatomic, readonly) int lastMixParamRet;
+@property (nonatomic, readonly) int lastRenderRet;
 @property (nonatomic, readonly, copy) NSString *debugSummary;
 @property (nonatomic, copy, nullable) void (^onEyeStatusChanged)(int distanceMM);
 
@@ -76,6 +80,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 // 3D Screenshot (official -[MS3DApi getVideoShotImage] with MTKView fallback)
 - (nullable UIImage *)capture3DScreenshot;
+
+// Captures the ACTUAL rendered GPU pixels from the live MTKView drawable.texture (exact on-screen output!)
+- (void)captureNextLiveFrameAfterFrames:(int)skipFrames completion:(void (^)(UIImage * _Nullable image, int dw, int dh, int viewW, int viewH))completion;
 
 // Calibration & Optical Lab helpers
 - (void)reloadCalibrationParams;

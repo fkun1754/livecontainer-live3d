@@ -416,8 +416,10 @@
 @property (nonatomic, assign) BOOL isRunning;
 @property (nonatomic, assign) BOOL isFinished;
 @property (nonatomic, assign) BOOL switchedToVGA;
+@property (nonatomic, assign) BOOL switchingPreset;
 @property (nonatomic, assign) NSInteger frameCounter;
 @property (nonatomic, assign) CGFloat savedBrightness;
+@property (nonatomic, strong) NSMutableString *calibLog;
 @end
 
 @implementation ProtoAutoCalibVC
@@ -563,7 +565,9 @@
     self.isFinished = NO;
     self.isRunning = YES;
     self.switchedToVGA = NO;
+    self.switchingPreset = NO;
     self.frameCounter = 0;
+    self.calibLog = [NSMutableString stringWithString:@"[AutoCalib] start\n"];
 
     [UIScreen mainScreen].brightness = 1.0;
     [UIApplication sharedApplication].idleTimerDisabled = YES;
@@ -580,15 +584,41 @@
     ProtoSetSpoofBundleID(YES);
     int ret = [api AutoAdjustInit:self.patternContainer];
     ProtoSetSpoofBundleID(NO);
+    [self.calibLog appendFormat:@"AutoAdjustInit ret=%d\n", ret];
 
     if (ret < 0) {
         self.statusLabel.text = [NSString stringWithFormat:@"AutoAdjustInit 失败 (码 %d)", ret];
         self.isRunning = NO;
+        [self flushCalibLog];
         return;
+    }
+
+    // 1:1 with official AJAtViewController::viewDidAppear: (0x10004c6ac..0x10004c6d4):
+    // Immediately configure SetTextureMixParam with nativeBounds MAX/MIN!
+    CGRect nb = [UIScreen mainScreen].nativeBounds;
+    int nw = (int)round(nb.size.width);
+    int nh = (int)round(nb.size.height);
+    int maxSide = MAX(nw, nh);
+    int minSide = MIN(nw, nh);
+    if ([api respondsToSelector:@selector(SetTextureMixParam:texturewidth:textureHeight:outTextureType:displaywidth:displayHeight:outscaleType:orientation:)]) {
+        int mret = [api SetTextureMixParam:1
+                              texturewidth:maxSide
+                             textureHeight:minSide
+                            outTextureType:0
+                              displaywidth:maxSide
+                             displayHeight:maxSide
+                              outscaleType:1
+                               orientation:0];
+        [self.calibLog appendFormat:@"SetTextureMixParam(%d,%d) ret=%d\n", maxSide, minSide, mret];
     }
 
     self.guideOverlay.hidden = YES;
     [self startFrontCamera];
+}
+
+- (void)flushCalibLog {
+    NSString *p = [ProtoDocumentsDir() stringByAppendingPathComponent:@"live3d_autocalib.log"];
+    [self.calibLog writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
 - (void)onAbortTap {
@@ -600,8 +630,9 @@
 }
 
 - (void)startFrontCamera {
-    dispatch_async(self.cameraQueue, ^{
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         AVCaptureSession *session = [[AVCaptureSession alloc] init];
+        [session beginConfiguration];
         if ([session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
             session.sessionPreset = AVCaptureSessionPreset1280x720;
         } else {
@@ -623,6 +654,7 @@
         }
         AVCaptureDeviceInput *input = cam ? [AVCaptureDeviceInput deviceInputWithDevice:cam error:nil] : nil;
         if (!input || ![session canAddInput:input]) {
+            [session commitConfiguration];
             dispatch_async(dispatch_get_main_queue(), ^{
                 self.guideOverlay.hidden = NO;
                 self.statusLabel.text = @"前置摄像头启动失败。";
@@ -632,11 +664,23 @@
         }
         [session addInput:input];
 
+        // 1:1 with official AJAtViewController::viewDidLoad (0x10004bab0..0x10004bbec):
+        // '420f' (kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) + LandscapeLeft + Mirrored!
         AVCaptureVideoDataOutput *output = [[AVCaptureVideoDataOutput alloc] init];
-        output.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA) };
+        output.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) };
         output.alwaysDiscardsLateVideoFrames = YES;
         [output setSampleBufferDelegate:self queue:self.cameraQueue];
         if ([session canAddOutput:output]) [session addOutput:output];
+        [session commitConfiguration];
+
+        for (AVCaptureConnection *conn in output.connections) {
+            if (conn.isVideoOrientationSupported) {
+                conn.videoOrientation = AVCaptureVideoOrientationLandscapeLeft;
+            }
+            if (conn.isVideoMirroringSupported) {
+                conn.videoMirrored = YES;
+            }
+        }
 
         self.captureSession = session;
         [session startRunning];
@@ -648,42 +692,87 @@
     AVCaptureSession *s = self.captureSession;
     self.captureSession = nil;
     if (s) {
-        dispatch_async(self.cameraQueue, ^{
+        // NEVER call stopRunning on self.cameraQueue (deadlocks with sampleBufferDelegate)!
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
             if (s.isRunning) [s stopRunning];
         });
     }
 }
 
+- (void)startVgaAsync {
+    AVCaptureSession *s = self.captureSession;
+    if (!s) return;
+    self.switchingPreset = YES;
+    // 1:1 with official AJAtViewController::startVga (0x10004cf6c..0x10004d0c8):
+    // MUST run on a separate global queue — calling stopRunning inside cameraQueue DEADLOCKS!
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        if (s.isRunning) [s stopRunning];
+        if ([s canSetSessionPreset:AVCaptureSessionPreset640x480]) {
+            s.sessionPreset = AVCaptureSessionPreset640x480;
+        }
+        // Re-apply orientation/mirroring after preset switch
+        for (AVCaptureOutput *out in s.outputs) {
+            for (AVCaptureConnection *conn in out.connections) {
+                if (conn.isVideoOrientationSupported) conn.videoOrientation = AVCaptureVideoOrientationLandscapeLeft;
+                if (conn.isVideoMirroringSupported) conn.videoMirrored = YES;
+            }
+        }
+        [s startRunning];
+        self.switchingPreset = NO;
+    });
+}
+
+// 1:1 with official AJAtViewController::imageFromPixelBuffer: (0x10004ce54..0x10004cf40):
+// Extracts Y-plane grayscale image from '420f' pixel buffer.
 - (nullable UIImage *)imageFromPixelBuffer:(CVImageBufferRef)pb {
     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-    void *base = CVPixelBufferGetBaseAddress(pb);
-    size_t bpr = CVPixelBufferGetBytesPerRow(pb);
-    size_t w = CVPixelBufferGetWidth(pb);
-    size_t h = CVPixelBufferGetHeight(pb);
-    if (!base || w < 32 || h < 32) {
-        CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-        return nil;
+    UIImage *img = nil;
+    if (CVPixelBufferIsPlanar(pb) && CVPixelBufferGetPlaneCount(pb) > 0) {
+        void *base = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+        size_t w = CVPixelBufferGetWidthOfPlane(pb, 0);
+        size_t h = CVPixelBufferGetHeightOfPlane(pb, 0);
+        size_t bpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+        if (base && w >= 32 && h >= 32) {
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
+            CGContextRef ctx = CGBitmapContextCreate(base, w, h, 8, bpr, cs, kCGImageAlphaNone);
+            CGImageRef cg = ctx ? CGBitmapContextCreateImage(ctx) : NULL;
+            if (ctx) CGContextRelease(ctx);
+            CGColorSpaceRelease(cs);
+            if (cg) {
+                img = [UIImage imageWithCGImage:cg];
+                CGImageRelease(cg);
+            }
+        }
+    } else {
+        void *base = CVPixelBufferGetBaseAddress(pb);
+        size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+        size_t w = CVPixelBufferGetWidth(pb);
+        size_t h = CVPixelBufferGetHeight(pb);
+        if (base && w >= 32 && h >= 32) {
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGContextRef ctx = CGBitmapContextCreate(base, w, h, 8, bpr, cs,
+                                                     kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+            CGImageRef cg = ctx ? CGBitmapContextCreateImage(ctx) : NULL;
+            if (ctx) CGContextRelease(ctx);
+            CGColorSpaceRelease(cs);
+            if (cg) {
+                img = [UIImage imageWithCGImage:cg];
+                CGImageRelease(cg);
+            }
+        }
     }
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(base, w, h, 8, bpr, cs,
-                                             kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
-    CGImageRef cg = ctx ? CGBitmapContextCreateImage(ctx) : NULL;
-    if (ctx) CGContextRelease(ctx);
-    CGColorSpaceRelease(cs);
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-    if (!cg) return nil;
-    UIImage *img = [UIImage imageWithCGImage:cg];
-    CGImageRelease(cg);
     return img;
 }
 
 - (void)captureOutput:(AVCaptureOutput *)output
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
        fromConnection:(AVCaptureConnection *)connection {
-    if (!self.isRunning || self.isFinished || !self.s3dapi) return;
+    if (!self.isRunning || self.isFinished || self.switchingPreset || !self.s3dapi) return;
 
     self.frameCounter += 1;
-    if ((self.frameCounter % 5) != 0) return;
+    if (self.frameCounter < 5) return;
+    self.frameCounter = 0;
 
     CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pb) return;
@@ -697,18 +786,18 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         status = 0;
     }
 
+    [self.calibLog appendFormat:@"frame(%dx%d) status=%d\n", (int)img.size.width, (int)img.size.height, status];
     if (status == 7 && !self.switchedToVGA) {
         self.switchedToVGA = YES;
-        AVCaptureSession *s = self.captureSession;
-        if (s && [s canSetSessionPreset:AVCaptureSessionPreset640x480]) {
-            [s stopRunning];
-            s.sessionPreset = AVCaptureSessionPreset640x480;
-            [s startRunning];
-        }
+        [self.calibLog appendString:@"-> startVgaAsync!\n"];
+        [self flushCalibLog];
+        [self startVgaAsync];
     } else if (status == 10 || status == 104 || status == 1) {
         self.isFinished = YES;
         [self stopSession];
         if ([self.s3dapi respondsToSelector:@selector(setSave)]) [self.s3dapi setSave];
+        [self.calibLog appendFormat:@"-> SUCCESS status=%d\n", status];
+        [self flushCalibLog];
         dispatch_async(dispatch_get_main_queue(), ^{
             self.guideOverlay.hidden = NO;
             self.titleLabel.text = @"自动校准成功";
@@ -718,6 +807,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     } else if (status < 0) {
         self.isFinished = YES;
         [self stopSession];
+        [self.calibLog appendFormat:@"-> ERROR status=%d\n", status];
+        [self flushCalibLog];
         dispatch_async(dispatch_get_main_queue(), ^{
             self.guideOverlay.hidden = NO;
             self.titleLabel.text = @"自动校准失败";
