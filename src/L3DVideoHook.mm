@@ -455,7 +455,7 @@ static void swizzled_sbdlLayoutSublayers(AVSampleBufferDisplayLayer *self, SEL _
 static IMP orig_renderbufferStorage = NULL;
 static BOOL swizzled_renderbufferStorage(EAGLContext *self, SEL _cmd, NSUInteger target, id<EAGLDrawable> drawable) {
     BOOL ok = ((BOOL (*)(id, SEL, NSUInteger, id<EAGLDrawable>))orig_renderbufferStorage)(self, _cmd, target, drawable);
-    if (ok && [drawable isKindOfClass:[CAEAGLLayer class]]) {
+    if (ok && [(id)drawable isKindOfClass:[CAEAGLLayer class]]) {
         objc_setAssociatedObject(self, kL3DEAGLLayerKey, drawable, OBJC_ASSOCIATION_ASSIGN);
     }
     return ok;
