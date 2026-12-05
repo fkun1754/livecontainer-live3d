@@ -1,5 +1,6 @@
 #import "L3DMetalHook.h"
 #import "L3DEngine.h"
+#import "L3DPathAndHooks.h"
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 
@@ -173,6 +174,14 @@ static id<CAMetalDrawable> swizzled_nextDrawable(CAMetalLayer *self, SEL _cmd) {
         return real;
     }
 
+    static int metalLogCnt = 0;
+    if (metalLogCnt++ < 5) {
+        L3DDiagLog(@"MetalHook nextDrawable: layer=%@ size=%lux%lu fmt=%lu fbOnly=%d",
+                   NSStringFromClass(self.class),
+                   (unsigned long)realTex.width, (unsigned long)realTex.height,
+                   (unsigned long)realTex.pixelFormat, (int)self.framebufferOnly);
+    }
+
     id<MTLTexture> capTex = L3DGetCaptureTextureForLayer(self, realTex);
     if (!capTex) {
         return real;
@@ -225,6 +234,32 @@ static void swizzled_commit(id<MTLCommandBuffer> self, SEL _cmd) {
     }
 }
 
+static void L3DHookCommandBufferClass(Class cbCls, NSMutableSet<NSString *> *hooked) {
+    if (!cbCls) return;
+    NSString *clsName = NSStringFromClass(cbCls);
+    if ([hooked containsObject:clsName]) return;
+    [hooked addObject:clsName];
+
+    // Check which class in the hierarchy actually implements presentDrawable: & commit
+    Method mPres1 = class_getInstanceMethod(cbCls, @selector(presentDrawable:));
+    if (mPres1 && orig_presentDrawable == NULL) {
+        orig_presentDrawable = method_setImplementation(mPres1, (IMP)swizzled_presentDrawable);
+    }
+    Method mPres2 = class_getInstanceMethod(cbCls, @selector(presentDrawable:atTime:));
+    if (mPres2 && orig_presentDrawableAtTime == NULL) {
+        orig_presentDrawableAtTime = method_setImplementation(mPres2, (IMP)swizzled_presentDrawableAtTime);
+    }
+    Method mPres3 = class_getInstanceMethod(cbCls, @selector(presentDrawable:afterMinimumDuration:));
+    if (mPres3 && orig_presentDrawableAfterMin == NULL) {
+        orig_presentDrawableAfterMin = method_setImplementation(mPres3, (IMP)swizzled_presentDrawableAfterMin);
+    }
+    Method mCommit = class_getInstanceMethod(cbCls, @selector(commit));
+    if (mCommit && orig_commit == NULL) {
+        orig_commit = method_setImplementation(mCommit, (IMP)swizzled_commit);
+    }
+    L3DDiagLog(@"MetalHook hooked commandBuffer class %@", clsName);
+}
+
 void L3DInstallMetalHooks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -234,29 +269,13 @@ void L3DInstallMetalHooks(void) {
             orig_nextDrawable = method_setImplementation(mNext, (IMP)swizzled_nextDrawable);
         }
 
-        // Discover the concrete private MTLCommandBuffer class at runtime
+        // Discover concrete private MTLCommandBuffer classes for both retained & unretained (used by libmpv/MoltenVK!)
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [dev newCommandQueue];
-        id<MTLCommandBuffer> sampleCB = [queue commandBuffer];
-        if (sampleCB) {
-            Class cbCls = object_getClass(sampleCB);
-            Method mPres1 = class_getInstanceMethod(cbCls, @selector(presentDrawable:));
-            if (mPres1) {
-                orig_presentDrawable = method_setImplementation(mPres1, (IMP)swizzled_presentDrawable);
-            }
-            Method mPres2 = class_getInstanceMethod(cbCls, @selector(presentDrawable:atTime:));
-            if (mPres2) {
-                orig_presentDrawableAtTime = method_setImplementation(mPres2, (IMP)swizzled_presentDrawableAtTime);
-            }
-            Method mPres3 = class_getInstanceMethod(cbCls, @selector(presentDrawable:afterMinimumDuration:));
-            if (mPres3) {
-                orig_presentDrawableAfterMin = method_setImplementation(mPres3, (IMP)swizzled_presentDrawableAfterMin);
-            }
-            Method mCommit = class_getInstanceMethod(cbCls, @selector(commit));
-            if (mCommit) {
-                orig_commit = method_setImplementation(mCommit, (IMP)swizzled_commit);
-            }
-            NSLog(@"[Live3D] Installed Metal hooks on CAMetalLayer & %@", NSStringFromClass(cbCls));
-        }
+        NSMutableSet<NSString *> *hooked = [NSMutableSet set];
+        id<MTLCommandBuffer> cb1 = [queue commandBuffer];
+        if (cb1) L3DHookCommandBufferClass(object_getClass(cb1), hooked);
+        id<MTLCommandBuffer> cb2 = [queue commandBufferWithUnretainedReferences];
+        if (cb2) L3DHookCommandBufferClass(object_getClass(cb2), hooked);
     });
 }

@@ -29,4 +29,7 @@ void L3DSetSpoofBundleIDOnCurrentThread(BOOL spoof);
 // Helper to resolve a file inside Live3DResources (or TDBundle.bundle)
 NSString * _Nullable L3DPathForResourceFile(NSString *filename);
 
+// Appends a diagnostic log line to Live3DConfig/live3d_diag.log (readable over USB!)
+void L3DDiagLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+
 NS_ASSUME_NONNULL_END

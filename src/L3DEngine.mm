@@ -58,13 +58,35 @@ NSNotificationName const L3DEngineStateDidChangeNotification = @"L3DEngineStateD
 }
 
 - (BOOL)isCalibrated {
+    NSString *showPath = [L3DGetSharedConfigDir() stringByAppendingPathComponent:@"showpara.json"];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:showPath]) {
+        return YES;
+    }
     if (!L3DLoadS3DApiAndInstallResourceHooks()) return NO;
     Class apiCls = L3DGetMS3DApiClass();
     if (apiCls && [apiCls respondsToSelector:@selector(checkADJustData)]) {
         return [(id)apiCls checkADJustData];
     }
-    NSString *adjPath = [L3DGetSharedConfigDir() stringByAppendingPathComponent:@"adjust.json"];
-    return [[NSFileManager defaultManager] fileExistsAtPath:adjPath];
+    return NO;
+}
+
+- (nullable NSString *)readUUIDFromLocalConfig {
+    for (NSString *fn in @[@"showpara.json", @"para.json"]) {
+        NSString *p = [L3DGetSharedConfigDir() stringByAppendingPathComponent:fn];
+        NSData *d = [NSData dataWithContentsOfFile:p];
+        if (!d) continue;
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+        if ([json isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *data = json[@"Data"];
+            if ([data isKindOfClass:[NSDictionary class]]) {
+                NSString *uuid = data[@"UUID"];
+                if ([uuid isKindOfClass:[NSString class]] && uuid.length > 6) {
+                    return uuid;
+                }
+            }
+        }
+    }
+    return nil;
 }
 
 - (NSString *)prefsFilePath {
@@ -125,16 +147,19 @@ NSNotificationName const L3DEngineStateDidChangeNotification = @"L3DEngineStateD
         return NO;
     }
 
+    NSString *savedUUID = [self readUUIDFromLocalConfig];
     L3DSetSpoofBundleIDOnCurrentThread(YES);
     int ret = -1;
-    if ([api respondsToSelector:@selector(InitMetalWithDebug:)]) {
+    if (savedUUID.length && [api respondsToSelector:@selector(InitMetalWithDebug:uuid:)]) {
+        ret = [api InitMetalWithDebug:device uuid:savedUUID];
+    } else if ([api respondsToSelector:@selector(InitMetalWithDebug:)]) {
         ret = [api InitMetalWithDebug:device];
     } else if ([api respondsToSelector:@selector(InitMetal:)]) {
         ret = [api InitMetal:device];
     }
     L3DSetSpoofBundleIDOnCurrentThread(NO);
 
-    NSLog(@"[Live3D] MS3DApi init returned %d (device=%@, calibrated=%d)", ret, device.name, (int)self.isCalibrated);
+    L3DDiagLog(@"MS3DApi init ret=%d device=%@ uuid=%@ calibrated=%d", ret, device.name, savedUUID ?: @"(none)", (int)self.isCalibrated);
 
     self.api = api;
     self.device = device;
@@ -263,7 +288,7 @@ NSNotificationName const L3DEngineStateDidChangeNotification = @"L3DEngineStateD
         // CRITICAL (verified from S3dapi iOSMetalDraw::draw @ 0xcae38):
         // outTextureType == 0 -> S3DParam::SetOutputType(2) -> calls Draw3DTemplate (3D LENTICULAR OUTPUT!)
         // outTextureType != 0 -> S3DParam::SetOutputType(1) -> 2D passthrough!
-        [self.api SetTextureMixParam:flipXVal
+        int mixRet = [self.api SetTextureMixParam:flipXVal
                         texturewidth:texW
                        textureHeight:texH
                       outTextureType:0
@@ -272,6 +297,8 @@ NSNotificationName const L3DEngineStateDidChangeNotification = @"L3DEngineStateD
                         outscaleType:scaleType
                          orientation:orientation
                     colorPixelFormat:fmt];
+        L3DDiagLog(@"SetTextureMixParam ret=%d backend=%@ in=%dx%d disp=%dx%d fmt=%lu ori=%d scale=%d flipX=%d inType=%d",
+                   mixRet, backendName, texW, texH, dispW, dispH, (unsigned long)fmt, orientation, scaleType, flipXVal, inType);
         self.lastTexW = texW;
         self.lastTexH = texH;
         self.lastDispW = dispW;
@@ -292,8 +319,16 @@ NSNotificationName const L3DEngineStateDidChangeNotification = @"L3DEngineStateD
                                     viewH:dispH];
     if (res >= 0) {
         self.renderedFrameCount += 1;
+        if (self.renderedFrameCount == 1 || self.renderedFrameCount == 60) {
+            L3DDiagLog(@"RenderByTextureId OK count=%lu backend=%@ res=%d", (unsigned long)self.renderedFrameCount, backendName, res);
+        }
         if (backendName.length) {
             self.lastRenderBackend = backendName;
+        }
+    } else {
+        static int errLogCount = 0;
+        if (errLogCount++ < 5) {
+            L3DDiagLog(@"RenderByTextureId FAILED res=%d backend=%@", res, backendName);
         }
     }
     [self.renderLock unlock];

@@ -1,6 +1,7 @@
 #import "L3DVideoHook.h"
 #import "L3DEngine.h"
 #import "L3DMetalHook.h"
+#import "L3DPathAndHooks.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreVideo/CoreVideo.h>
@@ -94,8 +95,22 @@ static const void *kL3DBusyFlagKey = &kL3DBusyFlagKey;
     });
 }
 
-- (void)scanSublayersRecursively:(CALayer *)layer {
-    if (!layer) return;
+- (void)scanSublayersRecursively:(CALayer *)layer depth:(int)depth summary:(NSMutableArray<NSString *> *)summary {
+    if (!layer || depth > 25) return;
+    NSString *clsName = NSStringFromClass(layer.class);
+    BOOL interesting = ([layer isKindOfClass:[AVPlayerLayer class]] ||
+                        [layer isKindOfClass:[AVSampleBufferDisplayLayer class]] ||
+                        [layer isKindOfClass:[CAMetalLayer class]] ||
+                        [layer isKindOfClass:[CAEAGLLayer class]] ||
+                        [clsName containsString:@"Video"] ||
+                        [clsName containsString:@"Player"] ||
+                        [clsName containsString:@"MPV"] ||
+                        [clsName containsString:@"Metal"] ||
+                        [clsName containsString:@"GL"]);
+    if (interesting && layer.bounds.size.width >= 50 && layer.bounds.size.height >= 50) {
+        [summary addObject:[NSString stringWithFormat:@"%@(%.0fx%.0f,hidden=%d)",
+                            clsName, layer.bounds.size.width, layer.bounds.size.height, (int)layer.hidden]];
+    }
     if ([layer isKindOfClass:[AVPlayerLayer class]]) {
         AVPlayerLayer *pl = (AVPlayerLayer *)layer;
         [self.playerLayers addObject:pl];
@@ -104,7 +119,7 @@ static const void *kL3DBusyFlagKey = &kL3DBusyFlagKey;
         }
     }
     for (CALayer *sub in [layer.sublayers copy]) {
-        [self scanSublayersRecursively:sub];
+        [self scanSublayersRecursively:sub depth:depth + 1 summary:summary];
     }
 }
 
@@ -115,15 +130,18 @@ static const void *kL3DBusyFlagKey = &kL3DBusyFlagKey;
         });
         return;
     }
+    NSMutableArray<NSString *> *summary = [NSMutableArray array];
     if (@available(iOS 13.0, *)) {
         for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
             if ([scene isKindOfClass:[UIWindowScene class]]) {
                 for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                    [self scanSublayersRecursively:w.layer];
+                    [self scanSublayersRecursively:w.layer depth:0 summary:summary];
                 }
             }
         }
     }
+    L3DDiagLog(@"Window scan found render layers (%lu): %@",
+               (unsigned long)summary.count, [summary componentsJoinedByString:@", "]);
 }
 
 - (AVPlayerItemVideoOutput *)attachOutputIfNeededForPlayer:(AVPlayer *)player {

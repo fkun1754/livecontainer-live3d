@@ -13,6 +13,7 @@
 @optional
 - (int)InitMetal:(id<MTLDevice>)device;
 - (int)InitMetalWithDebug:(id<MTLDevice>)device;
+- (int)InitMetalWithDebug:(id<MTLDevice>)device uuid:(NSString *)uuid;
 - (int)InitMetalWithUUID:(id<MTLDevice>)device uuid:(NSString *)uuid;
 - (int)initS3DParam:(BOOL)isDebug;
 - (int)shutDown;

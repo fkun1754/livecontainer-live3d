@@ -1,4 +1,5 @@
 #import "L3DPathAndHooks.h"
+#import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
 #import <pthread.h>
@@ -76,6 +77,38 @@ NSString *L3DGetResourceDir(void) {
 NSString *L3DGetSharedConfigDir(void) {
     L3DInitDirectoriesIfNeeded();
     return gSharedConfigDir;
+}
+
+void L3DDiagLog(NSString *fmt, ...) {
+    static dispatch_queue_t logQ = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        logQ = dispatch_queue_create("com.live3d.diaglog", DISPATCH_QUEUE_SERIAL);
+    });
+    va_list args;
+    va_start(args, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
+    NSLog(@"[Live3D] %@", msg);
+    dispatch_async(logQ, ^{
+        NSString *logPath = [L3DGetSharedConfigDir() stringByAppendingPathComponent:@"live3d_diag.log"];
+        NSString *line = [NSString stringWithFormat:@"[%.2f] %@\n", CACurrentMediaTime(), msg];
+        NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:logPath]) {
+            [d writeToFile:logPath atomically:YES];
+        } else {
+            NSDictionary *attrs = [fm attributesOfItemAtPath:logPath error:nil];
+            if ([attrs fileSize] > 65536) {
+                [d writeToFile:logPath atomically:YES];
+            } else {
+                NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
+                [fh seekToEndOfFile];
+                [fh writeData:d];
+                [fh closeFile];
+            }
+        }
+    });
 }
 
 NSString * _Nullable L3DPathForResourceFile(NSString *filename) {

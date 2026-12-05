@@ -156,10 +156,24 @@
         return;
     }
 
-    // Dim the guide card slightly so maximum screen area reflects into the mirror
-    self.guideCard.alpha = 0.72;
-    self.statusLabel.text = @"正在通过前置摄像头自动扫描镜面条纹，请勿移动手机...";
+    // Dim/hide the guide card completely so 100% of top/mid/bottom green & blue
+    // calibration blocks reflect cleanly into the mirror (matching official 3DFan!).
+    self.guideCard.hidden = YES;
+    UITapGestureRecognizer *abortTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onAbortTap)];
+    abortTap.numberOfTapsRequired = 3;
+    [self.view addGestureRecognizer:abortTap];
     [self startFrontCamera];
+}
+
+- (void)onAbortTap {
+    if (self.isRunning && !self.isFinished) {
+        [self stopCamera];
+        self.guideCard.hidden = NO;
+        self.guideCard.alpha = 1.0;
+        self.statusLabel.text = @"已手动中止自动校准，可点击重试或返回。";
+        [self.startButton setTitle:@"重新自动校准" forState:UIControlStateNormal];
+        self.startButton.enabled = YES;
+    }
 }
 
 - (void)markAllMetalLayersUnder:(CALayer *)layer {
@@ -252,6 +266,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         [self stopCamera];
         [[L3DEngine shared] saveCalibration];
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.guideCard.hidden = NO;
             self.guideCard.alpha = 1.0;
             self.statusLabel.text = @"自动校准成功！校准参数已保存至 LiveContainer 全局共享目录，所有应用通用。";
             [self.startButton setTitle:@"已完成" forState:UIControlStateNormal];
@@ -261,6 +276,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         self.isFinished = YES;
         [self stopCamera];
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.guideCard.hidden = NO;
             self.guideCard.alpha = 1.0;
             self.statusLabel.text = [NSString stringWithFormat:@"自动校准未能识别镜面图像 (码 %d)。请调整手机与镜子距离、确保光线充足后点击重试，或改用手动校准。", status];
             [self.startButton setTitle:@"重新自动校准" forState:UIControlStateNormal];
@@ -295,6 +311,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 @property (nonatomic, strong) UISlider *slider;
 @property (nonatomic, strong) UIButton *prevBtn;
 @property (nonatomic, strong) UIButton *nextOrSaveBtn;
+@property (nonatomic, strong) UIView *guideLineV1;
+@property (nonatomic, strong) UIView *guideLineV2;
+@property (nonatomic, strong) UIView *guideLineH;
 @end
 
 @implementation L3DManualCalibVC
@@ -335,8 +354,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     id<MTLDevice> dev = self.mtkView.device;
     if (!dev) return;
 
-    // Prefer official newredblue.png / adjust08.png
-    for (NSString *fname in @[@"newredblue.png", @"adjust08.png"]) {
+    // Prefer official adjust08.png (3D giraffe from TDBundle.bundle, matching official V2!)
+    for (NSString *fname in @[@"adjust08.png", @"newredblue.png"]) {
         NSString *path = L3DPathForResourceFile(fname);
         if (path) {
             MTKTextureLoader *loader = [[MTKTextureLoader alloc] initWithDevice:dev];
@@ -375,6 +394,22 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 }
 
 - (void)buildOverlayUI {
+    // Official V2 thin green reference guide lines
+    self.guideLineV1 = [[UIView alloc] init];
+    self.guideLineV1.backgroundColor = [UIColor colorWithRed:0.1 green:1.0 blue:0.2 alpha:0.85];
+    self.guideLineV1.userInteractionEnabled = NO;
+    [self.view addSubview:self.guideLineV1];
+
+    self.guideLineV2 = [[UIView alloc] init];
+    self.guideLineV2.backgroundColor = [UIColor colorWithRed:0.1 green:1.0 blue:0.2 alpha:0.85];
+    self.guideLineV2.userInteractionEnabled = NO;
+    [self.view addSubview:self.guideLineV2];
+
+    self.guideLineH = [[UIView alloc] init];
+    self.guideLineH.backgroundColor = [UIColor colorWithRed:0.1 green:1.0 blue:0.2 alpha:0.85];
+    self.guideLineH.userInteractionEnabled = NO;
+    [self.view addSubview:self.guideLineH];
+
     UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark];
     UIVisualEffectView *card = [[UIVisualEffectView alloc] initWithEffect:blur];
     card.layer.cornerRadius = 16;
@@ -481,43 +516,60 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     return b;
 }
 
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGRect b = self.view.bounds;
+    self.guideLineV1.frame = CGRectMake(round(b.size.width * 0.25), 0, 1.5, b.size.height);
+    self.guideLineV2.frame = CGRectMake(round(b.size.width * 0.75), 0, 1.5, b.size.height);
+    self.guideLineH.frame = CGRectMake(0, round(b.size.height * 0.5), b.size.width, 1.5);
+}
+
 - (void)enterStep:(NSInteger)step {
     self.step = step;
     L3DEngine *e = [L3DEngine shared];
 
     if (step == 1) {
-        // Official Step 1: handAdjust:1 renders built-in slanted black/white stripes!
+        // Official V2 Step 1: handAdjust:1 (green square + vertical guide lines)
         [e beginManualAdjustStep:1];
+        self.guideLineV1.hidden = NO;
+        self.guideLineV2.hidden = NO;
+        self.guideLineH.hidden = YES;
         self.baseRotate = e.userRotate;
         self.slider.minimumValue = -10.0f;
         self.slider.maximumValue = 10.0f;
         self.slider.value = 0.0f;
-        self.stepTitleLabel.text = @"手动校准 (第 1/3 步：调直斜纹)";
-        self.hintLabel.text = @"人眼距离手机中心约 35cm 正视屏幕，滑动滑杆或点 +/- 按钮，使黑白条纹完全竖直平行于手机边框。";
+        self.stepTitleLabel.text = @"手动校准 (第 1/3 步：对齐竖向条纹)";
+        self.hintLabel.text = @"正视屏幕约 30~35cm，滑动滑杆或点 +/-，使绿色方块中的斜纹/明暗边缘与两条绿色参考线完全平行。";
         self.prevBtn.hidden = YES;
         [self.nextOrSaveBtn setTitle:@"下一步" forState:UIControlStateNormal];
         self.nextOrSaveBtn.backgroundColor = [UIColor systemIndigoColor];
     } else if (step == 2) {
-        // Official Step 2: handAdjust:2 renders fine stripe pattern for cot slope alignment!
+        // Official V2 Step 2: handAdjust:2 (green square + horizontal guide line)
         [e beginManualAdjustStep:2];
+        self.guideLineV1.hidden = YES;
+        self.guideLineV2.hidden = YES;
+        self.guideLineH.hidden = NO;
         self.baseCot = e.handADCotFix;
         self.slider.minimumValue = -10.0f;
         self.slider.maximumValue = 10.0f;
         self.slider.value = 0.0f;
-        self.stepTitleLabel.text = @"手动校准 (第 2/3 步：精调条纹)";
-        self.hintLabel.text = @"保持 35cm 正视屏幕，微调滑杆消除残余斜纹或摩尔纹，使条纹分布均匀笔直。";
+        self.stepTitleLabel.text = @"手动校准 (第 2/3 步：对齐横向参考线)";
+        self.hintLabel.text = @"保持正视屏幕，微调滑杆使绿色方块中的暗区/条纹与绿色水平参考线完全对齐均匀。";
         self.prevBtn.hidden = NO;
         [self.nextOrSaveBtn setTitle:@"下一步" forState:UIControlStateNormal];
         self.nextOrSaveBtn.backgroundColor = [UIColor systemIndigoColor];
     } else {
-        // Official Step 3: handAdjust:0 + Red/Blue left-right separation alignment!
+        // Official V2 Step 3: handAdjust:0 + official 3D Giraffe (adjust08.png)
         [e beginManualAdjustStep:0];
+        self.guideLineV1.hidden = YES;
+        self.guideLineV2.hidden = YES;
+        self.guideLineH.hidden = YES;
         self.baseMove = e.userMove;
         self.slider.minimumValue = -10.0f;
         self.slider.maximumValue = 10.0f;
         self.slider.value = 0.0f;
-        self.stepTitleLabel.text = @"手动校准 (第 3/3 步：红蓝双眼对齐)";
-        self.hintLabel.text = @"请微调滑杆，使得闭上右眼时左眼单独看到纯红色、闭上左眼时右眼单独看到纯蓝色，然后点「保存校准」。";
+        self.stepTitleLabel.text = @"手动校准 (第 3/3 步：3D 画面清晰对齐)";
+        self.hintLabel.text = @"微调滑杆直到长颈鹿 3D 画面清晰立体、无重影串视，然后点击「保存校准」。";
         self.prevBtn.hidden = NO;
         [self.nextOrSaveBtn setTitle:@"保存校准" forState:UIControlStateNormal];
         self.nextOrSaveBtn.backgroundColor = [UIColor systemGreenColor];
