@@ -5,7 +5,7 @@
 #import <exception>
 
 // ============================================================================
-// MARK: - 1. 1:1 Official Manual Calibration V2 (Landscape, ProtoV3DMTKView)
+// MARK: - 1. 1:1 Official Manual Calibration V2 (Notice + 3 Steps, Landscape)
 // ============================================================================
 
 @interface ProtoManualCalibVC ()
@@ -14,12 +14,15 @@
 @property (nonatomic, assign) double initLcdRotate;
 @property (nonatomic, assign) double initLcdMove;
 
+@property (nonatomic, strong) UIView *noticeOverlay;
 @property (nonatomic, strong) UIButton *backBtn;
 @property (nonatomic, strong) UILabel *eyeDistLabel;
 @property (nonatomic, strong) UILabel *hintLabel;
+@property (nonatomic, strong) UILabel *paramLabel;
 @property (nonatomic, strong) UISlider *verticalSlider;
 @property (nonatomic, strong) UIButton *minusBtn;
 @property (nonatomic, strong) UIButton *plusBtn;
+@property (nonatomic, strong) UIButton *resetStepBtn;
 @property (nonatomic, strong) UIButton *prevBtn;
 @property (nonatomic, strong) UIButton *nextBtn;
 @property (nonatomic, strong) UIButton *saveBtn;
@@ -53,6 +56,7 @@
     self.initLcdMove   = [api respondsToSelector:@selector(getUserMove)] ? [api getUserMove] : 0.0;
 
     [self buildHUD];
+    [self buildNoticeOverlay];
     [self enterStep:1];
 }
 
@@ -150,6 +154,15 @@
     self.hintLabel.clipsToBounds = YES;
     [self.view addSubview:self.hintLabel];
 
+    self.paramLabel = [[UILabel alloc] init];
+    self.paramLabel.textColor = [UIColor colorWithWhite:0.80 alpha:0.95];
+    self.paramLabel.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightRegular];
+    self.paramLabel.textAlignment = NSTextAlignmentRight;
+    self.paramLabel.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.35];
+    self.paramLabel.layer.cornerRadius = 6;
+    self.paramLabel.clipsToBounds = YES;
+    [self.view addSubview:self.paramLabel];
+
     self.minusBtn = [self makeCircleBtn:@"−" action:@selector(onDec)];
     self.plusBtn  = [self makeCircleBtn:@"+" action:@selector(onInc)];
     [self.view addSubview:self.minusBtn];
@@ -166,12 +179,95 @@
     [self.verticalSlider addTarget:self action:@selector(onSliderChanged) forControlEvents:UIControlEventValueChanged];
     [self.view addSubview:self.verticalSlider];
 
+    self.resetStepBtn = [self makeActionBtn:@"归零" action:@selector(onResetStep)];
     self.prevBtn = [self makeActionBtn:@"上一步" action:@selector(onPrev)];
     self.nextBtn = [self makeActionBtn:@"下一步" action:@selector(onNext)];
     self.saveBtn = [self makeActionBtn:@"保存" action:@selector(onSave)];
+    [self.view addSubview:self.resetStepBtn];
     [self.view addSubview:self.prevBtn];
     [self.view addSubview:self.nextBtn];
     [self.view addSubview:self.saveBtn];
+}
+
+// Official TDHandAdjust1ViewV2 5-point notice card
+- (void)buildNoticeOverlay {
+    self.noticeOverlay = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.noticeOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.noticeOverlay.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.94];
+    [self.view addSubview:self.noticeOverlay];
+
+    UIView *card = [[UIView alloc] init];
+    card.backgroundColor = [UIColor colorWithWhite:0.12 alpha:1.0];
+    card.layer.cornerRadius = 16;
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.noticeOverlay addSubview:card];
+
+    UIStackView *st = [[UIStackView alloc] init];
+    st.axis = UILayoutConstraintAxisVertical;
+    st.spacing = 10;
+    st.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:st];
+
+    UILabel *t = [[UILabel alloc] init];
+    t.text = @"手动校准须知（官方 3 步流程）";
+    t.textColor = [UIColor whiteColor];
+    t.font = [UIFont boldSystemFontOfSize:17];
+    t.textAlignment = NSTextAlignmentCenter;
+    [st addArrangedSubview:t];
+
+    UILabel *body = [[UILabel alloc] init];
+    body.text =
+        @"1. 保持光线充足，双眼水平正视屏幕中央，观看距离约 350–450mm。\n"
+        @"2. 第 1 步（角度）：调节左侧滑杆使条纹与水平绿线平行对齐。\n"
+        @"3. 第 2 步（节距）：调节左侧滑杆使竖向明暗条纹与垂直绿线平行。\n"
+        @"4. 第 3 步（相位）：微调 3D 长颈鹿至立体清晰、无重影后点击「保存」。\n"
+        @"5. 可点击「−」「+」做 ±1 精密微调。";
+    body.textColor = [UIColor colorWithWhite:0.84 alpha:1.0];
+    body.font = [UIFont systemFontOfSize:13];
+    body.numberOfLines = 0;
+    [st addArrangedSubview:body];
+
+    UIStackView *btnRow = [[UIStackView alloc] init];
+    btnRow.axis = UILayoutConstraintAxisHorizontal;
+    btnRow.spacing = 14;
+    btnRow.distribution = UIStackViewDistributionFillEqually;
+
+    UIButton *cancelB = [UIButton buttonWithType:UIButtonTypeSystem];
+    [cancelB setTitle:@"返回" forState:UIControlStateNormal];
+    [cancelB setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    cancelB.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.15];
+    cancelB.layer.cornerRadius = 10;
+    [cancelB.heightAnchor constraintEqualToConstant:40].active = YES;
+    [cancelB addTarget:self action:@selector(onCancel) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *startB = [UIButton buttonWithType:UIButtonTypeSystem];
+    [startB setTitle:@"开始手动校准" forState:UIControlStateNormal];
+    [startB setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    startB.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+    startB.backgroundColor = [UIColor colorWithRed:0.14 green:0.65 blue:0.82 alpha:1.0];
+    startB.layer.cornerRadius = 10;
+    [startB.heightAnchor constraintEqualToConstant:40].active = YES;
+    [startB addTarget:self action:@selector(onDismissNotice) forControlEvents:UIControlEventTouchUpInside];
+
+    [btnRow addArrangedSubview:cancelB];
+    [btnRow addArrangedSubview:startB];
+    [st addArrangedSubview:btnRow];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:self.noticeOverlay.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:self.noticeOverlay.centerYAnchor],
+        [card.widthAnchor constraintLessThanOrEqualToConstant:520],
+        [card.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.noticeOverlay.safeAreaLayoutGuide.leadingAnchor constant:24],
+        [card.trailingAnchor constraintLessThanOrEqualToAnchor:self.noticeOverlay.safeAreaLayoutGuide.trailingAnchor constant:-24],
+        [st.topAnchor constraintEqualToAnchor:card.topAnchor constant:16],
+        [st.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-16],
+        [st.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
+        [st.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-18],
+    ]];
+}
+
+- (void)onDismissNotice {
+    self.noticeOverlay.hidden = YES;
 }
 
 - (void)viewDidLayoutSubviews {
@@ -184,8 +280,9 @@
     self.guideLineH.frame  = CGRectMake(0, round(H * 0.50), W, 1.5);
 
     self.backBtn.frame = CGRectMake(28, 16, 76, 32);
-    self.eyeDistLabel.frame = CGRectMake(116, 16, 130, 32);
-    self.hintLabel.frame = CGRectMake(250, 16, MAX(200, W - 310), 32);
+    self.eyeDistLabel.frame = CGRectMake(112, 16, 126, 32);
+    self.hintLabel.frame = CGRectMake(244, 16, MAX(200, W - 430), 32);
+    self.paramLabel.frame = CGRectMake(W - 178, 16, 150, 32);
 
     CGFloat leftX = 48.0;
     self.minusBtn.frame = CGRectMake(leftX - 18, 66, 36, 36);
@@ -194,10 +291,11 @@
     self.verticalSlider.bounds = CGRectMake(0, 0, sliderLen, 32);
     self.verticalSlider.center = CGPointMake(leftX, (66 + 36 + (H - 56)) * 0.5);
 
-    CGFloat btnW = 76, btnH = 36, rightEdge = W - 28;
+    CGFloat btnW = 72, btnH = 36, rightEdge = W - 28;
     self.nextBtn.frame = CGRectMake(rightEdge - btnW, H - 56, btnW, btnH);
     self.saveBtn.frame = CGRectMake(rightEdge - btnW, H - 56, btnW, btnH);
-    self.prevBtn.frame = CGRectMake(rightEdge - btnW * 2 - 12, H - 56, btnW, btnH);
+    self.prevBtn.frame = CGRectMake(rightEdge - btnW * 2 - 10, H - 56, btnW, btnH);
+    self.resetStepBtn.frame = CGRectMake(rightEdge - btnW * 3 - 20, H - 56, 62, btnH);
 }
 
 - (void)enterStep:(NSInteger)step {
@@ -241,6 +339,7 @@
         self.saveBtn.hidden = NO;
         self.hintLabel.text = @"第 3/3 步：微调滑杆至 3D 长颈鹿清晰无重影，点「保存」";
     }
+    [self updateParamLabel];
 }
 
 - (void)applySlider {
@@ -256,9 +355,25 @@
     } else {
         [api setUserMove:(self.initLcdMove + rate * 0.03)];
     }
+    [self updateParamLabel];
+}
+
+- (void)updateParamLabel {
+    id<ProtoMS3DApi> api = self.renderView.s3dapi;
+    double v = self.verticalSlider.value;
+    if (self.step == 1) {
+        double r = [api respondsToSelector:@selector(getUserRotate)] ? [api getUserRotate] : 0;
+        self.paramLabel.text = [NSString stringWithFormat:@"滑:%+.0f Rot:%.4f ", v, r];
+    } else if (self.step == 2) {
+        self.paramLabel.text = [NSString stringWithFormat:@"滑:%+.0f CotFix ", v];
+    } else {
+        double m = [api respondsToSelector:@selector(getUserMove)] ? [api getUserMove] : 0;
+        self.paramLabel.text = [NSString stringWithFormat:@"滑:%+.0f Mov:%.3f ", v, m];
+    }
 }
 
 - (void)onSliderChanged { [self applySlider]; }
+- (void)onResetStep { self.verticalSlider.value = 0.0f; [self applySlider]; }
 - (void)onDec { self.verticalSlider.value = MAX(-150.0f, self.verticalSlider.value - 1.0f); [self applySlider]; }
 - (void)onInc { self.verticalSlider.value = MIN(150.0f, self.verticalSlider.value + 1.0f); [self applySlider]; }
 - (void)onPrev { if (self.step > 1) [self enterStep:self.step - 1]; }
@@ -285,7 +400,7 @@
 @end
 
 // ============================================================================
-// MARK: - 2. 1:1 Official Auto Calibration (AJAtViewController)
+// MARK: - 2. 1:1 Official Auto Calibration (AJAtViewController + Box Guide)
 // ============================================================================
 
 @interface ProtoAutoCalibVC () <AVCaptureVideoDataOutputSampleBufferDelegate>
@@ -325,26 +440,40 @@
 
     UIStackView *stack = [[UIStackView alloc] init];
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 16;
+    stack.spacing = 12;
     stack.alignment = UIStackViewAlignmentCenter;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.guideOverlay addSubview:stack];
     [NSLayoutConstraint activateConstraints:@[
         [stack.centerXAnchor constraintEqualToAnchor:self.guideOverlay.centerXAnchor],
         [stack.centerYAnchor constraintEqualToAnchor:self.guideOverlay.centerYAnchor],
-        [stack.widthAnchor constraintLessThanOrEqualToConstant:420],
+        [stack.widthAnchor constraintLessThanOrEqualToConstant:480],
     ]];
 
     self.titleLabel = [[UILabel alloc] init];
-    self.titleLabel.text = @"自动校准（镜子校准）";
+    self.titleLabel.text = @"自动校准（镜子校准盒）";
     self.titleLabel.textColor = [UIColor whiteColor];
-    self.titleLabel.font = [UIFont boldSystemFontOfSize:20];
+    self.titleLabel.font = [UIFont boldSystemFontOfSize:19];
     [stack addArrangedSubview:self.titleLabel];
 
+    // Official guide image from TDBundle.bundle
+    NSString *boxPath = ProtoPathForBundleResource(@"autoadjust_box.png");
+    if (boxPath) {
+        UIImage *boxImg = [UIImage imageWithContentsOfFile:boxPath];
+        if (boxImg) {
+            UIImageView *iv = [[UIImageView alloc] initWithImage:boxImg];
+            iv.contentMode = UIViewContentModeScaleAspectFit;
+            iv.translatesAutoresizingMaskIntoConstraints = NO;
+            [iv.widthAnchor constraintEqualToConstant:220].active = YES;
+            [iv.heightAnchor constraintEqualToConstant:110].active = YES;
+            [stack addArrangedSubview:iv];
+        }
+    }
+
     self.statusLabel = [[UILabel alloc] init];
-    self.statusLabel.text = @"将手机横放于校准盒子镜子下方，点击「开始校准」。\n（三击屏幕可随时取消返回）";
+    self.statusLabel.text = @"将手机横放于校准盒子镜子下方，屏幕亮度将自动调至最高。\n点击「开始校准」（三击屏幕可随时取消返回）";
     self.statusLabel.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
-    self.statusLabel.font = [UIFont systemFontOfSize:14];
+    self.statusLabel.font = [UIFont systemFontOfSize:13];
     self.statusLabel.textAlignment = NSTextAlignmentCenter;
     self.statusLabel.numberOfLines = 0;
     [stack addArrangedSubview:self.statusLabel];
@@ -357,9 +486,9 @@
     [self.closeButton setTitle:@"返回" forState:UIControlStateNormal];
     [self.closeButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     self.closeButton.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
-    self.closeButton.layer.cornerRadius = 22;
+    self.closeButton.layer.cornerRadius = 20;
     [self.closeButton.widthAnchor constraintEqualToConstant:110].active = YES;
-    [self.closeButton.heightAnchor constraintEqualToConstant:44].active = YES;
+    [self.closeButton.heightAnchor constraintEqualToConstant:40].active = YES;
     [self.closeButton addTarget:self action:@selector(onClose) forControlEvents:UIControlEventTouchUpInside];
 
     self.startButton = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -367,9 +496,9 @@
     [self.startButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     self.startButton.titleLabel.font = [UIFont boldSystemFontOfSize:15];
     self.startButton.backgroundColor = [UIColor systemTealColor];
-    self.startButton.layer.cornerRadius = 22;
+    self.startButton.layer.cornerRadius = 20;
     [self.startButton.widthAnchor constraintEqualToConstant:140].active = YES;
-    [self.startButton.heightAnchor constraintEqualToConstant:44].active = YES;
+    [self.startButton.heightAnchor constraintEqualToConstant:40].active = YES;
     [self.startButton addTarget:self action:@selector(onStart) forControlEvents:UIControlEventTouchUpInside];
 
     [row addArrangedSubview:self.closeButton];
@@ -599,7 +728,248 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 - (void)onClose {
     [self stopSession];
-    [self dismissViewControllerAnimated:YES completion:nil];
+    void (^cb)(BOOL) = self.onCompleted;
+    BOOL saved = self.isFinished && [self.titleLabel.text containsString:@"成功"];
+    self.onCompleted = nil;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (cb) cb(saved);
+    }];
+}
+
+@end
+
+// ============================================================================
+// MARK: - 3. 3D Dual-Shot Stereo Camera (Left + Right -> SBS 3D Photo)
+// ============================================================================
+
+@interface Proto3DCameraVC () <AVCapturePhotoCaptureDelegate>
+@property (nonatomic, strong, nullable) AVCaptureSession *session;
+@property (nonatomic, strong, nullable) AVCapturePhotoOutput *photoOutput;
+@property (nonatomic, strong, nullable) AVCaptureVideoPreviewLayer *previewLayer;
+@property (nonatomic, strong) UIImageView *ghostView;
+@property (nonatomic, strong) UILabel *guideLabel;
+@property (nonatomic, strong) UIButton *shutterBtn;
+@property (nonatomic, strong) UIButton *retakeBtn;
+@property (nonatomic, strong, nullable) UIImage *leftEyeImage;
+@property (nonatomic, strong) dispatch_queue_t camQueue;
+@end
+
+@implementation Proto3DCameraVC
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor blackColor];
+    self.camQueue = dispatch_queue_create("com.live3d.proto.3dcam", DISPATCH_QUEUE_SERIAL);
+
+    self.ghostView = [[UIImageView alloc] initWithFrame:self.view.bounds];
+    self.ghostView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.ghostView.contentMode = UIViewContentModeScaleAspectFill;
+    self.ghostView.alpha = 0.35;
+    self.ghostView.hidden = YES;
+    [self.view addSubview:self.ghostView];
+
+    UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [closeBtn setTitle:@"✕ 关闭" forState:UIControlStateNormal];
+    [closeBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    closeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    closeBtn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+    closeBtn.layer.cornerRadius = 16;
+    closeBtn.contentEdgeInsets = UIEdgeInsetsMake(6, 14, 6, 14);
+    closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [closeBtn addTarget:self action:@selector(onClose) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:closeBtn];
+
+    self.guideLabel = [[UILabel alloc] init];
+    self.guideLabel.text = @"第 1/2 步：拍摄「左眼」画面";
+    self.guideLabel.textColor = [UIColor whiteColor];
+    self.guideLabel.font = [UIFont boldSystemFontOfSize:15];
+    self.guideLabel.textAlignment = NSTextAlignmentCenter;
+    self.guideLabel.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.6];
+    self.guideLabel.layer.cornerRadius = 10;
+    self.guideLabel.clipsToBounds = YES;
+    self.guideLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.guideLabel];
+
+    self.shutterBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.shutterBtn setTitle:@"拍左眼" forState:UIControlStateNormal];
+    [self.shutterBtn setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+    self.shutterBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    self.shutterBtn.backgroundColor = [UIColor whiteColor];
+    self.shutterBtn.layer.cornerRadius = 36;
+    self.shutterBtn.layer.borderWidth = 4;
+    self.shutterBtn.layer.borderColor = [UIColor colorWithRed:0.14 green:0.72 blue:0.86 alpha:1.0].CGColor;
+    self.shutterBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.shutterBtn addTarget:self action:@selector(onShutter) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.shutterBtn];
+
+    self.retakeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.retakeBtn setTitle:@"重拍左眼" forState:UIControlStateNormal];
+    [self.retakeBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.retakeBtn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.6];
+    self.retakeBtn.layer.cornerRadius = 16;
+    self.retakeBtn.contentEdgeInsets = UIEdgeInsetsMake(8, 14, 8, 14);
+    self.retakeBtn.hidden = YES;
+    self.retakeBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.retakeBtn addTarget:self action:@selector(onRetake) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.retakeBtn];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [closeBtn.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:12],
+        [closeBtn.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:14],
+
+        [self.guideLabel.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:12],
+        [self.guideLabel.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [self.guideLabel.heightAnchor constraintEqualToConstant:34],
+        [self.guideLabel.widthAnchor constraintGreaterThanOrEqualToConstant:230],
+
+        [self.shutterBtn.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [self.shutterBtn.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-22],
+        [self.shutterBtn.widthAnchor constraintEqualToConstant:72],
+        [self.shutterBtn.heightAnchor constraintEqualToConstant:72],
+
+        [self.retakeBtn.centerYAnchor constraintEqualToAnchor:self.shutterBtn.centerYAnchor],
+        [self.retakeBtn.trailingAnchor constraintEqualToAnchor:self.shutterBtn.leadingAnchor constant:-24],
+    ]];
+
+    [self startRearCamera];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    self.previewLayer.frame = self.view.bounds;
+    if (self.previewLayer.connection.isVideoOrientationSupported) {
+        UIInterfaceOrientation io = self.view.window.windowScene.interfaceOrientation;
+        AVCaptureVideoOrientation vo = AVCaptureVideoOrientationPortrait;
+        if (io == UIInterfaceOrientationLandscapeLeft) vo = AVCaptureVideoOrientationLandscapeLeft;
+        else if (io == UIInterfaceOrientationLandscapeRight) vo = AVCaptureVideoOrientationLandscapeRight;
+        self.previewLayer.connection.videoOrientation = vo;
+    }
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    AVCaptureSession *s = self.session;
+    self.session = nil;
+    if (s) {
+        dispatch_async(self.camQueue, ^{ if (s.isRunning) [s stopRunning]; });
+    }
+}
+
+- (void)startRearCamera {
+    AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    if (st == AVAuthorizationStatusNotDetermined) {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
+            if (granted) dispatch_async(dispatch_get_main_queue(), ^{ [self startRearCamera]; });
+        }];
+        return;
+    }
+    if (st != AVAuthorizationStatusAuthorized) {
+        self.guideLabel.text = @"请先授权摄像头权限";
+        return;
+    }
+
+    dispatch_async(self.camQueue, ^{
+        AVCaptureSession *s = [[AVCaptureSession alloc] init];
+        s.sessionPreset = AVCaptureSessionPresetPhoto;
+        AVCaptureDevice *cam = [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                                                  mediaType:AVMediaTypeVideo
+                                                                   position:AVCaptureDevicePositionBack];
+        AVCaptureDeviceInput *inp = cam ? [AVCaptureDeviceInput deviceInputWithDevice:cam error:nil] : nil;
+        AVCapturePhotoOutput *out = [[AVCapturePhotoOutput alloc] init];
+        if (inp && [s canAddInput:inp] && [s canAddOutput:out]) {
+            [s addInput:inp];
+            [s addOutput:out];
+            self.session = s;
+            self.photoOutput = out;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                AVCaptureVideoPreviewLayer *pl = [AVCaptureVideoPreviewLayer layerWithSession:s];
+                pl.videoGravity = AVLayerVideoGravityResizeAspectFill;
+                pl.frame = self.view.bounds;
+                [self.view.layer insertSublayer:pl atIndex:0];
+                self.previewLayer = pl;
+            });
+            [s startRunning];
+        }
+    });
+}
+
+- (void)onShutter {
+    if (!self.photoOutput) return;
+    AVCapturePhotoSettings *settings = [AVCapturePhotoSettings photoSettings];
+    AVCaptureConnection *conn = [self.photoOutput connectionWithMediaType:AVMediaTypeVideo];
+    if (conn.isVideoOrientationSupported && self.previewLayer.connection) {
+        conn.videoOrientation = self.previewLayer.connection.videoOrientation;
+    }
+    [self.photoOutput capturePhotoWithSettings:settings delegate:self];
+}
+
+- (void)onRetake {
+    self.leftEyeImage = nil;
+    self.ghostView.hidden = YES;
+    self.retakeBtn.hidden = YES;
+    self.guideLabel.text = @"第 1/2 步：拍摄「左眼」画面";
+    [self.shutterBtn setTitle:@"拍左眼" forState:UIControlStateNormal];
+}
+
+- (UIImage *)normalizeImage:(UIImage *)img maxDim:(CGFloat)maxDim {
+    CGSize sz = img.size;
+    CGFloat scale = MIN(1.0, maxDim / MAX(sz.width, sz.height));
+    CGSize dst = CGSizeMake(round(sz.width * scale), round(sz.height * scale));
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1.0;
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:dst format:fmt];
+    return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [img drawInRect:CGRectMake(0, 0, dst.width, dst.height)];
+    }];
+}
+
+- (UIImage *)stitchLeft:(UIImage *)left right:(UIImage *)right {
+    UIImage *L = [self normalizeImage:left maxDim:1600];
+    UIImage *R = [self normalizeImage:right maxDim:1600];
+    CGFloat w = MIN(L.size.width, R.size.width);
+    CGFloat h = MIN(L.size.height, R.size.height);
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1.0;
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(w * 2, h) format:fmt];
+    return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [L drawInRect:CGRectMake(0, 0, w, h)];
+        [R drawInRect:CGRectMake(w, 0, w, h)];
+    }];
+}
+
+- (void)captureOutput:(AVCapturePhotoOutput *)output
+didFinishProcessingPhoto:(AVCapturePhoto *)photo
+                error:(nullable NSError *)error {
+    if (error) return;
+    NSData *data = [photo fileDataRepresentation];
+    UIImage *img = data ? [UIImage imageWithData:data] : nil;
+    if (!img) return;
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.leftEyeImage) {
+            self.leftEyeImage = img;
+            self.ghostView.image = img;
+            self.ghostView.hidden = NO;
+            self.retakeBtn.hidden = NO;
+            self.guideLabel.text = @"第 2/2 步：水平右移约 2cm，对齐残影后拍「右眼」";
+            [self.shutterBtn setTitle:@"拍右眼" forState:UIControlStateNormal];
+        } else {
+            UIImage *sbs = [self stitchLeft:self.leftEyeImage right:img];
+            UIImageWriteToSavedPhotosAlbum(sbs, nil, nil, nil);
+            void (^cb)(UIImage *) = self.onCapturedSBSImage;
+            [self dismissViewControllerAnimated:YES completion:^{
+                if (cb) cb(sbs);
+            }];
+        }
+    });
+}
+
+- (void)onClose {
+    void (^cb)(UIImage * _Nullable) = self.onCapturedSBSImage;
+    self.onCapturedSBSImage = nil;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (cb) cb(nil);
+    }];
 }
 
 @end

@@ -48,6 +48,13 @@
     <string>用于前置摄像头人眼追踪与镜面自动校准</string>
     <key>NSPhotoLibraryUsageDescription</key>
     <string>用于选择本地相册视频和图片进行裸眼 3D 播放验证</string>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>用于保存 3D 截图和 3D 相机拍摄的立体照片到系统相册</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoads</key>
+        <true/>
+    </dict>
     <key>LSApplicationQueriesSchemes</key>
     <array>
         <string>tdconnect</string>

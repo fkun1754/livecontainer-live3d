@@ -42,6 +42,7 @@ PROTO_TARGET := build/Live3DPrototype
 PROTO_SRCS := \
 	prototype/ProtoS3DCore.mm \
 	prototype/ProtoV3DMTKView.mm \
+	prototype/ProtoSettingsVC.mm \
 	prototype/ProtoCalibrationVC.mm \
 	prototype/ProtoPlayerVC.mm \
 	prototype/AppDelegate.mm \

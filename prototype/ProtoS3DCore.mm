@@ -92,6 +92,10 @@ Class _Nullable ProtoGetMS3DApiClass(void) {
     return NSClassFromString(@"MS3DApi");
 }
 
+Class _Nullable ProtoGetS3DUtilClass(void) {
+    return NSClassFromString(@"S3DUtil");
+}
+
 NSString * _Nullable ProtoReadSavedUUID(void) {
     NSString *docs = ProtoDocumentsDir();
     for (NSString *fn in @[@"showpara.json", @"para.json"]) {
@@ -109,4 +113,24 @@ NSString * _Nullable ProtoReadSavedUUID(void) {
         }
     }
     return nil;
+}
+
+NSString * _Nullable ProtoExportCalibrationParams(void) {
+    if (!ProtoLoadS3DApi()) return nil;
+    Class cls = ProtoGetMS3DApiClass();
+    if (!cls || ![cls respondsToSelector:@selector(getParams)]) return nil;
+    ProtoSetSpoofBundleID(YES);
+    NSString *p = [(id)cls getParams];
+    ProtoSetSpoofBundleID(NO);
+    return p;
+}
+
+int ProtoImportCalibrationParams(NSString *payload) {
+    if (!payload.length || !ProtoLoadS3DApi()) return -1;
+    Class cls = ProtoGetMS3DApiClass();
+    if (!cls || ![cls respondsToSelector:@selector(flushParams:)]) return -1;
+    ProtoSetSpoofBundleID(YES);
+    int r = [(id)cls flushParams:payload];
+    ProtoSetSpoofBundleID(NO);
+    return r;
 }

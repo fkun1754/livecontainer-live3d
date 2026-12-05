@@ -15,6 +15,11 @@
 @property (nonatomic, assign) int mScreenWidth;
 @property (nonatomic, assign) int mScreenHeight;
 
+@property (nonatomic, assign) float vrRatioX;
+@property (nonatomic, assign) float vrRatioY;
+@property (nonatomic, assign) float vrFov;
+@property (nonatomic, assign) float zoomScale;
+
 @property (nonatomic, assign) int eyeDistanceMM;
 @property (nonatomic, assign) float renderFPS;
 @property (nonatomic, assign) int initReturnCode;
@@ -39,11 +44,18 @@
 
         // Exact official V3DMTKView defaults (verified from 0x100040d6c..0x100040d9c):
         _outTextureType = 0; // 0 = 3D output
-        _outscaleType = 0;   // 0 = Standard
+        _outscaleType = 1;   // 1 = 标准 (Fit, matches official default for photos/videos; 0 = 满屏, 2 = 3D全宽)
         _s3dOrientation = 0; // 0 = Landscape
-        _inTextureType = 1;  // 1 = SBS LR
+        _inTextureType = 1;  // 1 = 3D 左右 (SBS)
         _eyeTrackingEnabled = YES;
         _plusModeEnabled = NO;
+        _imageRotate = 0;
+        _depthDiscount = 1;
+        _offsetXValue = 0.0f;
+        _vrRatioX = 0.0f;
+        _vrRatioY = 0.0f;
+        _vrFov = 80.0f;
+        _zoomScale = 1.0f;
         _initReturnCode = -99;
 
         [self createMTKView];
@@ -99,6 +111,10 @@
             self.initReturnCode = ret;
             self.s3dapi = api;
 
+            if ([api respondsToSelector:@selector(getPlusMode)]) {
+                _plusModeEnabled = [api getPlusMode];
+            }
+
             __weak ProtoV3DMTKView *weakSelf = self;
             if ([api respondsToSelector:@selector(SetEyesStatusCallback:)]) {
                 [api SetEyesStatusCallback:^(int status) {
@@ -122,7 +138,6 @@
 - (void)layoutSubviews {
     [super layoutSubviews];
     self.mtkView.frame = self.bounds;
-    // Automatically track portrait vs landscape based on actual window bounds!
     UIWindow *win = self.window;
     if (win) {
         int newOri = (win.bounds.size.width >= win.bounds.size.height) ? 0 : 1;
@@ -130,6 +145,23 @@
             _s3dOrientation = newOri;
             [self updateS3DParams];
         }
+    }
+}
+
+- (BOOL)is180Format { return (_inTextureType == 4 || _inTextureType == 5); }
+- (BOOL)is360Format { return (_inTextureType == 6 || _inTextureType == 7); }
+- (BOOL)isPanoramaFormat { return [self is180Format] || [self is360Format]; }
+
++ (NSString *)nameForInTextureType:(int)inType {
+    switch (inType) {
+        case 0: return @"2D(AI)";
+        case 1: return @"3D左右";
+        case 2: return @"3D上下";
+        case 4: return @"180°上下";
+        case 5: return @"180°左右";
+        case 6: return @"360°上下";
+        case 7: return @"360°左右";
+        default: return [NSString stringWithFormat:@"模式%d", inType];
     }
 }
 
@@ -162,6 +194,16 @@
     [self updateS3DParams];
 }
 
+- (void)resetCalibrationToDefaults {
+    [self.apiLock lock];
+    if (self.s3dapi) {
+        if ([self.s3dapi respondsToSelector:@selector(setReset)]) [self.s3dapi setReset];
+        if ([self.s3dapi respondsToSelector:@selector(setSave)]) [self.s3dapi setSave];
+    }
+    [self.apiLock unlock];
+    [self reloadCalibrationParams];
+}
+
 // MARK: - Property Setters
 
 - (void)setOutTextureType:(int)outTextureType {
@@ -174,6 +216,9 @@
     if (_inTextureType == inTextureType) return;
     _inTextureType = inTextureType;
     [self updateS3DParams];
+    if ([self isPanoramaFormat]) {
+        [self operatePanoramaRatioX:0.0f ratioY:0.0f fov:80.0f];
+    }
 }
 
 - (void)setOutscaleType:(int)outscaleType {
@@ -193,6 +238,33 @@
     [self.apiLock lock];
     if (self.s3dapi && [self.s3dapi respondsToSelector:@selector(setPlusMode:)]) {
         [self.s3dapi setPlusMode:plusModeEnabled];
+    }
+    [self.apiLock unlock];
+}
+
+- (void)setImageRotate:(int)imageRotate {
+    _imageRotate = imageRotate ? 1 : 0;
+    [self.apiLock lock];
+    if (self.s3dapi && [self.s3dapi respondsToSelector:@selector(setImageRotate:)]) {
+        [self.s3dapi setImageRotate:_imageRotate];
+    }
+    [self.apiLock unlock];
+}
+
+- (void)setDepthDiscount:(int)depthDiscount {
+    _depthDiscount = MAX(1, MIN(10, depthDiscount));
+    [self.apiLock lock];
+    if (self.s3dapi && [self.s3dapi respondsToSelector:@selector(setDepthDisCount:)]) {
+        [self.s3dapi setDepthDisCount:_depthDiscount];
+    }
+    [self.apiLock unlock];
+}
+
+- (void)setOffsetXValue:(float)offsetXValue {
+    _offsetXValue = offsetXValue;
+    [self.apiLock lock];
+    if (self.s3dapi && [self.s3dapi respondsToSelector:@selector(setOffsetXValue:)]) {
+        [self.s3dapi setOffsetXValue:offsetXValue];
     }
     [self.apiLock unlock];
 }
@@ -229,6 +301,131 @@
         self.eyeDistanceMM = 0;
         [self.apiLock unlock];
     }
+}
+
+// MARK: - VR Panorama & Zoom/Pan Controls
+
+- (void)operatePanoramaRatioX:(float)ratioX ratioY:(float)ratioY fov:(float)fov {
+    // Clamp pitch (ratioX) to [-pi/2, +pi/2] and FOV to [40, 115] degrees
+    float clampedX = MAX(-(float)M_PI_2 * 0.95f, MIN((float)M_PI_2 * 0.95f, ratioX));
+    float clampedFov = MAX(40.0f, MIN(115.0f, fov));
+    self.vrRatioX = clampedX;
+    self.vrRatioY = ratioY;
+    self.vrFov = clampedFov;
+
+    [self.apiLock lock];
+    if (self.s3dapi && [self.s3dapi respondsToSelector:@selector(swipeGesture:ratioY:fov:)]) {
+        [self.s3dapi swipeGesture:clampedX ratioY:ratioY fov:clampedFov];
+    }
+    [self.apiLock unlock];
+}
+
+- (void)setZoomScale:(float)scale centerX:(float)cx centerY:(float)cy {
+    float s = MAX(1.0f, MIN(4.0f, scale));
+    float ncx = MAX(0.0f, MIN(1.0f, cx));
+    float ncy = MAX(0.0f, MIN(1.0f, cy));
+    self.zoomScale = s;
+
+    [self.apiLock lock];
+    if (self.s3dapi && [self.s3dapi respondsToSelector:@selector(setScaleFactor:scaleCenterX:scaleCenterY:)]) {
+        [self.s3dapi setScaleFactor:s scaleCenterX:ncx scaleCenterY:ncy];
+    }
+    [self.apiLock unlock];
+}
+
+- (void)panZoomOffsetX:(float)dx offsetY:(float)dy {
+    [self.apiLock lock];
+    if (self.s3dapi && [self.s3dapi respondsToSelector:@selector(setScaleSwipeOffSet:offsetY:)]) {
+        [self.s3dapi setScaleSwipeOffSet:dx offsetY:dy];
+    }
+    [self.apiLock unlock];
+}
+
+- (void)resetViewTransform {
+    [self setZoomScale:1.0f centerX:0.5f centerY:0.5f];
+    [self operatePanoramaRatioX:0.0f ratioY:0.0f fov:80.0f];
+}
+
+// MARK: - 3D Screenshot & Auto-Detect
+
+- (nullable UIImage *)capture3DScreenshot {
+    UIImage *shot = nil;
+    [self.apiLock lock];
+    if (self.s3dapi && [self.s3dapi respondsToSelector:@selector(getVideoShotImage)]) {
+        shot = [self.s3dapi getVideoShotImage];
+    }
+    [self.apiLock unlock];
+
+    if (!shot && self.mtkView.bounds.size.width > 10 && self.mtkView.bounds.size.height > 10) {
+        UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+        fmt.scale = [UIScreen mainScreen].nativeScale;
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:self.mtkView.bounds.size format:fmt];
+        shot = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            [self.mtkView drawViewHierarchyInRect:self.mtkView.bounds afterScreenUpdates:NO];
+        }];
+    }
+    return shot;
+}
+
+- (BOOL)detectIs3DImage:(UIImage *)image {
+    if (!image) return NO;
+    Class utilCls = ProtoGetS3DUtilClass();
+    if (utilCls && [utilCls respondsToSelector:@selector(is3DImage:)]) {
+        return [(id)utilCls is3DImage:image];
+    }
+    return NO;
+}
+
+- (BOOL)detectIs3DPixelBuffer:(CVPixelBufferRef)pixelBuffer {
+    if (!pixelBuffer) return NO;
+    Class utilCls = ProtoGetS3DUtilClass();
+    if (utilCls && [utilCls respondsToSelector:@selector(is3DPixelBuffer:)]) {
+        return [(id)utilCls is3DPixelBuffer:pixelBuffer];
+    }
+    return NO;
+}
+
+// MARK: - Optical Params Diagnostics
+
+- (NSString *)opticalParamsReport {
+    NSMutableString *s = [NSMutableString string];
+    Class apiCls = ProtoGetMS3DApiClass();
+    Class utilCls = ProtoGetS3DUtilClass();
+
+    NSString *ver = (apiCls && [apiCls respondsToSelector:@selector(getVer)]) ? [(id)apiCls getVer] : @"?";
+    BOOL cal = (apiCls && [apiCls respondsToSelector:@selector(checkADJustData)]) ? [(id)apiCls checkADJustData] : NO;
+    NSString *dev = (utilCls && [utilCls respondsToSelector:@selector(getDeviceName)]) ? [(id)utilCls getDeviceName] : @"?";
+    BOOL sup = (utilCls && [utilCls respondsToSelector:@selector(isSupportDevice)]) ? [(id)utilCls isSupportDevice] : NO;
+    NSString *uuid = ProtoReadSavedUUID() ?: @"(未绑定)";
+
+    [s appendFormat:@"SDK 版本: %@\n", ver ?: @"?"];
+    [s appendFormat:@"机型识别: %@ (支持=%@)\n", dev ?: @"?", sup ? @"YES" : @"NO"];
+    [s appendFormat:@"校准状态: %@ (InitRet=%d)\n", cal ? @"已校准 ✓" : @"未校准 ✗", self.initReturnCode];
+    [s appendFormat:@"UUID: %@\n", uuid];
+    [s appendFormat:@"物理屏参数: %dx%d | 渲染目标: %dx%d\n", self.mScreenWidth, self.mScreenHeight, self.mTextureWidth, self.mTextureHeight];
+
+    [self.apiLock lock];
+    id<ProtoMS3DApi> api = self.s3dapi;
+    if (api) {
+        [s appendString:@"\n--- 光栅底层光学参数 ---\n"];
+        if ([api respondsToSelector:@selector(getLcdCurrL)])     [s appendFormat:@"CurrL (当前视距): %.2f mm\n", [api getLcdCurrL]];
+        if ([api respondsToSelector:@selector(getLcdBestL)])     [s appendFormat:@"BestL (最佳视距): %.2f mm\n", [api getLcdBestL]];
+        if ([api respondsToSelector:@selector(getLcdCotA)])      [s appendFormat:@"CotA (斜率A): %.6f\n", [api getLcdCotA]];
+        if ([api respondsToSelector:@selector(getLcdCotB)])      [s appendFormat:@"CotB (斜率B): %.6f\n", [api getLcdCotB]];
+        if ([api respondsToSelector:@selector(getLcdD)])         [s appendFormat:@"LcdD (折射距): %.6f\n", [api getLcdD]];
+        if ([api respondsToSelector:@selector(getLcdWp)])        [s appendFormat:@"LcdWp (节距): %.6f\n", [api getLcdWp]];
+        if ([api respondsToSelector:@selector(getLcdLineWidth)]) [s appendFormat:@"LineWidth (线宽): %.6f\n", [api getLcdLineWidth]];
+        if ([api respondsToSelector:@selector(getLcdCover)])     [s appendFormat:@"LcdCover (覆膜): %.6f\n", [api getLcdCover]];
+
+        [s appendString:@"\n--- 用户手动微调偏置 ---\n"];
+        if ([api respondsToSelector:@selector(getUserRotate)])   [s appendFormat:@"UserRotate: %.6f\n", [api getUserRotate]];
+        if ([api respondsToSelector:@selector(getUserMove)])     [s appendFormat:@"UserMove: %.6f\n", [api getUserMove]];
+        if ([api respondsToSelector:@selector(getUserWpFix)])    [s appendFormat:@"UserWpFix: %.6f\n", [api getUserWpFix]];
+        if ([api respondsToSelector:@selector(getUserDFix)])     [s appendFormat:@"UserDFix: %.6f\n", [api getUserDFix]];
+        if ([api respondsToSelector:@selector(getPlusMode)])     [s appendFormat:@"PlusMode: %@\n", [api getPlusMode] ? @"开启" : @"关闭"];
+    }
+    [self.apiLock unlock];
+    return s;
 }
 
 // MARK: - Media Input Methods (1:1 official V3DMTKView)
@@ -268,11 +465,27 @@
     CGImageRef cgImg = image.CGImage;
     if (!cgImg) return;
 
+    // Normalize orientation if UIImage has EXIF rotation
     size_t w = CGImageGetWidth(cgImg);
     size_t h = CGImageGetHeight(cgImg);
+    if (image.imageOrientation != UIImageOrientationUp) {
+        CGSize sz = CGSizeMake(image.size.width * image.scale, image.size.height * image.scale);
+        if (sz.width >= 2 && sz.height >= 2) {
+            UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+            fmt.scale = 1.0;
+            UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:fmt];
+            UIImage *up = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+                [image drawInRect:CGRectMake(0, 0, sz.width, sz.height)];
+            }];
+            if (up.CGImage) {
+                cgImg = up.CGImage;
+                w = CGImageGetWidth(cgImg);
+                h = CGImageGetHeight(cgImg);
+            }
+        }
+    }
     if (w < 2 || h < 2) return;
 
-    // Decode into clean top-down BGRA8Unorm matching official V3DMTKView::setupTexture!
     size_t bpr = w * 4;
     void *pixels = calloc(h, bpr);
     if (!pixels) return;
@@ -327,7 +540,6 @@
     MTLRenderPassDescriptor *rpd = view.currentRenderPassDescriptor;
     if (!drawable || !rpd) return;
 
-    // Exact official V3DMTKView::drawInMTKView: screen-space pixel rect calculation!
     UIWindow *win = self.window;
     CGRect rectInWin = win ? [self convertRect:self.bounds toView:win] : self.bounds;
     CGFloat scale = [UIScreen mainScreen].nativeScale;
@@ -350,7 +562,6 @@
     [self.s3dapi setDrawable:nil renderPassDescriptor:nil];
     [self.apiLock unlock];
 
-    // FPS measurement
     self.fpsFrameCount += 1;
     CFTimeInterval now = CACurrentMediaTime();
     if (self.fpsLastTime == 0.0) {
@@ -364,12 +575,12 @@
 
 - (NSString *)debugSummary {
     NSString *modeStr = (self.outTextureType == 0) ? @"3D" : @"2D";
-    NSString *srcStr = (self.inTextureType == 0) ? @"2D(AI)" : ((self.inTextureType == 1) ? @"左右SBS" : @"上下TB");
-    NSString *oriStr = (self.s3dOrientation == 0) ? @"横屏" : @"竖屏";
+    NSString *srcStr = [ProtoV3DMTKView nameForInTextureType:self.inTextureType];
+    NSString *scaleStr = (self.outscaleType == 0) ? @"满屏" : ((self.outscaleType == 1) ? @"标准" : @"全宽");
+    NSString *oriStr = (self.s3dOrientation == 0) ? @"横" : @"竖";
     NSString *eyeStr = self.eyeTrackingEnabled ? (self.eyeDistanceMM > 0 ? [NSString stringWithFormat:@"%dmm", self.eyeDistanceMM] : @"搜眼") : @"关";
-    return [NSString stringWithFormat:@"%.0ffps | %@ %@ %@ | 眼:%@ | 屏:%dx%d 帧:%lux%lu",
-            self.renderFPS, modeStr, srcStr, oriStr, eyeStr,
-            self.mScreenWidth, self.mScreenHeight,
+    return [NSString stringWithFormat:@"%.0ffps | %@·%@·%@·%@ | 眼:%@ | %lux%lu",
+            self.renderFPS, modeStr, srcStr, scaleStr, oriStr, eyeStr,
             (unsigned long)self.currentTexture.width, (unsigned long)self.currentTexture.height];
 }
 
