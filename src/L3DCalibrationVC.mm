@@ -108,9 +108,27 @@
     [stack addArrangedSubview:row];
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    L3DSetForceLandscapeForCalibration(YES);
+}
+
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [self stopCamera];
+    L3DSetForceLandscapeForCalibration(NO);
+}
+
+- (BOOL)shouldAutorotate {
+    return YES;
+}
+
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return UIInterfaceOrientationMaskLandscapeRight;
+}
+
+- (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation {
+    return UIInterfaceOrientationLandscapeRight;
 }
 
 - (BOOL)prefersStatusBarHidden {
@@ -341,9 +359,27 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     [self enterStep:1];
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    L3DSetForceLandscapeForCalibration(YES);
+}
+
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [[L3DEngine shared] beginManualAdjustStep:0];
+    L3DSetForceLandscapeForCalibration(NO);
+}
+
+- (BOOL)shouldAutorotate {
+    return YES;
+}
+
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return UIInterfaceOrientationMaskLandscapeRight;
+}
+
+- (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation {
+    return UIInterfaceOrientationLandscapeRight;
 }
 
 - (BOOL)prefersStatusBarHidden {

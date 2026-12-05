@@ -68,6 +68,37 @@ static BOOL L3DHandleIncomingURL(NSURL *url) {
 // MARK: - Delegate Swizzling
 
 static BOOL gAppDelegateSwizzled = NO;
+static BOOL gForceLandscapeForCalib = NO;
+
+void L3DSetForceLandscapeForCalibration(BOOL forceLandscape) {
+    gForceLandscapeForCalib = forceLandscape;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (@available(iOS 16.0, *)) {
+            UIInterfaceOrientationMask mask = forceLandscape
+                ? UIInterfaceOrientationMaskLandscapeRight
+                : UIInterfaceOrientationMaskAllButUpsideDown;
+            UIWindowSceneGeometryPreferencesIOS *prefs = [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:mask];
+            for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+                if ([s isKindOfClass:[UIWindowScene class]]) {
+                    UIWindowScene *ws = (UIWindowScene *)s;
+                    [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError * _Nonnull error) {
+                        if (error) {
+                            L3DDiagLog(@"Geometry update warning: %@", error.localizedDescription);
+                        }
+                    }];
+                    for (UIWindow *w in ws.windows) {
+                        [w.rootViewController setNeedsUpdateOfSupportedInterfaceOrientations];
+                        UIViewController *p = w.rootViewController.presentedViewController;
+                        while (p) {
+                            [p setNeedsUpdateOfSupportedInterfaceOrientations];
+                            p = p.presentedViewController;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
 
 static IMP orig_appOpenURL = NULL;
 static BOOL swizzled_appOpenURL(id self, SEL _cmd, UIApplication *app, NSURL *url, NSDictionary *options) {
@@ -78,6 +109,17 @@ static BOOL swizzled_appOpenURL(id self, SEL _cmd, UIApplication *app, NSURL *ur
         return ((BOOL (*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))orig_appOpenURL)(self, _cmd, app, url, options);
     }
     return NO;
+}
+
+static IMP orig_supportedOrientationsForWindow = NULL;
+static UIInterfaceOrientationMask swizzled_supportedOrientationsForWindow(id self, SEL _cmd, UIApplication *app, UIWindow *window) {
+    if (gForceLandscapeForCalib) {
+        return UIInterfaceOrientationMaskLandscapeRight;
+    }
+    if (orig_supportedOrientationsForWindow) {
+        return ((UIInterfaceOrientationMask (*)(id, SEL, UIApplication *, UIWindow *))orig_supportedOrientationsForWindow)(self, _cmd, app, window);
+    }
+    return UIInterfaceOrientationMaskAllButUpsideDown;
 }
 
 static void L3DHookDelegateObject(id delegate) {
@@ -92,6 +134,15 @@ static void L3DHookDelegateObject(id delegate) {
     } else {
         class_addMethod(cls, sel, (IMP)swizzled_appOpenURL, "B40@0:8@16@24@32");
     }
+
+    SEL selOri = @selector(application:supportedInterfaceOrientationsForWindow:);
+    Method mOri = class_getInstanceMethod(cls, selOri);
+    if (mOri) {
+        orig_supportedOrientationsForWindow = method_setImplementation(mOri, (IMP)swizzled_supportedOrientationsForWindow);
+    } else {
+        class_addMethod(cls, selOri, (IMP)swizzled_supportedOrientationsForWindow, "Q32@0:8@16@24");
+    }
+
     gAppDelegateSwizzled = YES;
 }
 

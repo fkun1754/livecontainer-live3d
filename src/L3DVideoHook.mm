@@ -20,6 +20,8 @@ static const void *kL3DEAGLLayerKey = &kL3DEAGLLayerKey;
 static const void *kL3DConvTextureKey = &kL3DConvTextureKey;
 static const void *kL3DBusyFlagKey = &kL3DBusyFlagKey;
 static const void *kL3DRendererOwnerLayerKey = &kL3DRendererOwnerLayerKey;
+static const void *kL3DReadFBOKey = &kL3DReadFBOKey;
+static __weak CAEAGLLayer *gLastActiveEAGLLayer = nil;
 
 @interface L3DVideoHookManager : NSObject
 @property (nonatomic, strong) NSHashTable<AVPlayerLayer *> *playerLayers;
@@ -117,6 +119,10 @@ static const void *kL3DRendererOwnerLayerKey = &kL3DRendererOwnerLayerKey;
         [self.playerLayers addObject:pl];
         if (pl.player) {
             [self attachOutputIfNeededForPlayer:pl.player];
+        }
+    } else if ([layer isKindOfClass:[CAEAGLLayer class]]) {
+        if (!layer.hidden && layer.bounds.size.width >= 80 && layer.bounds.size.height >= 80) {
+            gLastActiveEAGLLayer = (CAEAGLLayer *)layer;
         }
     } else if ([layer isKindOfClass:[AVSampleBufferDisplayLayer class]]) {
         if (@available(iOS 17.0, *)) {
@@ -521,34 +527,103 @@ static void swizzled_rendererEnqueueSampleBuffer(id self, SEL _cmd, CMSampleBuff
     });
 }
 
-// MARK: - 3. OpenGL ES (CAEAGLLayer / EAGLContext) Hook (IJKPlayer / 皮皮喵 / GL games!)
+// MARK: - 3. OpenGL ES (CAEAGLLayer / EAGLContext) Hook (LiLite libmpv / IJKPlayer / 皮皮喵 / GL games!)
 
 static IMP orig_renderbufferStorage = NULL;
 static BOOL swizzled_renderbufferStorage(EAGLContext *self, SEL _cmd, NSUInteger target, id<EAGLDrawable> drawable) {
     BOOL ok = ((BOOL (*)(id, SEL, NSUInteger, id<EAGLDrawable>))orig_renderbufferStorage)(self, _cmd, target, drawable);
     if (ok && [(id)drawable isKindOfClass:[CAEAGLLayer class]]) {
-        objc_setAssociatedObject(self, kL3DEAGLLayerKey, drawable, OBJC_ASSOCIATION_ASSIGN);
+        CAEAGLLayer *glLayer = (CAEAGLLayer *)drawable;
+        objc_setAssociatedObject(self, kL3DEAGLLayerKey, glLayer, OBJC_ASSOCIATION_ASSIGN);
+        gLastActiveEAGLLayer = glLayer;
+        static int storageLogs = 0;
+        if (storageLogs++ < 5) {
+            L3DDiagLog(@"EAGL renderbufferStorage bound CAEAGLLayer(%.0fx%.0f) ctx=%p",
+                       glLayer.bounds.size.width, glLayer.bounds.size.height, (__bridge void *)self);
+        }
     }
     return ok;
 }
 
+static IMP orig_eaglLayoutSublayers = NULL;
+static void swizzled_eaglLayoutSublayers(CAEAGLLayer *self, SEL _cmd) {
+    ((void (*)(id, SEL))orig_eaglLayoutSublayers)(self, _cmd);
+    if ([L3DEngine shared].isActive) {
+        [[L3DVideoHookManager shared] syncOverlayFrameForLayer:self];
+    }
+}
+
+static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
+    if (![L3DEngine shared].isActive) return;
+
+    CAEAGLLayer *glLayer = objc_getAssociatedObject(ctx, kL3DEAGLLayerKey);
+    if (!glLayer) {
+        glLayer = gLastActiveEAGLLayer;
+    }
+    if (!glLayer) {
+        static int noLayerLogs = 0;
+        if (noLayerLogs++ < 3) {
+            L3DDiagLog(@"EAGL presentRenderbuffer: no CAEAGLLayer yet (ctx=%p)", (__bridge void *)ctx);
+        }
+        return;
+    }
+
+    GLint w = 0, h = 0, rbId = 0, prevFBO = 0;
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &rbId);
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &w);
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &h);
+
+    static int presLogs = 0;
+    if (presLogs++ < 5) {
+        L3DDiagLog(@"EAGL presentRenderbuffer: rb=%d size=%dx%d layer=(%.0fx%.0f) ctx=%p",
+                   rbId, w, h, glLayer.bounds.size.width, glLayer.bounds.size.height, (__bridge void *)ctx);
+    }
+
+    if (rbId == 0 || w < 120 || h < 120 || w > 4096 || h > 4096) {
+        return;
+    }
+
+    // Bind a dedicated readback FBO attached to the exact presented color renderbuffer
+    // so glReadPixels ALWAYS reads the real displayed video frame without touching mpv's FBO!
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFBO);
+    NSNumber *fboNum = objc_getAssociatedObject(ctx, kL3DReadFBOKey);
+    GLuint readFBO = fboNum ? (GLuint)fboNum.unsignedIntValue : 0;
+    if (readFBO == 0) {
+        glGenFramebuffers(1, &readFBO);
+        objc_setAssociatedObject(ctx, kL3DReadFBOKey, @(readFBO), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, readFBO);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, (GLuint)rbId);
+
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+        static std::vector<uint8_t> glBuf;
+        glBuf.resize((size_t)w * (size_t)h * 4);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, glBuf.data());
+        [[L3DVideoHookManager shared] renderGLRGBA:glBuf.data() width:w height:h ontoOwnerLayer:glLayer];
+    } else if (presLogs <= 6) {
+        L3DDiagLog(@"EAGL readFBO incomplete status=0x%x", glCheckFramebufferStatus(GL_FRAMEBUFFER));
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFBO);
+}
+
 static IMP orig_presentRenderbuffer = NULL;
 static BOOL swizzled_presentRenderbuffer(EAGLContext *self, SEL _cmd, NSUInteger target) {
-    if ([L3DEngine shared].isActive) {
-        CAEAGLLayer *glLayer = objc_getAssociatedObject(self, kL3DEAGLLayerKey);
-        if (glLayer) {
-            GLint w = 0, h = 0;
-            glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &w);
-            glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &h);
-            if (w >= 120 && h >= 120 && w <= 4096 && h <= 4096) {
-                static std::vector<uint8_t> glBuf;
-                glBuf.resize((size_t)w * (size_t)h * 4);
-                glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, glBuf.data());
-                [[L3DVideoHookManager shared] renderGLRGBA:glBuf.data() width:w height:h ontoOwnerLayer:glLayer];
-            }
-        }
-    }
+    L3DCaptureCurrentRenderbuffer(self);
     return ((BOOL (*)(id, SEL, NSUInteger))orig_presentRenderbuffer)(self, _cmd, target);
+}
+
+static IMP orig_presentRenderbufferAtTime = NULL;
+static BOOL swizzled_presentRenderbufferAtTime(EAGLContext *self, SEL _cmd, NSUInteger target, CFTimeInterval time) {
+    L3DCaptureCurrentRenderbuffer(self);
+    return ((BOOL (*)(id, SEL, NSUInteger, CFTimeInterval))orig_presentRenderbufferAtTime)(self, _cmd, target, time);
+}
+
+static IMP orig_presentRenderbufferAfterMin = NULL;
+static BOOL swizzled_presentRenderbufferAfterMin(EAGLContext *self, SEL _cmd, NSUInteger target, CFTimeInterval dur) {
+    L3DCaptureCurrentRenderbuffer(self);
+    return ((BOOL (*)(id, SEL, NSUInteger, CFTimeInterval))orig_presentRenderbufferAfterMin)(self, _cmd, target, dur);
 }
 
 void L3DInstallVideoHooks(void) {
@@ -583,12 +658,20 @@ void L3DInstallVideoHooks(void) {
             if (m5c) orig_rendererEnqueueSampleBuffer = method_setImplementation(m5c, (IMP)swizzled_rendererEnqueueSampleBuffer);
         }
 
-        // 3. EAGLContext (OpenGL ES)
+        // 3. EAGLContext + CAEAGLLayer (OpenGL ES — LiLite libmpv / IJKPlayer / 皮皮喵)
         Class eaglCls = [EAGLContext class];
         Method m6 = class_getInstanceMethod(eaglCls, @selector(renderbufferStorage:fromDrawable:));
         if (m6) orig_renderbufferStorage = method_setImplementation(m6, (IMP)swizzled_renderbufferStorage);
         Method m7 = class_getInstanceMethod(eaglCls, @selector(presentRenderbuffer:));
         if (m7) orig_presentRenderbuffer = method_setImplementation(m7, (IMP)swizzled_presentRenderbuffer);
+        Method m7b = class_getInstanceMethod(eaglCls, @selector(presentRenderbuffer:atTime:));
+        if (m7b) orig_presentRenderbufferAtTime = method_setImplementation(m7b, (IMP)swizzled_presentRenderbufferAtTime);
+        Method m7c = class_getInstanceMethod(eaglCls, @selector(presentRenderbuffer:afterMinimumDuration:));
+        if (m7c) orig_presentRenderbufferAfterMin = method_setImplementation(m7c, (IMP)swizzled_presentRenderbufferAfterMin);
+
+        Class glLayerCls = [CAEAGLLayer class];
+        Method m8 = class_getInstanceMethod(glLayerCls, @selector(layoutSublayers));
+        if (m8) orig_eaglLayoutSublayers = method_setImplementation(m8, (IMP)swizzled_eaglLayoutSublayers);
 
         L3DDiagLog(@"Installed Video hooks (AVPlayerLayer + AVSampleBufferDisplayLayer + AVSampleBufferVideoRenderer=%d + OpenGL ES)",
                    (int)(sbvrCls != nil));

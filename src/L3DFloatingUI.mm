@@ -12,7 +12,17 @@
 - (BOOL)prefersStatusBarHidden {
     return NO;
 }
+- (BOOL)shouldAutorotate {
+    return YES;
+}
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    UIViewController *cur = self.presentedViewController;
+    while (cur.presentedViewController) {
+        cur = cur.presentedViewController;
+    }
+    if (cur) {
+        return [cur supportedInterfaceOrientations];
+    }
     return UIInterfaceOrientationMaskAll;
 }
 @end
