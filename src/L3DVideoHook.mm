@@ -76,6 +76,12 @@ static std::atomic<double> gLastIDRRequestTime{0.0};
 - (AVPlayerItemVideoOutput *)attachOutputIfNeededForPlayer:(AVPlayer *)player;
 - (void)syncOverlayFrameForLayer:(CALayer *)ownerLayer createIfNeeded:(BOOL)create;
 - (void)renderPixelBuffer:(CVPixelBufferRef)pixelBuffer ontoOwnerLayer:(CALayer *)ownerLayer backend:(NSString *)backend;
+- (void)renderPixelBufferOnRenderQueue:(CVPixelBufferRef)pixelBuffer
+                               overlay:(CAMetalLayer *)overlay
+                                rectPx:(CGRect)rectPx
+                           isLandscape:(BOOL)isLandscape
+                            ownerLayer:(CALayer *)ownerLayer
+                               backend:(NSString *)backend;
 - (void)enqueueCompressedSampleBuffer:(CMSampleBufferRef)sampleBuffer ontoOwnerLayer:(CALayer *)ownerLayer backend:(NSString *)backend;
 - (void)submitGLTexture:(id<MTLTexture>)tex ontoOwnerLayer:(CALayer *)ownerLayer;
 - (nullable id<MTLTexture>)reusableTextureForOwner:(CALayer *)owner width:(NSUInteger)w height:(NSUInteger)h format:(MTLPixelFormat)fmt;
