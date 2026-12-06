@@ -1,16 +1,17 @@
 #pragma once
 
+#import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <UIKit/UIKit.h>
 
-// Reconstructed ObjC interface matching S3dapi.framework (com.vstar3d.ddd 3.5.44).
-// S3dapi.framework is loaded dynamically at runtime via dlopen(..., RTLD_LAZY | RTLD_LOCAL)
-// to avoid @rpath failures and prevent OpenCV/TFLite C++ symbol collisions with guest apps.
+// Full 1:1 ObjC bridge matching official S3dapi.framework (com.vstar3d.ddd 3.5.44).
+// All ARM64 ABI parameter types verified from S3dapi Mach-O ObjC method type encodings.
 
 @protocol L3DMS3DApiProtocol <NSObject>
 @optional
+// Lifecycle & Init
 - (int)InitMetal:(id<MTLDevice>)device;
 - (int)InitMetalWithDebug:(id<MTLDevice>)device;
 - (int)InitMetalWithDebug:(id<MTLDevice>)device uuid:(NSString *)uuid;
@@ -18,8 +19,20 @@
 - (int)initS3DParam:(BOOL)isDebug;
 - (int)shutDown;
 
-- (void)setDrawable:(id<CAMetalDrawable>)drawable renderPassDescriptor:(MTLRenderPassDescriptor *)rpd;
+// Metal Rendering
+- (void)setDrawable:(nullable id<CAMetalDrawable>)drawable
+renderPassDescriptor:(nullable MTLRenderPassDescriptor *)rpd;
 - (int)SetTextureOutput:(int)outType;
+
+- (int)SetTextureMixParam:(int)flipX
+             texturewidth:(int)texW
+            textureHeight:(int)texH
+           outTextureType:(int)outType
+             displaywidth:(int)dispW
+            displayHeight:(int)dispH
+             outscaleType:(int)scaleType
+              orientation:(int)orientation;
+
 - (int)SetTextureMixParam:(int)flipX
              texturewidth:(int)texW
             textureHeight:(int)texH
@@ -37,10 +50,17 @@
                    viewY:(int)viewY
                    viewW:(int)viewW
                    viewH:(int)viewH;
-- (id<MTLTexture>)GetOutTextureId;
+- (nullable id<MTLTexture>)GetOutTextureId;
 - (void)CaleDepth:(id<MTLTexture>)texture;
-- (void)setDepthDisCount:(int)count;
+
+// VR Panorama, Zoom, Pan, Rotate, AI Depth, Screenshot
+- (void)swipeGesture:(float)ratioX ratioY:(float)ratioY fov:(float)fov;
+- (void)setScaleFactor:(float)scale scaleCenterX:(float)cx scaleCenterY:(float)cy;
+- (void)setScaleSwipeOffSet:(float)dx offsetY:(float)dy;
 - (void)setImageRotate:(int)rotate;
+- (void)setDepthDisCount:(int)count;
+- (void)setOffsetXValue:(float)offsetX;
+- (nullable UIImage *)getVideoShotImage;
 
 // Eye tracking
 - (void)openDetectEyes;
@@ -49,7 +69,6 @@
 - (void)setMainView:(UIView *)view;
 
 // Calibration & 3D tuning
-- (void)setOffsetXValue:(float)offsetX;
 - (void)setPlusMode:(BOOL)enabled;
 - (BOOL)getPlusMode;
 
@@ -78,26 +97,33 @@
 - (int)AutoAdjustInit:(UIView *)view;
 - (int)AutoAdjustProcess:(UIImage *)image;
 
-- (double)getLcdLineWidth;
+// Read-only Optical Lenticular Screen Parameters
+- (double)getLcdCurrL;
+- (double)getLcdBestL;
+- (double)getLcdCotA;
+- (double)getLcdCotB;
 - (double)getLcdD;
 - (double)getLcdWp;
-- (double)getLcdCurrL;
+- (double)getLcdLineWidth;
+- (double)getLcdCover;
 
 - (void)setReset;
 - (void)setSave;
 
 // Class methods
 + (BOOL)checkADJustData;
-+ (NSString *)getParams;
++ (nullable NSString *)getParams;
 + (int)flushParams:(NSString *)params;
-+ (NSString *)getVer;
-+ (NSString *)getUUID;
++ (nullable NSString *)getVer;
++ (nullable NSString *)getUUID;
 @end
 
 @protocol L3DS3DUtilProtocol <NSObject>
 @optional
-+ (NSString *)getDeviceName;
++ (nullable NSString *)getDeviceName;
 + (BOOL)isSupportDevice;
-+ (NSString *)getConfigPath;
-+ (NSString *)getKeyChainUUID;
++ (nullable NSString *)getConfigPath;
++ (nullable NSString *)getKeyChainUUID;
++ (BOOL)is3DImage:(UIImage *)image;
++ (BOOL)is3DPixelBuffer:(CVPixelBufferRef)pixelBuffer;
 @end

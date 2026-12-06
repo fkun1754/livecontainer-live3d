@@ -7,27 +7,35 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-// Matches official 3DFan TDPlayModel.source_format -> MS3DApi inTextureType
+// Exact official 3DFan S3dapi inTextureType enum (verified from Runner + VRInput disassembly)
 typedef NS_ENUM(NSInteger, L3DSourceFormat) {
-    L3DSourceFormat2D = 0,     // 2D片源 (AI 2D->3D, inTextureType = 0)
-    L3DSourceFormatLR = 1,     // 3D左右 (SBS, inTextureType = 1)
-    L3DSourceFormatTB = 2,     // 3D上下 (TB, inTextureType = 2)
+    L3DSourceFormat2D       = 0, // 2D片源 (AI 2D->3D)
+    L3DSourceFormatLR       = 1, // 3D 左右 (SBS)
+    L3DSourceFormatTB       = 2, // 3D 上下 (TB)
+    L3DSourceFormatVR180TB  = 4, // VR 180° 上下
+    L3DSourceFormatVR180LR  = 5, // VR 180° 左右
+    L3DSourceFormatVR360TB  = 6, // VR 360° 上下
+    L3DSourceFormatVR360LR  = 7, // VR 360° 左右
 };
 
-// Matches official 3DFan TDPlayModel.display_format
+// Matches official 3DFan display toggle (2D passthrough vs 3D interlace)
 typedef NS_ENUM(NSInteger, L3DDisplayFormat) {
-    L3DDisplayFormat2D = 0,    // 2D 显示 (关闭3D叠加)
-    L3DDisplayFormat3D = 1,    // 3D 显示 (裸眼3D合成)
+    L3DDisplayFormat2D = 0, // 2D 原画 (关闭3D叠加)
+    L3DDisplayFormat3D = 1, // 3D 合成 (裸眼3D交织)
 };
 
-// Matches official 3DFan TDPlayModel.display_scale -> SetTextureMixParam outscaleType
+// Exact official 3DFan TDSettingView + MS3DApi outscaleType enum!
+// 0 = 满屏 (k_full -> SetDisplayMode(0))
+// 1 = 标准 (k_standard -> SetDisplayMode(2))
+// 2 = 3D全宽 (k_full_width -> SetDisplayMode(3))
 typedef NS_ENUM(NSInteger, L3DScaleMode) {
-    L3DScaleModeStandard = 0,  // 标准 (Fit)
-    L3DScaleModeFill = 1,      // 满屏 (Fill)
-    L3DScaleModeFullWidth = 2, // 全宽 (Full Width)
+    L3DScaleModeFill      = 0, // 满屏
+    L3DScaleModeStandard  = 1, // 标准 (默认，保持纵横比)
+    L3DScaleModeFullWidth = 2, // 3D 全宽
 };
 
 extern NSNotificationName const L3DEngineStateDidChangeNotification;
+extern NSNotificationName const L3DEngineEyeStatusDidChangeNotification;
 
 @interface L3DEngine : NSObject
 
@@ -37,7 +45,12 @@ extern NSNotificationName const L3DEngineStateDidChangeNotification;
 @property (nonatomic, assign) L3DSourceFormat sourceFormat;
 @property (nonatomic, assign) L3DScaleMode scaleMode;
 @property (nonatomic, assign) BOOL eyeTrackingEnabled;
+@property (nonatomic, assign) BOOL showEyeDistance;
+@property (nonatomic, assign) BOOL showEyeDistanceAlert;
 @property (nonatomic, assign) BOOL plusModeEnabled;
+@property (nonatomic, assign) int imageRotate;      // 0 = normal, 1 = 90°
+@property (nonatomic, assign) int depthDiscount;    // 2D->3D AI depth interval (1..5)
+@property (nonatomic, assign) float offsetXValue;   // 3D parallax offset (-0.05..+0.05)
 
 // When YES, normal app video/game hooks pause S3dapi rendering so calibration has exclusive access
 @property (nonatomic, assign) BOOL isCalibrating;
@@ -45,17 +58,26 @@ extern NSNotificationName const L3DEngineStateDidChangeNotification;
 @property (nonatomic, readonly) BOOL isActive;
 @property (nonatomic, readonly) BOOL isS3DReady;
 @property (nonatomic, readonly) BOOL isCalibrated;
+@property (nonatomic, readonly) int initReturnCode;
 @property (nonatomic, readonly) int eyeTrackStatus; // <=0 not locked, >0 distance in mm
+@property (nonatomic, readonly) float renderFPS;
 @property (nonatomic, readonly, nullable) NSString *lastErrorMessage;
 @property (nonatomic, readonly, copy) NSString *lastRenderBackend;
 @property (nonatomic, readonly) NSUInteger renderedFrameCount;
+@property (nonatomic, readonly) int lastInputWidth;
+@property (nonatomic, readonly) int lastInputHeight;
+
++ (NSString *)nameForSourceFormat:(L3DSourceFormat)fmt;
+- (BOOL)isPanoramaFormat;
 
 - (BOOL)ensureInitializedWithDevice:(id<MTLDevice>)device;
 - (void)reloadAfterCalibrationSync;
 
-// Render an input BGRA8Unorm MTLTexture into a CAMetalDrawable using exact official V3DMTKView params:
-// - displaywidth/displayHeight = full physical screen pixels (nativeBounds rotated to current orientation)
-// - viewRectPx = exact physical pixel rect of the video/game view on screen
+// Render an input BGRA8Unorm MTLTexture into a CAMetalDrawable using exact verified 1:1 V3DMTKView params:
+// - displaywidth/displayHeight = ALWAYS MAX/MIN of nativeBounds (NEVER swapped in portrait!)
+// - texturewidth/textureHeight = drawable.texture.width/height
+// - orientation = (drawableW >= drawableH) ? 0 : 1
+// - Automatically attaches Depth32Float_Stencil8 if missing on renderPassDescriptor!
 - (BOOL)renderTexture:(id<MTLTexture>)inputTexture
            toDrawable:(id<CAMetalDrawable>)drawable
  renderPassDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor
@@ -65,23 +87,26 @@ extern NSNotificationName const L3DEngineStateDidChangeNotification;
          forCalibMode:(BOOL)forCalibMode
               backend:(NSString *)backendName;
 
-// Official Manual Calibration (matching TDHandAdjustVCV2)
+// VR Panorama & Zoom/Pan & Screenshot
+- (void)operatePanoramaRatioX:(float)rx ratioY:(float)ry fov:(float)fov;
+- (void)resetViewTransform;
+- (nullable UIImage *)capture3DScreenshot;
+- (NSString *)opticalParamsReport;
+
+// Official Manual Calibration V2 (matching TDHandAdjustVCV2)
 - (void)beginManualAdjustStep:(int)step; // 1=step1 stripes, 2=step2 fine stripes, 0=step3/normal
 - (nullable id<MTLTexture>)createHandAdjustTextureWithPath:(NSString *)imagePath device:(id<MTLDevice>)device;
 - (double)userRotate;
 - (double)userRotateStep;
 - (void)setUserRotate:(double)val;
-
 - (double)handADCotFix;
 - (void)setHandADCotFix:(double)val;
-
 - (double)userMove;
 - (void)setUserMove:(double)val;
-
 - (void)saveCalibration;
 - (void)resetCalibration;
 
-// Official Auto Calibration (mirror + front camera)
+// Official Auto Calibration (AJAtViewController 1:1)
 - (int)autoAdjustInitWithView:(UIView *)containerView;
 - (int)autoAdjustProcessImage:(UIImage *)cameraImage;
 

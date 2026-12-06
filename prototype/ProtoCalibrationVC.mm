@@ -792,7 +792,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         [self.calibLog appendString:@"-> startVgaAsync!\n"];
         [self flushCalibLog];
         [self startVgaAsync];
-    } else if (status == 10 || status == 104 || status == 1) {
+    } else if (status == 10) {
         self.isFinished = YES;
         [self stopSession];
         if ([self.s3dapi respondsToSelector:@selector(setSave)]) [self.s3dapi setSave];

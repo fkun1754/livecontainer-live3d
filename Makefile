@@ -36,6 +36,7 @@ LDFLAGS := \
 	-framework CoreImage \
 	-framework CoreMedia \
 	-framework CoreVideo \
+	-framework VideoToolbox \
 	-framework OpenGLES
 
 PROTO_TARGET := build/Live3DPrototype
