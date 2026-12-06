@@ -2,11 +2,34 @@
 #import "L3DEngine.h"
 #import "L3DPathAndHooks.h"
 #import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <atomic>
 #import <objc/runtime.h>
 
 static const void *kL3DOwnLayerKey = &kL3DOwnLayerKey;
 static const void *kL3DCaptureTextureKey = &kL3DCaptureTextureKey;
 static const void *kL3DPendingProxyKey = &kL3DPendingProxyKey;
+
+static std::atomic<bool> gMetalRenderInFlight{false};
+static std::atomic<double> gMetalRenderStartTime{0.0};
+static dispatch_queue_t gMetal3DRenderQueue = nil;
+static id<MTLCommandQueue> gFallbackBlitQueue = nil;
+
+static dispatch_queue_t L3DGetMetalRenderQueue(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        gMetal3DRenderQueue = dispatch_queue_create("com.live3d.metalhook.render", attr);
+    });
+    return gMetal3DRenderQueue;
+}
+
+static id<MTLCommandQueue> L3DGetFallbackBlitQueue(id<MTLDevice> dev) {
+    if (!gFallbackBlitQueue || gFallbackBlitQueue.device != dev) {
+        gFallbackBlitQueue = [dev newCommandQueue];
+    }
+    return gFallbackBlitQueue;
+}
 
 void L3DMarkOwnMetalLayer(CAMetalLayer *layer) {
     if (!layer) return;
@@ -23,18 +46,29 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
 @interface L3DProxyDrawable : NSObject <CAMetalDrawable>
 @property (nonatomic, strong) id<CAMetalDrawable> realDrawable;
 @property (nonatomic, strong) id<MTLTexture> captureTexture;
+@property (nonatomic, assign) CGRect capturedRectPx;
+@property (nonatomic, assign) BOOL capturedIsLandscape;
 @property (nonatomic, assign) BOOL presented;
-- (instancetype)initWithRealDrawable:(id<CAMetalDrawable>)real captureTexture:(id<MTLTexture>)capture;
-- (void)renderAndPresent;
+- (instancetype)initWithRealDrawable:(id<CAMetalDrawable>)real
+                      captureTexture:(id<MTLTexture>)capture
+                              rectPx:(CGRect)rectPx
+                         isLandscape:(BOOL)isLandscape;
+- (void)blitFallbackAndPresent;
+- (void)renderAndPresentOnBackgroundQueue;
 @end
 
 @implementation L3DProxyDrawable
 
-- (instancetype)initWithRealDrawable:(id<CAMetalDrawable>)real captureTexture:(id<MTLTexture>)capture {
+- (instancetype)initWithRealDrawable:(id<CAMetalDrawable>)real
+                      captureTexture:(id<MTLTexture>)capture
+                              rectPx:(CGRect)rectPx
+                         isLandscape:(BOOL)isLandscape {
     self = [super init];
     if (self) {
         _realDrawable = real;
         _captureTexture = capture;
+        _capturedRectPx = rectPx;
+        _capturedIsLandscape = isLandscape;
         _presented = NO;
     }
     return self;
@@ -68,72 +102,91 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
     }
 }
 
-- (void)renderAndPresent {
+- (void)blitFallbackAndPresent {
     if (self.presented) return;
     self.presented = YES;
-
     id<MTLTexture> dstTex = self.realDrawable.texture;
-    if (!dstTex) {
+    if (!dstTex || !self.captureTexture) {
         [self.realDrawable present];
         return;
     }
+    id<MTLCommandQueue> q = L3DGetFallbackBlitQueue(dstTex.device);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    NSUInteger w = MIN(self.captureTexture.width, dstTex.width);
+    NSUInteger h = MIN(self.captureTexture.height, dstTex.height);
+    [blit copyFromTexture:self.captureTexture
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(w, h, 1)
+                toTexture:dstTex
+         destinationSlice:0
+         destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    [cb presentDrawable:self.realDrawable];
+    [cb commit];
+}
 
-    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-    rpd.colorAttachments[0].texture = dstTex;
-    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+- (void)renderAndPresentOnBackgroundQueue {
+    if (self.presented) return;
 
-    CAMetalLayer *ml = self.realDrawable.layer;
-    CALayer *rootLayer = ml;
-    while (rootLayer.superlayer) rootLayer = rootLayer.superlayer;
-    CGFloat scale = [UIScreen mainScreen].nativeScale;
-    CGRect rectInWin = (ml && rootLayer) ? [ml convertRect:ml.bounds toLayer:rootLayer] : CGRectZero;
-    CGRect rectPx = CGRectMake(rectInWin.origin.x * scale, rectInWin.origin.y * scale,
-                               rectInWin.size.width * scale, rectInWin.size.height * scale);
-    BOOL isLandscape = rootLayer ? (rootLayer.bounds.size.width > rootLayer.bounds.size.height)
-                                 : (dstTex.width > dstTex.height);
-
-    BOOL ok = [[L3DEngine shared] renderTexture:self.captureTexture
-                                     toDrawable:self.realDrawable
-                           renderPassDescriptor:rpd
-                                     viewRectPx:rectPx
-                                    isLandscape:isLandscape
-                                 overrideSource:[L3DEngine shared].sourceFormat
-                                   forCalibMode:NO
-                                        backend:@"Metal"];
-    if (!ok) {
-        // Safe fallback: blit captureTexture directly to realDrawable so screen never freezes black
-        id<MTLDevice> dev = dstTex.device;
-        id<MTLCommandQueue> q = [dev newCommandQueue];
-        id<MTLCommandBuffer> cb = [q commandBuffer];
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        NSUInteger w = MIN(self.captureTexture.width, dstTex.width);
-        NSUInteger h = MIN(self.captureTexture.height, dstTex.height);
-        [blit copyFromTexture:self.captureTexture
-                  sourceSlice:0
-                  sourceLevel:0
-                 sourceOrigin:MTLOriginMake(0, 0, 0)
-                   sourceSize:MTLSizeMake(w, h, 1)
-                    toTexture:dstTex
-             destinationSlice:0
-             destinationLevel:0
-            destinationOrigin:MTLOriginMake(0, 0, 0)];
-        [blit endEncoding];
-        [cb presentDrawable:self.realDrawable];
-        [cb commit];
+    double now = CACurrentMediaTime();
+    // Watchdog: recover automatically if any previous GPU frame ever stalled > 1.5s
+    if (gMetalRenderInFlight.load(std::memory_order_acquire) &&
+        (now - gMetalRenderStartTime.load(std::memory_order_relaxed)) > 1.5) {
+        gMetalRenderInFlight.store(false, std::memory_order_release);
     }
+
+    bool expected = false;
+    if (!gMetalRenderInFlight.compare_exchange_strong(expected, true)) {
+        // Previous 3D frame is still rendering — NEVER hold onto realDrawable (3-drawable pool starvation causes freezes!)
+        [self blitFallbackAndPresent];
+        return;
+    }
+    gMetalRenderStartTime.store(now, std::memory_order_relaxed);
+    self.presented = YES;
+
+    dispatch_async(L3DGetMetalRenderQueue(), ^{
+        @autoreleasepool {
+            id<MTLTexture> dstTex = self.realDrawable.texture;
+            BOOL ok = NO;
+            if (dstTex && [L3DEngine shared].isActive) {
+                MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                rpd.colorAttachments[0].texture = dstTex;
+                rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+                rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+                ok = [[L3DEngine shared] renderTexture:self.captureTexture
+                                            toDrawable:self.realDrawable
+                                  renderPassDescriptor:rpd
+                                            viewRectPx:self.capturedRectPx
+                                           isLandscape:self.capturedIsLandscape
+                                        overrideSource:[L3DEngine shared].sourceFormat
+                                          forCalibMode:NO
+                                               backend:@"Metal"];
+            }
+            if (!ok) {
+                self.presented = NO;
+                [self blitFallbackAndPresent];
+            }
+            gMetalRenderInFlight.store(false, std::memory_order_release);
+        }
+    });
 }
 
 - (void)present {
-    [self renderAndPresent];
+    [self renderAndPresentOnBackgroundQueue];
 }
 
 - (void)presentAtTime:(CFTimeInterval)presentationTime {
-    [self renderAndPresent];
+    [self renderAndPresentOnBackgroundQueue];
 }
 
 - (void)presentAfterMinimumDuration:(CFTimeInterval)duration {
-    [self renderAndPresent];
+    [self renderAndPresentOnBackgroundQueue];
 }
 
 - (id)forwardingTargetForSelector:(SEL)aSelector {
@@ -183,6 +236,11 @@ static id<CAMetalDrawable> swizzled_nextDrawable(CAMetalLayer *self, SEL _cmd) {
         return real;
     }
 
+    // Never double-intercept com.zj.live3d (PtCoreObjC hook handles its MTKView directly!)
+    if (NSClassFromString(@"PtCoreObjC") != nil) {
+        return real;
+    }
+
     id<MTLTexture> realTex = real.texture;
     if (!realTex || realTex.width < 200 || realTex.height < 200) {
         return real;
@@ -201,7 +259,19 @@ static id<CAMetalDrawable> swizzled_nextDrawable(CAMetalLayer *self, SEL _cmd) {
         return real;
     }
 
-    return [[L3DProxyDrawable alloc] initWithRealDrawable:real captureTexture:capTex];
+    // Snapshot geometry here safely (avoiding cross-thread CALayer access later!)
+    CALayer *rootLayer = self;
+    while (rootLayer.superlayer) rootLayer = rootLayer.superlayer;
+    CGFloat scale = (self.contentsScale > 0.5) ? self.contentsScale : [UIScreen mainScreen].nativeScale;
+    CGRect rectInWin = rootLayer ? [self convertRect:self.bounds toLayer:rootLayer] : CGRectZero;
+    CGRect rectPx = CGRectMake(rectInWin.origin.x * scale, rectInWin.origin.y * scale,
+                               rectInWin.size.width * scale, rectInWin.size.height * scale);
+    BOOL isLandscape = L3DCurrentScreenIsLandscape(realTex.width, realTex.height);
+
+    return [[L3DProxyDrawable alloc] initWithRealDrawable:real
+                                           captureTexture:capTex
+                                                   rectPx:rectPx
+                                              isLandscape:isLandscape];
 }
 
 static IMP orig_presentDrawable = NULL;
@@ -236,16 +306,13 @@ static void swizzled_commit(id<MTLCommandBuffer> self, SEL _cmd) {
     L3DProxyDrawable *proxy = objc_getAssociatedObject(self, kL3DPendingProxyKey);
     if (proxy) {
         objc_setAssociatedObject(self, kL3DPendingProxyKey, nil, OBJC_ASSOCIATION_ASSIGN);
+        // ASYNC completion handler (NEVER blocks main/render thread with waitUntilCompleted!)
+        [self addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completedCB) {
+            [proxy renderAndPresentOnBackgroundQueue];
+        }];
     }
 
     ((void (*)(id, SEL))orig_commit)(self, _cmd);
-
-    if (proxy) {
-        // Wait for the guest app's render pass into captureTexture to finish, then
-        // run S3dapi's 3D interlacing into realDrawable and present it.
-        [self waitUntilCompleted];
-        [proxy renderAndPresent];
-    }
 }
 
 static void L3DHookCommandBufferClass(Class cbCls, NSMutableSet<NSString *> *hooked) {
@@ -254,7 +321,6 @@ static void L3DHookCommandBufferClass(Class cbCls, NSMutableSet<NSString *> *hoo
     if ([hooked containsObject:clsName]) return;
     [hooked addObject:clsName];
 
-    // Check which class in the hierarchy actually implements presentDrawable: & commit
     Method mPres1 = class_getInstanceMethod(cbCls, @selector(presentDrawable:));
     if (mPres1 && orig_presentDrawable == NULL) {
         orig_presentDrawable = method_setImplementation(mPres1, (IMP)swizzled_presentDrawable);
@@ -283,7 +349,6 @@ void L3DInstallMetalHooks(void) {
             orig_nextDrawable = method_setImplementation(mNext, (IMP)swizzled_nextDrawable);
         }
 
-        // Discover concrete private MTLCommandBuffer classes for both retained & unretained (used by libmpv/MoltenVK!)
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         NSMutableSet<NSString *> *hooked = [NSMutableSet set];

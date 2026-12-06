@@ -24,7 +24,7 @@ typedef NS_ENUM(NSInteger, L3DDisplayFormat) {
     L3DDisplayFormat3D = 1, // 3D 合成 (裸眼3D交织)
 };
 
-// Exact official 3DFan TDSettingView + MS3DApi outscaleType enum!
+// Exact official 3DFan TDSettingView + MS3DApi outscaleType enum:
 // 0 = 满屏 (k_full -> SetDisplayMode(0))
 // 1 = 标准 (k_standard -> SetDisplayMode(2))
 // 2 = 3D全宽 (k_full_width -> SetDisplayMode(3))
@@ -37,6 +37,10 @@ typedef NS_ENUM(NSInteger, L3DScaleMode) {
 extern NSNotificationName const L3DEngineStateDidChangeNotification;
 extern NSNotificationName const L3DEngineEyeStatusDidChangeNotification;
 
+// Thread-safe physical screen orientation query (uses UIWindowScene.interfaceOrientation cache)
+BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH);
+void L3DRefreshCachedScreenOrientation(void);
+
 @interface L3DEngine : NSObject
 
 + (instancetype)shared;
@@ -44,13 +48,11 @@ extern NSNotificationName const L3DEngineEyeStatusDidChangeNotification;
 @property (nonatomic, assign) L3DDisplayFormat displayFormat;
 @property (nonatomic, assign) L3DSourceFormat sourceFormat;
 @property (nonatomic, assign) L3DScaleMode scaleMode;
+@property (nonatomic, assign) BOOL swapEyes;             // 左右眼交换 (GPU硬件Blit零延迟交换左右/上下半幅)
 @property (nonatomic, assign) BOOL eyeTrackingEnabled;
 @property (nonatomic, assign) BOOL showEyeDistance;
 @property (nonatomic, assign) BOOL showEyeDistanceAlert;
 @property (nonatomic, assign) BOOL plusModeEnabled;
-@property (nonatomic, assign) int imageRotate;      // 0 = normal, 1 = 90°
-@property (nonatomic, assign) int depthDiscount;    // 2D->3D AI depth interval (1..5)
-@property (nonatomic, assign) float offsetXValue;   // 3D parallax offset (-0.05..+0.05)
 
 // When YES, normal app video/game hooks pause S3dapi rendering so calibration has exclusive access
 @property (nonatomic, assign) BOOL isCalibrating;
@@ -73,11 +75,12 @@ extern NSNotificationName const L3DEngineEyeStatusDidChangeNotification;
 - (BOOL)ensureInitializedWithDevice:(id<MTLDevice>)device;
 - (void)reloadAfterCalibrationSync;
 
-// Render an input BGRA8Unorm MTLTexture into a CAMetalDrawable using exact verified 1:1 V3DMTKView params:
+// Render an input BGRA8Unorm MTLTexture into a CAMetalDrawable using verified 1:1 V3DMTKView params:
 // - displaywidth/displayHeight = ALWAYS MAX/MIN of nativeBounds (NEVER swapped in portrait!)
 // - texturewidth/textureHeight = drawable.texture.width/height
-// - orientation = (drawableW >= drawableH) ? 0 : 1
-// - Automatically attaches Depth32Float_Stencil8 if missing on renderPassDescriptor!
+// - Automatically busts S3dapi's portrait/landscape vertex-buffer cache bug on orientation change
+// - Automatically attaches Depth32Float_Stencil8 if missing on renderPassDescriptor
+// - Automatically performs GPU hardware left/right (or top/bottom) eye swap when swapEyes == YES
 - (BOOL)renderTexture:(id<MTLTexture>)inputTexture
            toDrawable:(id<CAMetalDrawable>)drawable
  renderPassDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor
@@ -87,9 +90,8 @@ extern NSNotificationName const L3DEngineEyeStatusDidChangeNotification;
          forCalibMode:(BOOL)forCalibMode
               backend:(NSString *)backendName;
 
-// VR Panorama & Zoom/Pan & Screenshot
+// VR Panorama & Screenshot & Optical Report
 - (void)operatePanoramaRatioX:(float)rx ratioY:(float)ry fov:(float)fov;
-- (void)resetViewTransform;
 - (nullable UIImage *)capture3DScreenshot;
 - (NSString *)opticalParamsReport;
 

@@ -4,7 +4,7 @@
 #import "L3DConnectSync.h"
 
 // ============================================================================
-// MARK: - Pass-through Overlay Window (Non-blocking for Moonlight Touch/Gamepad!)
+// MARK: - Pass-through Overlay Window (Non-blocking for Moonlight / App Touch)
 // ============================================================================
 
 @interface L3DOverlayRootVC : UIViewController
@@ -68,6 +68,7 @@
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    L3DRefreshCachedScreenOrientation();
     CGRect b = self.view.bounds;
     UIEdgeInsets safe = self.view.safeAreaInsets;
 
@@ -108,7 +109,7 @@
 @end
 
 // ============================================================================
-// MARK: - Full Official 3D Settings Drawer (Landscape Right-Drawer / Portrait Sheet)
+// MARK: - Clean Official 3D Settings Drawer (Landscape Right-Drawer / Portrait Sheet)
 // ============================================================================
 
 @interface L3DControlSheetVC : UIViewController
@@ -124,14 +125,11 @@
 @property (nonatomic, strong) UISegmentedControl *displaySeg;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *sourceButtons;
 @property (nonatomic, strong) UISegmentedControl *scaleSeg;
+@property (nonatomic, strong) UISwitch *swapEyesSwitch;
 @property (nonatomic, strong) UISwitch *eyeTrackSwitch;
 @property (nonatomic, strong) UISwitch *eyeDistSwitch;
 @property (nonatomic, strong) UISwitch *eyeAlertSwitch;
 @property (nonatomic, strong) UISwitch *plusModeSwitch;
-@property (nonatomic, strong) UISwitch *rotateSwitch;
-@property (nonatomic, strong) UISlider *offsetXSlider;
-@property (nonatomic, strong) UILabel *offsetXValueLabel;
-@property (nonatomic, strong) UISegmentedControl *depthSeg;
 @property (nonatomic, strong, nullable) NSTimer *statusTimer;
 @property (nonatomic, copy, nullable) void (^onHidePillBlock)(void);
 @end
@@ -154,7 +152,7 @@
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor clearColor];
 
-    // Dimmed tap-outside backdrop (keeps live Moonlight video visible on the left!)
+    // Dimmed tap-outside backdrop (keeps live video visible on the left!)
     self.backdropView = [[UIView alloc] init];
     self.backdropView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.38];
     self.backdropView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -182,13 +180,13 @@
         [self.panelView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
         [self.panelView.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-8],
         [self.panelView.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-8],
-        [self.panelView.widthAnchor constraintEqualToConstant:360],
+        [self.panelView.widthAnchor constraintEqualToConstant:356],
     ];
     self.portraitConstraints = @[
         [self.panelView.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:10],
         [self.panelView.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-10],
         [self.panelView.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-10],
-        [self.panelView.heightAnchor constraintEqualToAnchor:self.view.heightAnchor multiplier:0.80],
+        [self.panelView.heightAnchor constraintEqualToAnchor:self.view.heightAnchor multiplier:0.78],
     ];
 
     // Header
@@ -375,10 +373,10 @@
     return b;
 }
 
-// MARK: - Controls
+// MARK: - Controls (Official User-Facing Controls + Left/Right Eye Swap)
 
 - (void)buildControls {
-    // 0. Live Telemetry Status Card
+    // 0. Live Status Card
     UIStackView *s0 = nil;
     [self makeCardWithStack:&s0];
     self.statusLabel = [[UILabel alloc] init];
@@ -395,7 +393,7 @@
     self.orientationWarnLabel.hidden = YES;
     [s0 addArrangedSubview:self.orientationWarnLabel];
 
-    // 1. Display & Official 7 Source Formats
+    // 1. Display, Source Formats, Scale Mode, Left/Right Eye Swap
     [self addSectionHeader:@"显示与片源格式"];
     UIStackView *s1 = nil;
     [self makeCardWithStack:&s1];
@@ -403,7 +401,7 @@
     self.displaySeg = [self addSegmentedTo:s1 title:@"显示模式" items:@[@"2D 原画", @"3D 合成"] action:@selector(onDisplayChanged:)];
 
     UILabel *srcLbl = [[UILabel alloc] init];
-    srcLbl.text = @"片源格式（常规 / VR 全景）";
+    srcLbl.text = @"片源格式";
     srcLbl.textColor = [UIColor colorWithWhite:0.85 alpha:1.0];
     srcLbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     [s1 addArrangedSubview:srcLbl];
@@ -441,56 +439,18 @@
 
     // Exact official order: 0=满屏, 1=标准, 2=3D全宽
     self.scaleSeg = [self addSegmentedTo:s1 title:@"画面比例" items:@[@"满屏", @"标准", @"3D 全宽"] action:@selector(onScaleChanged:)];
+    self.swapEyesSwitch = [self addSwitchTo:s1 title:@"左右眼交换" subtitle:@"立体景深反转或交叉眼片源时开启" action:@selector(onSwapEyesChanged:)];
 
-    // 2. Eye Tracking & Distance Protection
-    [self addSectionHeader:@"人眼追踪与护眼提醒"];
+    // 2. Eye Tracking & Official Render Options
+    [self addSectionHeader:@"人眼追踪与增强"];
     UIStackView *s2 = nil;
     [self makeCardWithStack:&s2];
     self.eyeTrackSwitch = [self addSwitchTo:s2 title:@"人眼跟踪" subtitle:@"前置摄像头实时追踪双眼位置与距离" action:@selector(onEyeTrackChanged:)];
     self.eyeDistSwitch  = [self addSwitchTo:s2 title:@"显示人眼距离" subtitle:@"在屏幕右上角显示实时观看距离 (mm)" action:@selector(onEyeDistChanged:)];
     self.eyeAlertSwitch = [self addSwitchTo:s2 title:@"距离过近提醒" subtitle:@"观看距离小于 300mm 时显示提示条" action:@selector(onEyeAlertChanged:)];
+    self.plusModeSwitch = [self addSwitchTo:s2 title:@"3D 效果增强模式" subtitle:@"官方立体增强开关" action:@selector(onPlusModeChanged:)];
 
-    // 3. Advanced 3D Tuning
-    [self addSectionHeader:@"3D 进阶与视角微调"];
-    UIStackView *s3 = nil;
-    [self makeCardWithStack:&s3];
-    self.plusModeSwitch = [self addSwitchTo:s3 title:@"3D 效果增强模式" subtitle:@"开启官方增强立体渲染" action:@selector(onPlusModeChanged:)];
-    self.rotateSwitch   = [self addSwitchTo:s3 title:@"画面旋转 90 度" subtitle:@"适配竖拍或旋转画面" action:@selector(onRotateChanged:)];
-
-    UIStackView *offRow = [[UIStackView alloc] init];
-    offRow.axis = UILayoutConstraintAxisHorizontal;
-    offRow.distribution = UIStackViewDistributionEqualSpacing;
-    UILabel *offLbl = [[UILabel alloc] init];
-    offLbl.text = @"3D 视差偏移 (OffsetX)";
-    offLbl.textColor = [UIColor colorWithWhite:0.85 alpha:1.0];
-    offLbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
-    self.offsetXValueLabel = [[UILabel alloc] init];
-    self.offsetXValueLabel.text = @"+0.000";
-    self.offsetXValueLabel.textColor = [UIColor colorWithRed:0.35 green:0.88 blue:1.0 alpha:1.0];
-    self.offsetXValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
-    [offRow addArrangedSubview:offLbl];
-    [offRow addArrangedSubview:self.offsetXValueLabel];
-    [s3 addArrangedSubview:offRow];
-
-    self.offsetXSlider = [[UISlider alloc] init];
-    self.offsetXSlider.minimumValue = -0.05f;
-    self.offsetXSlider.maximumValue = 0.05f;
-    self.offsetXSlider.minimumTrackTintColor = [UIColor colorWithRed:0.14 green:0.72 blue:0.86 alpha:1.0];
-    [self.offsetXSlider addTarget:self action:@selector(onOffsetXChanged:) forControlEvents:UIControlEventValueChanged];
-    [s3 addArrangedSubview:self.offsetXSlider];
-
-    self.depthSeg = [self addSegmentedTo:s3 title:@"2D 转 3D 景深间隔（串流流畅度）" items:@[@"1帧", @"2帧", @"3帧", @"4帧", @"5帧"] action:@selector(onDepthChanged:)];
-
-    UIStackView *toolRow = [[UIStackView alloc] init];
-    toolRow.axis = UILayoutConstraintAxisHorizontal;
-    toolRow.spacing = 6;
-    toolRow.distribution = UIStackViewDistributionFillEqually;
-    [toolRow addArrangedSubview:[self makePillButton:@"偏移归零" color:[UIColor colorWithWhite:1.0 alpha:0.14] tag:0 action:@selector(onResetOffsetX)]];
-    [toolRow addArrangedSubview:[self makePillButton:@"重置视角" color:[UIColor colorWithWhite:1.0 alpha:0.14] tag:0 action:@selector(onResetTransform)]];
-    [toolRow addArrangedSubview:[self makePillButton:@"3D 截屏" color:[UIColor colorWithWhite:1.0 alpha:0.14] tag:0 action:@selector(onScreenshot)]];
-    [s3 addArrangedSubview:toolRow];
-
-    // 4. Calibration & Parameter Sync
+    // 3. Calibration & Parameter Sync
     [self addSectionHeader:@"光栅校准与全局参数"];
     UIStackView *s4 = nil;
     [self makeCardWithStack:&s4];
@@ -510,6 +470,7 @@
     ioRow.distribution = UIStackViewDistributionFillEqually;
     [ioRow addArrangedSubview:[self makePillButton:@"复制参数" color:[UIColor colorWithWhite:1.0 alpha:0.14] tag:0 action:@selector(onExportParams)]];
     [ioRow addArrangedSubview:[self makePillButton:@"粘贴参数" color:[UIColor colorWithWhite:1.0 alpha:0.14] tag:0 action:@selector(onImportParams)]];
+    [ioRow addArrangedSubview:[self makePillButton:@"3D 截屏" color:[UIColor colorWithWhite:1.0 alpha:0.14] tag:0 action:@selector(onScreenshot)]];
     [s4 addArrangedSubview:ioRow];
 
     UIStackView *labRow = [[UIStackView alloc] init];
@@ -520,7 +481,7 @@
     [labRow addArrangedSubview:[self makePillButton:@"重置校准" color:[UIColor colorWithRed:0.65 green:0.18 blue:0.20 alpha:0.9] tag:0 action:@selector(onResetCalib)]];
     [s4 addArrangedSubview:labRow];
 
-    // 5. Floating Pill Visibility
+    // 4. Floating Pill Visibility
     UIButton *hidePillBtn = [self makePillButton:@"隐藏悬浮球（三指双击呼出）"
                                            color:[UIColor colorWithWhite:1.0 alpha:0.10]
                                              tag:0
@@ -532,14 +493,11 @@
     L3DEngine *e = [L3DEngine shared];
     self.displaySeg.selectedSegmentIndex = (NSInteger)e.displayFormat;
     self.scaleSeg.selectedSegmentIndex = MAX(0, MIN(2, (NSInteger)e.scaleMode));
+    self.swapEyesSwitch.on = e.swapEyes;
     self.eyeTrackSwitch.on = e.eyeTrackingEnabled;
     self.eyeDistSwitch.on = e.showEyeDistance;
     self.eyeAlertSwitch.on = e.showEyeDistanceAlert;
     self.plusModeSwitch.on = e.plusModeEnabled;
-    self.rotateSwitch.on = (e.imageRotate != 0);
-    self.offsetXSlider.value = e.offsetXValue;
-    self.offsetXValueLabel.text = [NSString stringWithFormat:@"%+.3f", e.offsetXValue];
-    self.depthSeg.selectedSegmentIndex = MAX(0, MIN(4, e.depthDiscount - 1));
     [self refreshSourceButtonHighlights];
 }
 
@@ -594,6 +552,10 @@
     [L3DEngine shared].scaleMode = (L3DScaleMode)seg.selectedSegmentIndex;
 }
 
+- (void)onSwapEyesChanged:(UISwitch *)sw {
+    [L3DEngine shared].swapEyes = sw.on;
+}
+
 - (void)onEyeTrackChanged:(UISwitch *)sw {
     [L3DEngine shared].eyeTrackingEnabled = sw.on;
     [self refreshStatus];
@@ -609,29 +571,6 @@
 
 - (void)onPlusModeChanged:(UISwitch *)sw {
     [L3DEngine shared].plusModeEnabled = sw.on;
-}
-
-- (void)onRotateChanged:(UISwitch *)sw {
-    [L3DEngine shared].imageRotate = sw.on ? 1 : 0;
-}
-
-- (void)onOffsetXChanged:(UISlider *)slider {
-    [L3DEngine shared].offsetXValue = slider.value;
-    self.offsetXValueLabel.text = [NSString stringWithFormat:@"%+.3f", slider.value];
-}
-
-- (void)onResetOffsetX {
-    self.offsetXSlider.value = 0.0f;
-    [L3DEngine shared].offsetXValue = 0.0f;
-    self.offsetXValueLabel.text = @"+0.000";
-}
-
-- (void)onDepthChanged:(UISegmentedControl *)seg {
-    [L3DEngine shared].depthDiscount = (int)seg.selectedSegmentIndex + 1;
-}
-
-- (void)onResetTransform {
-    [[L3DEngine shared] resetViewTransform];
 }
 
 - (void)onScreenshot {

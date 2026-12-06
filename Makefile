@@ -7,6 +7,7 @@ SRCS := \
 	src/L3DEngine.mm \
 	src/L3DMetalHook.mm \
 	src/L3DVideoHook.mm \
+	src/L3DPtCoreHook.mm \
 	src/L3DConnectSync.mm \
 	src/L3DCalibrationVC.mm \
 	src/L3DFloatingUI.mm \

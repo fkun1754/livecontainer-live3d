@@ -28,11 +28,13 @@ static const void *kL3DReadFBOKey = &kL3DReadFBOKey;
 static const void *kL3DGeometryCacheKey = &kL3DGeometryCacheKey;
 
 static std::atomic<bool> gGLInFlight{false};
+static std::atomic<double> gGLInFlightStart{0.0};
 static std::atomic<double> gLastGLCaptureTime{0.0};
 static std::atomic<int> gGLBgRaSupport{0}; // 0=untested, 1=BGRA supported, -1=RGBA fallback
 
 // Moonlight / AVSampleBufferDisplayLayer hardware VideoToolbox state
 static std::atomic<bool> gVTRenderInFlight{false};
+static std::atomic<double> gVTRenderStart{0.0};
 static std::atomic<bool> gRequestMoonlightIDR{false};
 static std::atomic<double> gLastIDRRequestTime{0.0};
 
@@ -101,7 +103,8 @@ static BOOL L3DIsSyncSampleBuffer(CMSampleBufferRef sb) {
 static void L3DRequestOneShotIDRIfNeeded(void) {
     double now = CACurrentMediaTime();
     double prev = gLastIDRRequestTime.load(std::memory_order_relaxed);
-    if ((now - prev) >= 1.2) {
+    // 3.0s cooldown prevents repeated reinitializeDisplayLayer reset loops in Moonlight
+    if ((now - prev) >= 3.0) {
         if (gLastIDRRequestTime.compare_exchange_strong(prev, now)) {
             gRequestMoonlightIDR.store(true, std::memory_order_release);
         }
@@ -119,7 +122,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     if (!mgr || status != noErr || !imageBuffer || ![L3DEngine shared].isActive) {
         if (status != noErr && mgr) {
             mgr.vtDecodeErrors += 1;
-            if (!mgr.vtGotSyncFrame || mgr.vtDecodeErrors >= 15) {
+            if (!mgr.vtGotSyncFrame || mgr.vtDecodeErrors >= 30) {
                 mgr.vtDecodeErrors = 0;
                 L3DRequestOneShotIDRIfNeeded();
             }
@@ -133,11 +136,18 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     CALayer *ownerLayer = mgr.activeCompressedOwnerLayer;
     if (!ownerLayer) return;
 
+    double nowT = CACurrentMediaTime();
+    if (gVTRenderInFlight.load(std::memory_order_acquire) &&
+        (nowT - gVTRenderStart.load(std::memory_order_relaxed)) > 1.5) {
+        gVTRenderInFlight.store(false, std::memory_order_release);
+    }
+
     // Never block vtDecodeQueue: drop ONLY the 3D render if previous frame is still rendering!
     bool expected = false;
     if (!gVTRenderInFlight.compare_exchange_strong(expected, true)) {
         return;
     }
+    gVTRenderStart.store(nowT, std::memory_order_relaxed);
 
     CVPixelBufferRef pb = (CVPixelBufferRef)imageBuffer;
     CVPixelBufferRetain(pb);
@@ -584,7 +594,8 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
                               rectInRoot.origin.y * scale,
                               rectInRoot.size.width * scale,
                               rectInRoot.size.height * scale);
-    cache.isLandscape = (rootLayer.bounds.size.width >= rootLayer.bounds.size.height);
+    L3DRefreshCachedScreenOrientation();
+    cache.isLandscape = L3DCurrentScreenIsLandscape(rootLayer.bounds.size.width, rootLayer.bounds.size.height);
 }
 
 - (nullable id<MTLTexture>)reusableTextureForOwner:(CALayer *)owner width:(NSUInteger)w height:(NSUInteger)h format:(MTLPixelFormat)fmt {
@@ -976,8 +987,14 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
     double prev = gLastGLCaptureTime.load(std::memory_order_relaxed);
     if ((now - prev) < (1.0 / 30.0)) return;
 
+    if (gGLInFlight.load(std::memory_order_acquire) &&
+        (now - gGLInFlightStart.load(std::memory_order_relaxed)) > 1.5) {
+        gGLInFlight.store(false, std::memory_order_release);
+    }
+
     bool expected = false;
     if (!gGLInFlight.compare_exchange_strong(expected, true)) return;
+    gGLInFlightStart.store(now, std::memory_order_relaxed);
 
     GLint w = 0, h = 0, rbId = 0, prevFBO = 0;
     glGetIntegerv(GL_RENDERBUFFER_BINDING, &rbId);

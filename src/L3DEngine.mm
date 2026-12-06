@@ -3,15 +3,56 @@
 #import "S3DApiBridge.h"
 #import <AVFoundation/AVFoundation.h>
 #import <QuartzCore/QuartzCore.h>
+#import <atomic>
 #import <exception>
 
 NSNotificationName const L3DEngineStateDidChangeNotification = @"L3DEngineStateDidChangeNotification";
 NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEyeStatusDidChangeNotification";
 
+// Cached screen orientation updated on main thread so render threads NEVER touch UIKit!
+// -1 = unknown, 0 = portrait, 1 = landscape
+static std::atomic<int> gCachedIsLandscape{-1};
+
+void L3DRefreshCachedScreenOrientation(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            L3DRefreshCachedScreenOrientation();
+        });
+        return;
+    }
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]]) {
+                UIWindowScene *ws = (UIWindowScene *)s;
+                if (ws.activationState == UISceneActivationStateForegroundActive ||
+                    ws.activationState == UISceneActivationStateForegroundInactive) {
+                    UIInterfaceOrientation ori = ws.interfaceOrientation;
+                    if (ori != UIInterfaceOrientationUnknown) {
+                        gCachedIsLandscape.store(UIInterfaceOrientationIsLandscape(ori) ? 1 : 0, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    CGRect b = [UIScreen mainScreen].bounds;
+    gCachedIsLandscape.store((b.size.width >= b.size.height) ? 1 : 0, std::memory_order_relaxed);
+}
+
+BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
+    int cached = gCachedIsLandscape.load(std::memory_order_relaxed);
+    if (cached == 0) return NO;
+    if (cached == 1) return YES;
+    return (fallbackW >= fallbackH);
+}
+
 @interface L3DEngine ()
 @property (nonatomic, strong, nullable) id<L3DMS3DApiProtocol> api;
 @property (nonatomic, strong, nullable) id<MTLDevice> device;
+@property (nonatomic, strong, nullable) id<MTLCommandQueue> swapBlitQueue;
+@property (nonatomic, strong, nullable) id<MTLTexture> swapTexture;
 @property (nonatomic, strong) NSLock *renderLock;
+@property (nonatomic, strong) dispatch_queue_t eyeTrackQueue;
 @property (nonatomic, assign) BOOL isS3DReady;
 @property (nonatomic, assign) int initReturnCode;
 @property (nonatomic, assign) int eyeTrackStatus;
@@ -22,7 +63,7 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
 @property (nonatomic, assign) int lastInputWidth;
 @property (nonatomic, assign) int lastInputHeight;
 
-// Cached Depth32Float_Stencil8 attachment matching iOSMetalDraw::loadAssets (0x104 = 260)!
+// Cached Depth32Float_Stencil8 attachment matching iOSMetalDraw::loadAssets (0x104 = 260)
 @property (nonatomic, strong, nullable) id<MTLTexture> depthStencilTex;
 
 @property (nonatomic, assign) int lastDrawW;
@@ -30,8 +71,10 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
 @property (nonatomic, assign) int lastScaleType;
 @property (nonatomic, assign) int lastOrientation;
 @property (nonatomic, assign) int lastInType;
+@property (nonatomic, assign) BOOL lastAppliedPlusMode;
 @property (nonatomic, assign) MTLPixelFormat lastPixelFormat;
 @property (nonatomic, assign) BOOL mixParamsValid;
+@property (nonatomic, assign) BOOL pendingOrientationCacheBust;
 @property (nonatomic, assign) int cachedLongSide;
 @property (nonatomic, assign) int cachedShortSide;
 
@@ -39,7 +82,10 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
 @property (nonatomic, assign) NSUInteger fpsFrameCount;
 @end
 
-@implementation L3DEngine
+@implementation L3DEngine {
+    std::atomic<bool> _atomicMixDirty;
+    std::atomic<bool> _atomicPlusModeDirty;
+}
 
 + (instancetype)shared {
     static L3DEngine *instance = nil;
@@ -52,7 +98,7 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
 
 + (NSString *)nameForSourceFormat:(L3DSourceFormat)fmt {
     switch (fmt) {
-        case L3DSourceFormat2D:      return @"2D(AI)";
+        case L3DSourceFormat2D:      return @"2D转3D";
         case L3DSourceFormatLR:      return @"3D左右";
         case L3DSourceFormatTB:      return @"3D上下";
         case L3DSourceFormatVR180TB: return @"180°上下";
@@ -67,24 +113,43 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
     self = [super init];
     if (self) {
         _renderLock = [[NSLock alloc] init];
+        dispatch_queue_attr_t eyeAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        _eyeTrackQueue = dispatch_queue_create("com.live3d.eyetrack", eyeAttr);
         _displayFormat = L3DDisplayFormat2D;
-        _sourceFormat = L3DSourceFormatLR;    // Default to 3D 左右 (SBS) — ideal for Moonlight 3D games/Desktop!
-        _scaleMode = L3DScaleModeStandard;    // Default 1 = 标准 (Fit)
+        _sourceFormat = L3DSourceFormatLR;    // 3D 左右 (SBS)
+        _scaleMode = L3DScaleModeStandard;    // 官方默认: 1 = 标准
+        _swapEyes = NO;
         _eyeTrackingEnabled = YES;
         _showEyeDistance = YES;
         _showEyeDistanceAlert = YES;
-        _plusModeEnabled = NO;
-        _imageRotate = 0;
-        _depthDiscount = 2;                   // Smooth 2D->3D AI on 60fps streams
-        _offsetXValue = 0.0f;
+        _plusModeEnabled = NO;                // 官方默认: 关闭
         _isCalibrating = NO;
         _initReturnCode = -99;
         _lastRenderBackend = @"未检测到画面";
         _renderedFrameCount = 0;
+        _lastOrientation = -1;
         _lastInType = -1;
+        _atomicMixDirty.store(true);
+        _atomicPlusModeDirty.store(true);
         [self reloadSharedPreferences];
+
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onDeviceOrientationOrAppActive)
+                                                     name:UIDeviceOrientationDidChangeNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onDeviceOrientationOrAppActive)
+                                                     name:UIApplicationDidBecomeActiveNotification
+                                                   object:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            L3DRefreshCachedScreenOrientation();
+        });
     }
     return self;
+}
+
+- (void)onDeviceOrientationOrAppActive {
+    L3DRefreshCachedScreenOrientation();
 }
 
 - (BOOL)isActive {
@@ -137,24 +202,22 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
     if (!dict) return;
     if (dict[@"sourceFormat"]) _sourceFormat = (L3DSourceFormat)[dict[@"sourceFormat"] integerValue];
     if (dict[@"scaleMode"]) _scaleMode = (L3DScaleMode)[dict[@"scaleMode"] integerValue];
+    if (dict[@"swapEyes"]) _swapEyes = [dict[@"swapEyes"] boolValue];
     if (dict[@"eyeTrackingEnabled"]) _eyeTrackingEnabled = [dict[@"eyeTrackingEnabled"] boolValue];
     if (dict[@"showEyeDistance"]) _showEyeDistance = [dict[@"showEyeDistance"] boolValue];
     if (dict[@"showEyeDistanceAlert"]) _showEyeDistanceAlert = [dict[@"showEyeDistanceAlert"] boolValue];
     if (dict[@"plusModeEnabled"]) _plusModeEnabled = [dict[@"plusModeEnabled"] boolValue];
-    if (dict[@"depthDiscount"]) _depthDiscount = MAX(1, MIN(5, [dict[@"depthDiscount"] intValue]));
-    if (dict[@"offsetXValue"]) _offsetXValue = [dict[@"offsetXValue"] floatValue];
 }
 
 - (void)saveSharedPreferences {
     NSDictionary *dict = @{
         @"sourceFormat": @(self.sourceFormat),
         @"scaleMode": @(self.scaleMode),
+        @"swapEyes": @(self.swapEyes),
         @"eyeTrackingEnabled": @(self.eyeTrackingEnabled),
         @"showEyeDistance": @(self.showEyeDistance),
         @"showEyeDistanceAlert": @(self.showEyeDistanceAlert),
         @"plusModeEnabled": @(self.plusModeEnabled),
-        @"depthDiscount": @(self.depthDiscount),
-        @"offsetXValue": @(self.offsetXValue),
     };
     [dict writeToFile:[self prefsFilePath] atomically:YES];
 }
@@ -166,6 +229,10 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
     if (!device) {
         self.lastErrorMessage = @"无法创建 Metal 设备";
         return NO;
+    }
+
+    if (self.isS3DReady && self.api) {
+        return YES;
     }
 
     [self.renderLock lock];
@@ -194,7 +261,6 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
         return NO;
     }
 
-    // 1:1 with verified ProtoV3DMTKView: prefer InitMetalWithUUID:uuid: when UUID is present!
     NSString *savedUUID = [self readUUIDFromLocalConfig];
     L3DSetSpoofBundleIDOnCurrentThread(YES);
     int ret = -1;
@@ -215,16 +281,23 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
 
     self.api = api;
     self.device = device;
+    self.swapBlitQueue = [device newCommandQueue];
     self.isS3DReady = YES;
     self.mixParamsValid = NO;
+    self.lastOrientation = -1;
     self.lastInType = -1;
     self.lastErrorMessage = nil;
+    _atomicMixDirty.store(true);
+    _atomicPlusModeDirty.store(true);
 
-    if ([api respondsToSelector:@selector(setPlusMode:)]) [api setPlusMode:self.plusModeEnabled];
-    if ([api respondsToSelector:@selector(setDepthDisCount:)]) [api setDepthDisCount:self.depthDiscount];
-    if ([api respondsToSelector:@selector(setOffsetXValue:)]) [api setOffsetXValue:self.offsetXValue];
-    if ([api respondsToSelector:@selector(setImageRotate:)]) [api setImageRotate:self.imageRotate];
-    if ([api respondsToSelector:@selector(handAdjust:)]) [api handAdjust:0];
+    // Keep official SDK defaults for offsetX (0.0), depthDiscount (1), imageRotate (0)
+    if ([api respondsToSelector:@selector(setPlusMode:)]) {
+        [api setPlusMode:self.plusModeEnabled];
+        self.lastAppliedPlusMode = self.plusModeEnabled;
+    }
+    if ([api respondsToSelector:@selector(handAdjust:)]) {
+        [api handAdjust:0];
+    }
 
     __weak L3DEngine *weakSelf = self;
     if ([api respondsToSelector:@selector(SetEyesStatusCallback:)]) {
@@ -245,16 +318,19 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
 }
 
 - (void)reloadAfterCalibrationSync {
-    [self.renderLock lock];
-    if (self.api && [self.api respondsToSelector:@selector(initS3DParam:)]) {
-        L3DSetSpoofBundleIDOnCurrentThread(YES);
-        [self.api initS3DParam:NO];
-        L3DSetSpoofBundleIDOnCurrentThread(NO);
-    }
-    self.mixParamsValid = NO;
-    [self.renderLock unlock];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
+    dispatch_async(self.eyeTrackQueue, ^{
+        [self.renderLock lock];
+        if (self.api && [self.api respondsToSelector:@selector(initS3DParam:)]) {
+            L3DSetSpoofBundleIDOnCurrentThread(YES);
+            [self.api initS3DParam:NO];
+            L3DSetSpoofBundleIDOnCurrentThread(NO);
+        }
+        self.mixParamsValid = NO;
+        self->_atomicMixDirty.store(true);
+        [self.renderLock unlock];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
+        });
     });
 }
 
@@ -270,6 +346,70 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
     desc.storageMode = MTLStorageModePrivate;
     self.depthStencilTex = [device newTextureWithDescriptor:desc];
     return self.depthStencilTex;
+}
+
+// Pure hardware GPU blit swapping left<->right (SBS/VR-LR) or top<->bottom (TB/VR-TB) halves (~0.05ms on A18)
+- (id<MTLTexture>)swapEyesTextureIfNeeded:(id<MTLTexture>)srcTex
+                                   device:(id<MTLDevice>)device
+                               sourceFmt:(L3DSourceFormat)sourceFmt {
+    if (!self.swapEyes || !srcTex || !device) return srcTex;
+
+    BOOL isLR = (sourceFmt == L3DSourceFormatLR || sourceFmt == L3DSourceFormatVR180LR || sourceFmt == L3DSourceFormatVR360LR);
+    BOOL isTB = (sourceFmt == L3DSourceFormatTB || sourceFmt == L3DSourceFormatVR180TB || sourceFmt == L3DSourceFormatVR360TB);
+    if (!isLR && !isTB) return srcTex;
+
+    NSUInteger w = srcTex.width;
+    NSUInteger h = srcTex.height;
+    if (w < 4 || h < 4) return srcTex;
+
+    if (!self.swapBlitQueue || self.swapBlitQueue.device != device) {
+        self.swapBlitQueue = [device newCommandQueue];
+    }
+    if (!self.swapBlitQueue) return srcTex;
+
+    if (!self.swapTexture ||
+        self.swapTexture.width != w ||
+        self.swapTexture.height != h ||
+        self.swapTexture.pixelFormat != srcTex.pixelFormat ||
+        self.swapTexture.device != device) {
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:srcTex.pixelFormat
+                                                                                        width:w
+                                                                                       height:h
+                                                                                    mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        desc.storageMode = MTLStorageModePrivate;
+        self.swapTexture = [device newTextureWithDescriptor:desc];
+    }
+    if (!self.swapTexture) return srcTex;
+
+    id<MTLCommandBuffer> cb = [self.swapBlitQueue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (isLR) {
+        NSUInteger halfW = w / 2;
+        [blit copyFromTexture:srcTex sourceSlice:0 sourceLevel:0
+                 sourceOrigin:MTLOriginMake(halfW, 0, 0) sourceSize:MTLSizeMake(halfW, h, 1)
+                    toTexture:self.swapTexture destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit copyFromTexture:srcTex sourceSlice:0 sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(halfW, h, 1)
+                    toTexture:self.swapTexture destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(halfW, 0, 0)];
+    } else {
+        NSUInteger halfH = h / 2;
+        [blit copyFromTexture:srcTex sourceSlice:0 sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, halfH, 0) sourceSize:MTLSizeMake(w, halfH, 1)
+                    toTexture:self.swapTexture destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit copyFromTexture:srcTex sourceSlice:0 sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, halfH, 1)
+                    toTexture:self.swapTexture destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, halfH, 0)];
+    }
+    [blit endEncoding];
+    [cb commit];
+    // Blit takes <0.1ms and ensures cross-queue visibility before S3dapi's own MTLCommandQueue reads swapTexture
+    [cb waitUntilCompleted];
+    return self.swapTexture;
 }
 
 - (BOOL)renderTexture:(id<MTLTexture>)inputTexture
@@ -309,7 +449,7 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
     int screenW = self.cachedLongSide;
     int screenH = self.cachedShortSide;
 
-    // Derive orientation directly from actual physical screen/drawable orientation
+    // Authoritative screen orientation: 0 = Landscape, 1 = Portrait
     int orientation = isLandscape ? 0 : 1;
 
     int viewX = (int)floor(viewRectPx.origin.x + 0.5);
@@ -319,23 +459,38 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
     if (viewW < 2 || viewH < 2) {
         viewX = 0; viewY = 0; viewW = drawW; viewH = drawH;
     }
+    if (viewX < 0) viewX = 0;
+    if (viewY < 0) viewY = 0;
+    if (viewW > drawW) viewW = drawW;
+    if (viewH > drawH) viewH = drawH;
 
     int scaleType = (int)self.scaleMode;
     MTLPixelFormat fmt = drawable.texture.pixelFormat;
     int inType = (int)sourceFmt;
 
-    [self.renderLock lock];
-    if (!self.api) {
-        [self.renderLock unlock];
+    // Non-blocking tryLock on normal playback prevents frame pile-up / UI freeze under heavy AI load
+    if (forCalibMode) {
+        [self.renderLock lock];
+    } else if (![self.renderLock tryLock]) {
         return NO;
     }
-    if (!forCalibMode && self.isCalibrating) {
+
+    if (!self.api || (!forCalibMode && self.isCalibrating)) {
         [self.renderLock unlock];
         return NO;
     }
 
-    // CRITICAL VERIFIED OFFICIAL REQUIREMENT (from iOSMetalDraw::loadAssets @ 0xc9da4):
-    // S3dapi's render pipeline REQUIRES Depth32Float_Stencil8 (0x104) attached to the RenderPassDescriptor!
+    // Apply deferred plusMode toggle on render thread (zero main-thread lock!)
+    if (_atomicPlusModeDirty.exchange(false, std::memory_order_acq_rel)) {
+        BOOL pm = self.plusModeEnabled;
+        if ([self.api respondsToSelector:@selector(setPlusMode:)]) {
+            [self.api setPlusMode:pm];
+        }
+        self.lastAppliedPlusMode = pm;
+        self.mixParamsValid = NO;
+    }
+
+    // Ensure Depth32Float_Stencil8 (0x104) is attached for S3dapi's render pipeline
     if (renderPassDescriptor.depthAttachment.texture == nil) {
         id<MTLTexture> dsTex = [self depthStencilTextureForDevice:dev width:(NSUInteger)drawW height:(NSUInteger)drawH];
         if (dsTex) {
@@ -349,8 +504,10 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
         }
     }
 
-    // 1:1 with verified ProtoV3DMTKView: texturewidth/Height = drawable size (drawW, drawH)!
-    BOOL needsReconfig = (!self.mixParamsValid ||
+    BOOL mixDirty = _atomicMixDirty.exchange(false, std::memory_order_acq_rel);
+    BOOL orientationChanged = (self.lastOrientation >= 0 && orientation != self.lastOrientation);
+    BOOL needsReconfig = (mixDirty ||
+                          !self.mixParamsValid ||
                           drawW != self.lastDrawW ||
                           drawH != self.lastDrawH ||
                           scaleType != self.lastScaleType ||
@@ -362,7 +519,6 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
         if (!forCalibMode && [self.api respondsToSelector:@selector(handAdjust:)]) {
             [self.api handAdjust:0];
         }
-        // Clear retained drawable BEFORE SetTextureMixParam so iOSMetal3D::setTextureData: NEVER skips!
         [self.api setDrawable:nil renderPassDescriptor:nil];
 
         int mixRet = [self.api SetTextureMixParam:1
@@ -374,9 +530,9 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
                                      outscaleType:scaleType
                                       orientation:orientation
                                  colorPixelFormat:fmt];
-        L3DDiagLog(@"SetTextureMixParam ret=%d backend=%@ in=%dx%d drw=%dx%d scr=%dx%d view=(%d,%d,%dx%d) fmt=%lu ori=%d sc=%d inType=%d",
+        L3DDiagLog(@"SetTextureMixParam ret=%d backend=%@ in=%dx%d drw=%dx%d scr=%dx%d view=(%d,%d,%dx%d) fmt=%lu ori=%d sc=%d inType=%d swap=%d",
                    mixRet, backendName, inW, inH, drawW, drawH, screenW, screenH,
-                   viewX, viewY, viewW, viewH, (unsigned long)fmt, orientation, scaleType, inType);
+                   viewX, viewY, viewW, viewH, (unsigned long)fmt, orientation, scaleType, inType, (int)self.swapEyes);
         self.lastDrawW = drawW;
         self.lastDrawH = drawH;
         self.lastScaleType = scaleType;
@@ -384,16 +540,34 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
         self.lastInType = inType;
         self.lastPixelFormat = fmt;
         self.mixParamsValid = YES;
+
+        // CRITICAL PORTRAIT/LANDSCAPE FIX (verified from S3dapi iOSMetalDraw::draw @ 0xcafbc..0xcaff8):
+        // iOSMetalDraw caches (0, 0, 2532, 1170) in Landscape, and on Portrait compares
+        // (viewY, viewX, subH, subW) == (0, 0, 2532, 1170) which FALSELY MATCHES and skips
+        // rebuilding the vertex buffer, leaving lenticular UVs rotated 90 degrees!
+        // Bust the cache on the single transition frame by perturbing viewW by 2px so the vertex
+        // buffer is guaranteed to rebuild for the new orientation, then restores exact viewW next frame.
+        if (orientationChanged) {
+            self.pendingOrientationCacheBust = YES;
+        }
     }
 
+    int renderViewW = viewW;
+    if (self.pendingOrientationCacheBust) {
+        self.pendingOrientationCacheBust = NO;
+        renderViewW = MAX(2, viewW - 2);
+    }
+
+    id<MTLTexture> texToRender = forCalibMode ? inputTexture
+                                              : [self swapEyesTextureIfNeeded:inputTexture device:dev sourceFmt:sourceFmt];
+
     [self.api setDrawable:drawable renderPassDescriptor:renderPassDescriptor];
-    int res = [self.api RenderByTextureId:inputTexture
+    int res = [self.api RenderByTextureId:texToRender
                             inTextureType:inType
                                     viewX:viewX
                                     viewY:viewY
-                                    viewW:viewW
+                                    viewW:renderViewW
                                     viewH:viewH];
-    // Immediately clear drawable reference inside iOSMetal3D to prevent pool starvation & future param skips!
     [self.api setDrawable:nil renderPassDescriptor:nil];
 
     if (res >= 0) {
@@ -408,8 +582,8 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
             self.fpsLastTime = now;
         }
         if (self.renderedFrameCount == 1 || self.renderedFrameCount == 60) {
-            L3DDiagLog(@"RenderByTextureId OK count=%lu backend=%@ in=%dx%d inType=%d res=%d",
-                       (unsigned long)self.renderedFrameCount, backendName, inW, inH, inType, res);
+            L3DDiagLog(@"RenderByTextureId OK count=%lu backend=%@ in=%dx%d ori=%d inType=%d swap=%d res=%d",
+                       (unsigned long)self.renderedFrameCount, backendName, inW, inH, orientation, inType, (int)self.swapEyes, res);
         }
         if (backendName.length && !forCalibMode) {
             self.lastRenderBackend = backendName;
@@ -419,16 +593,20 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
     return (res >= 0);
 }
 
-// MARK: - Property Setters
+// MARK: - Lock-Free Property Setters (NEVER block main thread!)
 
 - (void)setDisplayFormat:(L3DDisplayFormat)displayFormat {
     if (_displayFormat == displayFormat) return;
     _displayFormat = displayFormat;
-    self.mixParamsValid = NO;
+    _atomicMixDirty.store(true, std::memory_order_release);
     if (displayFormat == L3DDisplayFormat3D) {
-        [self ensureInitializedWithDevice:MTLCreateSystemDefaultDevice()];
+        dispatch_async(self.eyeTrackQueue, ^{
+            [self ensureInitializedWithDevice:MTLCreateSystemDefaultDevice()];
+            [self updateEyeTrackingState];
+        });
+    } else {
+        [self updateEyeTrackingState];
     }
-    [self updateEyeTrackingState];
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
     });
@@ -436,8 +614,7 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
 
 - (void)setSourceFormat:(L3DSourceFormat)sourceFormat {
     _sourceFormat = sourceFormat;
-    self.mixParamsValid = NO;
-    self.lastInType = -1;
+    _atomicMixDirty.store(true, std::memory_order_release);
     if ([self isPanoramaFormat]) {
         [self operatePanoramaRatioX:0.0f ratioY:0.0f fov:80.0f];
     }
@@ -450,47 +627,20 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
 
 - (void)setScaleMode:(L3DScaleMode)scaleMode {
     _scaleMode = scaleMode;
-    self.mixParamsValid = NO;
+    _atomicMixDirty.store(true, std::memory_order_release);
     [self saveSharedPreferences];
+}
+
+- (void)setSwapEyes:(BOOL)swapEyes {
+    _swapEyes = swapEyes;
+    [self saveSharedPreferences];
+    L3DDiagLog(@"SwapEyes -> %d", (int)swapEyes);
 }
 
 - (void)setPlusModeEnabled:(BOOL)plusModeEnabled {
     _plusModeEnabled = plusModeEnabled;
-    [self.renderLock lock];
-    if (self.api && [self.api respondsToSelector:@selector(setPlusMode:)]) {
-        [self.api setPlusMode:plusModeEnabled];
-    }
-    self.mixParamsValid = NO;
-    [self.renderLock unlock];
-    [self saveSharedPreferences];
-}
-
-- (void)setImageRotate:(int)imageRotate {
-    _imageRotate = imageRotate ? 1 : 0;
-    [self.renderLock lock];
-    if (self.api && [self.api respondsToSelector:@selector(setImageRotate:)]) {
-        [self.api setImageRotate:_imageRotate];
-    }
-    [self.renderLock unlock];
-}
-
-- (void)setDepthDiscount:(int)depthDiscount {
-    _depthDiscount = MAX(1, MIN(5, depthDiscount));
-    [self.renderLock lock];
-    if (self.api && [self.api respondsToSelector:@selector(setDepthDisCount:)]) {
-        [self.api setDepthDisCount:_depthDiscount];
-    }
-    [self.renderLock unlock];
-    [self saveSharedPreferences];
-}
-
-- (void)setOffsetXValue:(float)offsetXValue {
-    _offsetXValue = offsetXValue;
-    [self.renderLock lock];
-    if (self.api && [self.api respondsToSelector:@selector(setOffsetXValue:)]) {
-        [self.api setOffsetXValue:offsetXValue];
-    }
-    [self.renderLock unlock];
+    _atomicPlusModeDirty.store(true, std::memory_order_release);
+    _atomicMixDirty.store(true, std::memory_order_release);
     [self saveSharedPreferences];
 }
 
@@ -522,7 +672,7 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
 - (void)setIsCalibrating:(BOOL)isCalibrating {
     if (_isCalibrating == isCalibrating) return;
     _isCalibrating = isCalibrating;
-    self.mixParamsValid = NO;
+    _atomicMixDirty.store(true, std::memory_order_release);
     if (!isCalibrating) {
         [self beginManualAdjustStep:0];
     }
@@ -534,7 +684,7 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
 
 - (void)updateEyeTrackingState {
     BOOL shouldRun = (self.eyeTrackingEnabled && self.isActive);
-    dispatch_async(dispatch_get_main_queue(), ^{
+    dispatch_async(self.eyeTrackQueue, ^{
         if (shouldRun) {
             AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
             if (auth == AVAuthorizationStatusNotDetermined) {
@@ -546,40 +696,27 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
             if (auth != AVAuthorizationStatusAuthorized) return;
         }
 
-        [self.renderLock lock];
-        if (self.api) {
-            if (shouldRun) {
-                if ([self.api respondsToSelector:@selector(openDetectEyes)]) [self.api openDetectEyes];
-            } else {
-                if ([self.api respondsToSelector:@selector(closeDetectEyes)]) [self.api closeDetectEyes];
-                self.eyeTrackStatus = 0;
-            }
+        // Run AVCaptureSession start/stop OFF main thread and without holding renderLock during camera startup!
+        id<L3DMS3DApiProtocol> api = self.api;
+        if (!api) return;
+        if (shouldRun) {
+            if ([api respondsToSelector:@selector(openDetectEyes)]) [api openDetectEyes];
+        } else {
+            if ([api respondsToSelector:@selector(closeDetectEyes)]) [api closeDetectEyes];
+            self.eyeTrackStatus = 0;
         }
-        [self.renderLock unlock];
     });
 }
 
 // MARK: - VR Panorama, Screenshot, Optical Report
 
 - (void)operatePanoramaRatioX:(float)rx ratioY:(float)ry fov:(float)fov {
-    [self.renderLock lock];
-    if (self.api && [self.api respondsToSelector:@selector(swipeGesture:ratioY:fov:)]) {
-        [self.api swipeGesture:rx ratioY:ry fov:fov];
-    }
-    [self.renderLock unlock];
-}
-
-- (void)resetViewTransform {
-    [self.renderLock lock];
-    if (self.api) {
-        if ([self.api respondsToSelector:@selector(setScaleFactor:scaleCenterX:scaleCenterY:)]) {
-            [self.api setScaleFactor:1.0f scaleCenterX:0.5f scaleCenterY:0.5f];
+    dispatch_async(self.eyeTrackQueue, ^{
+        id<L3DMS3DApiProtocol> api = self.api;
+        if (api && [api respondsToSelector:@selector(swipeGesture:ratioY:fov:)]) {
+            [api swipeGesture:rx ratioY:ry fov:fov];
         }
-        if ([self.api respondsToSelector:@selector(swipeGesture:ratioY:fov:)]) {
-            [self.api swipeGesture:0.0f ratioY:0.0f fov:80.0f];
-        }
-    }
-    [self.renderLock unlock];
+    });
 }
 
 - (nullable UIImage *)capture3DScreenshot {
@@ -603,7 +740,7 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
     [s appendFormat:@"宿主App: %@\n", [NSBundle mainBundle].bundleIdentifier ?: @"?"];
     [s appendFormat:@"SDK版本: %@ | 机型: %@ (支持=%@)\n", ver ?: @"?", dev ?: @"?", sup ? @"YES" : @"NO"];
     [s appendFormat:@"校准: %@ | InitRet=%d | 画面源=%@ (%dx%d %.0ffps)\n",
-     self.isCalibrated ? @"已校准 ✓" : @"未校准 ✗", self.initReturnCode,
+     self.isCalibrated ? @"已校准" : @"未校准", self.initReturnCode,
      self.lastRenderBackend, self.lastInputWidth, self.lastInputHeight, self.renderFPS];
     [s appendFormat:@"UUID: %@\n", [self readUUIDFromLocalConfig] ?: @"(未绑定)"];
 
@@ -635,6 +772,7 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
         [self.api handAdjust:step];
     }
     self.mixParamsValid = NO;
+    _atomicMixDirty.store(true, std::memory_order_release);
     [self.renderLock unlock];
 }
 
@@ -648,6 +786,7 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
         tex = [self.api setHandADImagePath:imagePath mtkDevice:device];
     }
     self.mixParamsValid = NO;
+    _atomicMixDirty.store(true, std::memory_order_release);
     [self.renderLock unlock];
     return tex;
 }
@@ -706,6 +845,7 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
         if ([self.api respondsToSelector:@selector(handAdjust:)]) [self.api handAdjust:0];
     }
     self.mixParamsValid = NO;
+    _atomicMixDirty.store(true, std::memory_order_release);
     [self.renderLock unlock];
     [self saveSharedPreferences];
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -720,6 +860,7 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
         if ([self.api respondsToSelector:@selector(setSave)]) [self.api setSave];
     }
     self.mixParamsValid = NO;
+    _atomicMixDirty.store(true, std::memory_order_release);
     [self.renderLock unlock];
 }
 
