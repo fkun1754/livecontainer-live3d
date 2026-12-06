@@ -49,6 +49,7 @@ void L3DRefreshCachedScreenOrientation(void);
 @property (nonatomic, assign) L3DSourceFormat sourceFormat;
 @property (nonatomic, assign) L3DScaleMode scaleMode;
 @property (nonatomic, assign) BOOL swapEyes;             // 左右眼交换 (GPU硬件Blit零延迟交换左右/上下半幅)
+@property (nonatomic, assign) BOOL autoMaxBrightness;    // 3D合成时自动最大亮度，关闭3D时恢复原亮度
 @property (nonatomic, assign) BOOL eyeTrackingEnabled;
 @property (nonatomic, assign) BOOL showEyeDistance;
 @property (nonatomic, assign) BOOL showEyeDistanceAlert;

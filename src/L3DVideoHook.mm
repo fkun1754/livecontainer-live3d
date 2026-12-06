@@ -41,6 +41,7 @@ static std::atomic<double> gLastIDRRequestTime{0.0};
 @interface L3DOverlayGeometryCache : NSObject
 @property (nonatomic, assign) CGRect ownerBounds;
 @property (nonatomic, assign) CGRect rectPx;
+@property (nonatomic, assign) CGSize targetDrawableSize;
 @property (nonatomic, assign) BOOL isLandscape;
 @property (nonatomic, assign) BOOL isVisible;
 @property (nonatomic, assign) CFTimeInterval lastSyncTime;
@@ -378,14 +379,19 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
 - (nullable CAEAGLLayer *)bestVisibleEAGLLayerMatchingWidth:(int)w height:(int)h preferred:(nullable CAEAGLLayer *)preferred {
     CGFloat scale = self.cachedNativeScale;
 
-    auto layerMatchesSize = ^BOOL(CAEAGLLayer *lay) {
+    auto isLayerVisible = ^BOOL(CAEAGLLayer *lay) {
         if (!lay || lay.hidden || !lay.superlayer) return NO;
         CGRect b = lay.bounds;
-        if (b.size.width < 80 || b.size.height < 80) return NO;
+        return (b.size.width >= 80 && b.size.height >= 80);
+    };
+
+    auto layerMatchesSize = ^BOOL(CAEAGLLayer *lay) {
+        if (!isLayerVisible(lay)) return NO;
+        CGRect b = lay.bounds;
         CGFloat lScale = lay.contentsScale > 0.5 ? lay.contentsScale : scale;
         int ew = (int)round(b.size.width * lScale);
         int eh = (int)round(b.size.height * lScale);
-        return (abs(ew - w) <= 24 && abs(eh - h) <= 24);
+        return (abs(ew - w) <= 48 && abs(eh - h) <= 48);
     };
 
     if (preferred && layerMatchesSize(preferred)) {
@@ -397,18 +403,28 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     snapshot = self.trackedEAGLLayers.allObjects;
     [self.layerTableLock unlock];
 
-    CAEAGLLayer *best = nil;
-    CGFloat bestArea = 0;
+    CAEAGLLayer *bestExact = nil;
+    CGFloat bestExactArea = 0;
+    CAEAGLLayer *bestFallback = nil;
+    CGFloat bestFallbackArea = 0;
     for (CAEAGLLayer *lay in snapshot) {
+        if (!isLayerVisible(lay)) continue;
+        CGFloat area = lay.bounds.size.width * lay.bounds.size.height;
         if (layerMatchesSize(lay)) {
-            CGFloat area = lay.bounds.size.width * lay.bounds.size.height;
-            if (area > bestArea) {
-                bestArea = area;
-                best = lay;
+            if (area > bestExactArea) {
+                bestExactArea = area;
+                bestExact = lay;
             }
         }
+        if (area > bestFallbackArea) {
+            bestFallbackArea = area;
+            bestFallback = lay;
+        }
     }
-    return best;
+    if (bestExact) return bestExact;
+    // CRITICAL RESIZE/ROTATION FIX: never drop frames (causing frozen overlay!) when bounds are mid-animation!
+    if (preferred && isLayerVisible(preferred)) return preferred;
+    return bestFallback;
 }
 
 - (void)scanSublayersRecursively:(CALayer *)layer depth:(int)depth summary:(NSMutableArray<NSString *> *)summary {
@@ -573,16 +589,17 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     CGSize targetDrawableSize = CGSizeMake(MAX(2.0, round(targetFrame.size.width * scale)),
                                            MAX(2.0, round(targetFrame.size.height * scale)));
 
+    // Only update CoreAnimation frame/hidden on main thread; serialize drawableSize updates
+    // on renderQueue right before nextDrawable so resize/rotation NEVER races with Metal!
     BOOL needsLayerUpdate = (overlay.hidden ||
                              !CGRectEqualToRect(overlay.frame, targetFrame) ||
-                             !CGSizeEqualToSize(overlay.drawableSize, targetDrawableSize));
+                             overlay.contentsScale != scale);
     if (needsLayerUpdate) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         overlay.hidden = NO;
         overlay.frame = targetFrame;
         overlay.contentsScale = scale;
-        overlay.drawableSize = targetDrawableSize;
         [CATransaction commit];
     }
 
@@ -590,10 +607,11 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     while (rootLayer.superlayer) rootLayer = rootLayer.superlayer;
     CGRect rectInRoot = [overlay convertRect:overlay.bounds toLayer:rootLayer];
     cache.ownerBounds = ownerLayer.bounds;
+    cache.targetDrawableSize = targetDrawableSize;
     cache.rectPx = CGRectMake(rectInRoot.origin.x * scale,
                               rectInRoot.origin.y * scale,
-                              rectInRoot.size.width * scale,
-                              rectInRoot.size.height * scale);
+                              targetDrawableSize.width,
+                              targetDrawableSize.height);
     L3DRefreshCachedScreenOrientation();
     cache.isLandscape = L3DCurrentScreenIsLandscape(rootLayer.bounds.size.width, rootLayer.bounds.size.height);
 }
@@ -623,9 +641,17 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
                                  rectPx:(CGRect)rectPx
                             isLandscape:(BOOL)isLandscape
                                 backend:(NSString *)backend {
-    if (!inputTex || !overlay || ![L3DEngine shared].isActive) return;
+    if (!inputTex || !overlay || overlay.hidden || !overlay.superlayer || ![L3DEngine shared].isActive) return;
 
     @autoreleasepool {
+        // Serialize drawableSize updates strictly on renderQueue right before nextDrawable!
+        CGSize targetSz = CGSizeMake(MAX(2.0, round(rectPx.size.width)), MAX(2.0, round(rectPx.size.height)));
+        if (targetSz.width >= 2.0 && targetSz.height >= 2.0 &&
+            (fabs(overlay.drawableSize.width - targetSz.width) >= 2.0 ||
+             fabs(overlay.drawableSize.height - targetSz.height) >= 2.0)) {
+            overlay.drawableSize = targetSz;
+        }
+
         id<CAMetalDrawable> drawable = [overlay nextDrawable];
         if (!drawable || !drawable.texture) return;
 

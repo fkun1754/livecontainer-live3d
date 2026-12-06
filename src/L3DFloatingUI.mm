@@ -15,6 +15,11 @@
 
 @implementation L3DOverlayRootVC
 
+// Tell third-party analytics swizzlers (e.g. com.zj.live3d SA_AutoTrackSwizzle) to ignore our overlay VC!
+- (BOOL)sa_autoTrackPageIgnored {
+    return YES;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor clearColor];
@@ -126,6 +131,7 @@
 @property (nonatomic, strong) NSMutableArray<UIButton *> *sourceButtons;
 @property (nonatomic, strong) UISegmentedControl *scaleSeg;
 @property (nonatomic, strong) UISwitch *swapEyesSwitch;
+@property (nonatomic, strong) UISwitch *autoBrightnessSwitch;
 @property (nonatomic, strong) UISwitch *eyeTrackSwitch;
 @property (nonatomic, strong) UISwitch *eyeDistSwitch;
 @property (nonatomic, strong) UISwitch *eyeAlertSwitch;
@@ -147,6 +153,8 @@
 }
 
 - (BOOL)prefersStatusBarHidden { return YES; }
+
+- (BOOL)sa_autoTrackPageIgnored { return YES; }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -440,6 +448,7 @@
     // Exact official order: 0=满屏, 1=标准, 2=3D全宽
     self.scaleSeg = [self addSegmentedTo:s1 title:@"画面比例" items:@[@"满屏", @"标准", @"3D 全宽"] action:@selector(onScaleChanged:)];
     self.swapEyesSwitch = [self addSwitchTo:s1 title:@"左右眼交换" subtitle:@"立体景深反转或交叉眼片源时开启" action:@selector(onSwapEyesChanged:)];
+    self.autoBrightnessSwitch = [self addSwitchTo:s1 title:@"3D 自动最大亮度" subtitle:@"开启 3D 合成时自动拉满亮度，关闭 3D 时恢复原亮度" action:@selector(onAutoBrightnessChanged:)];
 
     // 2. Eye Tracking & Official Render Options
     [self addSectionHeader:@"人眼追踪与增强"];
@@ -494,6 +503,7 @@
     self.displaySeg.selectedSegmentIndex = (NSInteger)e.displayFormat;
     self.scaleSeg.selectedSegmentIndex = MAX(0, MIN(2, (NSInteger)e.scaleMode));
     self.swapEyesSwitch.on = e.swapEyes;
+    self.autoBrightnessSwitch.on = e.autoMaxBrightness;
     self.eyeTrackSwitch.on = e.eyeTrackingEnabled;
     self.eyeDistSwitch.on = e.showEyeDistance;
     self.eyeAlertSwitch.on = e.showEyeDistanceAlert;
@@ -554,6 +564,10 @@
 
 - (void)onSwapEyesChanged:(UISwitch *)sw {
     [L3DEngine shared].swapEyes = sw.on;
+}
+
+- (void)onAutoBrightnessChanged:(UISwitch *)sw {
+    [L3DEngine shared].autoMaxBrightness = sw.on;
 }
 
 - (void)onEyeTrackChanged:(UISwitch *)sw {
@@ -674,6 +688,7 @@
 @property (nonatomic, strong, nullable) UIButton *pillButton;
 @property (nonatomic, strong, nullable) NSTimer *retryTimer;
 @property (nonatomic, assign) BOOL pillHiddenByUser;
+@property (nonatomic, assign) BOOL deferredInstallScheduled;
 @end
 
 @implementation L3DFloatingUI
@@ -706,15 +721,17 @@
 
 - (void)install {
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-    [nc addObserver:self selector:@selector(ensureOverlayWindow) name:UIApplicationDidBecomeActiveNotification object:nil];
-    [nc addObserver:self selector:@selector(ensureOverlayWindow) name:UIWindowDidBecomeKeyNotification object:nil];
+    [nc addObserver:self selector:@selector(scheduleEnsureOverlayWindow) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(scheduleEnsureOverlayWindow) name:UIWindowDidBecomeKeyNotification object:nil];
     if (@available(iOS 13.0, *)) {
-        [nc addObserver:self selector:@selector(ensureOverlayWindow) name:UISceneDidActivateNotification object:nil];
+        [nc addObserver:self selector:@selector(scheduleEnsureOverlayWindow) name:UISceneDidActivateNotification object:nil];
     }
     [nc addObserver:self selector:@selector(updatePillAndEyeHUD) name:L3DEngineStateDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(updatePillAndEyeHUD) name:L3DEngineEyeStatusDidChangeNotification object:nil];
 
-    dispatch_async(dispatch_get_main_queue(), ^{
+    // Delay initial overlay creation so host apps (e.g. com.zj.live3d SA_AutoTrackSwizzle)
+    // finish AppDelegate/SceneDelegate initialization before our UIWindow triggers viewWillAppear:!
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self ensureOverlayWindow];
         if (!self.retryTimer) {
             self.retryTimer = [NSTimer scheduledTimerWithTimeInterval:1.5
@@ -723,6 +740,19 @@
                                                              userInfo:nil
                                                               repeats:YES];
         }
+    });
+}
+
+- (void)scheduleEnsureOverlayWindow {
+    if (self.overlayWindow) {
+        [self ensureOverlayWindow];
+        return;
+    }
+    if (self.deferredInstallScheduled) return;
+    self.deferredInstallScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        self.deferredInstallScheduled = NO;
+        [self ensureOverlayWindow];
     });
 }
 
@@ -758,6 +788,20 @@
 
     UIWindowScene *scene = [self activeWindowScene];
     if (!scene) return;
+
+    // Wait until the host app has at least one visible window with a rootViewController!
+    // Creating our overlay window earlier crashes host apps whose UIViewController swizzles
+    // assume AppDelegate/rootWindow is already alive (e.g. com.zj.live3d SA_AutoTrackSwizzle).
+    BOOL hostWindowReady = NO;
+    for (UIWindow *w in scene.windows) {
+        if (w != self.overlayWindow && !w.hidden && w.rootViewController != nil) {
+            hostWindowReady = YES;
+            break;
+        }
+    }
+    if (!self.overlayWindow && !hostWindowReady) {
+        return;
+    }
 
     [self attachShortcutToAppWindows:scene];
 

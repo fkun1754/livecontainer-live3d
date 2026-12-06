@@ -80,6 +80,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 
 @property (nonatomic, assign) CFTimeInterval fpsLastTime;
 @property (nonatomic, assign) NSUInteger fpsFrameCount;
+@property (nonatomic, assign) BOOL hasSavedBrightness;
+@property (nonatomic, assign) CGFloat savedBrightness;
 @end
 
 @implementation L3DEngine {
@@ -119,6 +121,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _sourceFormat = L3DSourceFormatLR;    // 3D 左右 (SBS)
         _scaleMode = L3DScaleModeStandard;    // 官方默认: 1 = 标准
         _swapEyes = NO;
+        _autoMaxBrightness = YES;             // 3D合成自动最大亮度，退出3D恢复原亮度
         _eyeTrackingEnabled = YES;
         _showEyeDistance = YES;
         _showEyeDistanceAlert = YES;
@@ -138,8 +141,20 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
                                                      name:UIDeviceOrientationDidChangeNotification
                                                    object:nil];
         [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(onDeviceOrientationOrAppActive)
+                                                 selector:@selector(onAppDidBecomeActive)
                                                      name:UIApplicationDidBecomeActiveNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onAppWillResignOrBackground)
+                                                     name:UIApplicationWillResignActiveNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onAppWillResignOrBackground)
+                                                     name:UIApplicationDidEnterBackgroundNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onAppWillResignOrBackground)
+                                                     name:UIApplicationWillTerminateNotification
                                                    object:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
             L3DRefreshCachedScreenOrientation();
@@ -150,6 +165,41 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 
 - (void)onDeviceOrientationOrAppActive {
     L3DRefreshCachedScreenOrientation();
+}
+
+- (void)onAppDidBecomeActive {
+    L3DRefreshCachedScreenOrientation();
+    [self syncBrightnessForCurrentState];
+}
+
+- (void)onAppWillResignOrBackground {
+    [self restoreBrightnessIfSaved];
+}
+
+- (void)syncBrightnessForCurrentState {
+    BOOL wantMax = (self.autoMaxBrightness && self.isActive);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (wantMax) {
+            if (!self.hasSavedBrightness) {
+                self.savedBrightness = [UIScreen mainScreen].brightness;
+                self.hasSavedBrightness = YES;
+            }
+            if ([UIScreen mainScreen].brightness < 0.99) {
+                [UIScreen mainScreen].brightness = 1.0;
+            }
+        } else {
+            [self restoreBrightnessIfSaved];
+        }
+    });
+}
+
+- (void)restoreBrightnessIfSaved {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.hasSavedBrightness) {
+            [UIScreen mainScreen].brightness = self.savedBrightness;
+            self.hasSavedBrightness = NO;
+        }
+    });
 }
 
 - (BOOL)isActive {
@@ -203,6 +253,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     if (dict[@"sourceFormat"]) _sourceFormat = (L3DSourceFormat)[dict[@"sourceFormat"] integerValue];
     if (dict[@"scaleMode"]) _scaleMode = (L3DScaleMode)[dict[@"scaleMode"] integerValue];
     if (dict[@"swapEyes"]) _swapEyes = [dict[@"swapEyes"] boolValue];
+    if (dict[@"autoMaxBrightness"]) _autoMaxBrightness = [dict[@"autoMaxBrightness"] boolValue];
     if (dict[@"eyeTrackingEnabled"]) _eyeTrackingEnabled = [dict[@"eyeTrackingEnabled"] boolValue];
     if (dict[@"showEyeDistance"]) _showEyeDistance = [dict[@"showEyeDistance"] boolValue];
     if (dict[@"showEyeDistanceAlert"]) _showEyeDistanceAlert = [dict[@"showEyeDistanceAlert"] boolValue];
@@ -214,6 +265,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         @"sourceFormat": @(self.sourceFormat),
         @"scaleMode": @(self.scaleMode),
         @"swapEyes": @(self.swapEyes),
+        @"autoMaxBrightness": @(self.autoMaxBrightness),
         @"eyeTrackingEnabled": @(self.eyeTrackingEnabled),
         @"showEyeDistance": @(self.showEyeDistance),
         @"showEyeDistanceAlert": @(self.showEyeDistanceAlert),
@@ -266,11 +318,14 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     int ret = -1;
     if (savedUUID.length && [api respondsToSelector:@selector(InitMetalWithUUID:uuid:)]) {
         ret = [api InitMetalWithUUID:device uuid:savedUUID];
-    } else if ([api respondsToSelector:@selector(InitMetalWithDebug:uuid:)]) {
+    }
+    if (ret <= 0 && [api respondsToSelector:@selector(InitMetalWithDebug:uuid:)]) {
         ret = [api InitMetalWithDebug:device uuid:savedUUID ?: @""];
-    } else if ([api respondsToSelector:@selector(InitMetalWithDebug:)]) {
+    }
+    if (ret <= 0 && [api respondsToSelector:@selector(InitMetalWithDebug:)]) {
         ret = [api InitMetalWithDebug:device];
-    } else if ([api respondsToSelector:@selector(InitMetal:)]) {
+    }
+    if (ret <= 0 && [api respondsToSelector:@selector(InitMetal:)]) {
         ret = [api InitMetal:device];
     }
     L3DSetSpoofBundleIDOnCurrentThread(NO);
@@ -278,6 +333,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     self.initReturnCode = ret;
     L3DDiagLog(@"MS3DApi init ret=%d device=%@ uuid=%@ calibrated=%d",
                ret, device.name, savedUUID ?: @"(none)", (int)self.isCalibrated);
+
+    if (ret <= 0) {
+        self.lastErrorMessage = [NSString stringWithFormat:@"MS3DApi 初始化失败 (码 %d)", ret];
+        [self.renderLock unlock];
+        return NO;
+    }
 
     self.api = api;
     self.device = device;
@@ -454,15 +515,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 
     int viewX = (int)floor(viewRectPx.origin.x + 0.5);
     int viewY = (int)floor(viewRectPx.origin.y + 0.5);
-    int viewW = (int)floor(viewRectPx.size.width + 0.5);
-    int viewH = (int)floor(viewRectPx.size.height + 0.5);
-    if (viewW < 2 || viewH < 2) {
-        viewX = 0; viewY = 0; viewW = drawW; viewH = drawH;
-    }
+    // Always render into the full drawable dimensions (drawW, drawH) so stale subrect sizes
+    // during window resize / rotation animations NEVER shrink or clip the output!
+    int viewW = drawW;
+    int viewH = drawH;
     if (viewX < 0) viewX = 0;
     if (viewY < 0) viewY = 0;
-    if (viewW > drawW) viewW = drawW;
-    if (viewH > drawH) viewH = drawH;
 
     int scaleType = (int)self.scaleMode;
     MTLPixelFormat fmt = drawable.texture.pixelFormat;
@@ -607,6 +665,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     } else {
         [self updateEyeTrackingState];
     }
+    [self syncBrightnessForCurrentState];
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
     });
@@ -635,6 +694,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     _swapEyes = swapEyes;
     [self saveSharedPreferences];
     L3DDiagLog(@"SwapEyes -> %d", (int)swapEyes);
+}
+
+- (void)setAutoMaxBrightness:(BOOL)autoMaxBrightness {
+    _autoMaxBrightness = autoMaxBrightness;
+    [self syncBrightnessForCurrentState];
+    [self saveSharedPreferences];
 }
 
 - (void)setPlusModeEnabled:(BOOL)plusModeEnabled {
@@ -677,6 +742,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         [self beginManualAdjustStep:0];
     }
     [self updateEyeTrackingState];
+    [self syncBrightnessForCurrentState];
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
     });
@@ -746,7 +812,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 
     [self.renderLock lock];
     id<L3DMS3DApiProtocol> api = self.api;
-    if (api) {
+    if (api && self.isS3DReady && self.initReturnCode > 0 && self.isCalibrated) {
         [s appendString:@"\n--- 光栅光学参数 ---\n"];
         if ([api respondsToSelector:@selector(getLcdCurrL)])     [s appendFormat:@"CurrL: %.2f mm\n", [api getLcdCurrL]];
         if ([api respondsToSelector:@selector(getLcdBestL)])     [s appendFormat:@"BestL: %.2f mm\n", [api getLcdBestL]];

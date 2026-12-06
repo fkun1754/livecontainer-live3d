@@ -202,28 +202,51 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
 
 @end
 
-// MARK: - Capture Texture Cache per CAMetalLayer
+// MARK: - 3-Slot Capture Texture Ring Buffer per CAMetalLayer (prevents resize/frame races!)
+
+@interface L3DCaptureRing : NSObject
+@property (nonatomic, strong) NSMutableArray<id<MTLTexture>> *textures;
+@property (nonatomic, assign) NSUInteger nextIndex;
+@property (nonatomic, assign) NSUInteger width;
+@property (nonatomic, assign) NSUInteger height;
+@property (nonatomic, assign) MTLPixelFormat pixelFormat;
+@property (nonatomic, weak) id<MTLDevice> device;
+@end
+
+@implementation L3DCaptureRing
+@end
 
 static id<MTLTexture> L3DGetCaptureTextureForLayer(CAMetalLayer *layer, id<MTLTexture> refTex) {
-    id<MTLTexture> cached = objc_getAssociatedObject(layer, kL3DCaptureTextureKey);
-    if (cached &&
-        cached.width == refTex.width &&
-        cached.height == refTex.height &&
-        cached.pixelFormat == refTex.pixelFormat &&
-        cached.device == refTex.device) {
-        return cached;
-    }
+    L3DCaptureRing *ring = objc_getAssociatedObject(layer, kL3DCaptureTextureKey);
+    if (!ring ||
+        ring.width != refTex.width ||
+        ring.height != refTex.height ||
+        ring.pixelFormat != refTex.pixelFormat ||
+        ring.device != refTex.device ||
+        ring.textures.count < 3) {
+        ring = [[L3DCaptureRing alloc] init];
+        ring.textures = [NSMutableArray arrayWithCapacity:3];
+        ring.width = refTex.width;
+        ring.height = refTex.height;
+        ring.pixelFormat = refTex.pixelFormat;
+        ring.device = refTex.device;
+        ring.nextIndex = 0;
 
-    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:refTex.pixelFormat
-                                                                                    width:refTex.width
-                                                                                   height:refTex.height
-                                                                                mipmapped:NO];
-    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    desc.storageMode = MTLStorageModePrivate;
-    id<MTLTexture> tex = [refTex.device newTextureWithDescriptor:desc];
-    if (tex) {
-        objc_setAssociatedObject(layer, kL3DCaptureTextureKey, tex, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:refTex.pixelFormat
+                                                                                        width:refTex.width
+                                                                                       height:refTex.height
+                                                                                    mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        desc.storageMode = MTLStorageModePrivate;
+        for (int i = 0; i < 3; i++) {
+            id<MTLTexture> tex = [refTex.device newTextureWithDescriptor:desc];
+            if (tex) [ring.textures addObject:tex];
+        }
+        objc_setAssociatedObject(layer, kL3DCaptureTextureKey, ring, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    if (ring.textures.count == 0) return nil;
+    id<MTLTexture> tex = ring.textures[ring.nextIndex % ring.textures.count];
+    ring.nextIndex = (ring.nextIndex + 1) % ring.textures.count;
     return tex;
 }
 

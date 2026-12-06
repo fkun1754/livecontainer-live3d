@@ -153,6 +153,7 @@
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscapeRight; }
 - (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation { return UIInterfaceOrientationLandscapeRight; }
 - (BOOL)prefersStatusBarHidden { return YES; }
+- (BOOL)sa_autoTrackPageIgnored { return YES; }
 
 - (void)flushCalibLog {
     if (!self.calibLog.length) return;
@@ -527,6 +528,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscapeRight; }
 - (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation { return UIInterfaceOrientationLandscapeRight; }
 - (BOOL)prefersStatusBarHidden { return YES; }
+- (BOOL)sa_autoTrackPageIgnored { return YES; }
 
 - (void)loadGiraffeTexture {
     id<MTLDevice> dev = self.mtkView.device;
