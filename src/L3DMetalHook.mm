@@ -9,10 +9,11 @@
 static const void *kL3DOwnLayerKey = &kL3DOwnLayerKey;
 static const void *kL3DCaptureTextureKey = &kL3DCaptureTextureKey;
 static const void *kL3DPendingProxyKey = &kL3DPendingProxyKey;
-static const void *kL3DLastDrawableSizeKey = &kL3DLastDrawableSizeKey;
 
 static std::atomic<bool> gMetalRenderInFlight{false};
 static std::atomic<double> gMetalRenderStartTime{0.0};
+static NSHashTable<CAMetalLayer *> *gTrackedHostMetalLayers = nil;
+static NSLock *gTrackedMetalLock = nil;
 static dispatch_queue_t gMetal3DRenderQueue = nil;
 static id<MTLCommandQueue> gFallbackBlitQueue = nil;
 
@@ -256,7 +257,7 @@ static id<MTLTexture> L3DGetCaptureTextureForLayer(CAMetalLayer *layer, id<MTLTe
 static IMP orig_nextDrawable = NULL;
 static id<CAMetalDrawable> swizzled_nextDrawable(CAMetalLayer *self, SEL _cmd) {
     id<CAMetalDrawable> real = ((id<CAMetalDrawable>(*)(id, SEL))orig_nextDrawable)(self, _cmd);
-    if (!real || L3DIsOwnMetalLayer(self) || ![L3DEngine shared].isActive) {
+    if (!real || L3DIsOwnMetalLayer(self)) {
         return real;
     }
 
@@ -270,20 +271,16 @@ static id<CAMetalDrawable> swizzled_nextDrawable(CAMetalLayer *self, SEL _cmd) {
         return real;
     }
 
-    // Freeze fix: when a CAMetalLayer's drawable dimensions change (window resize / rotation),
-    // immediately pause 3D synthesis and return native 2D drawable until settled!
-    NSValue *prevSzVal = objc_getAssociatedObject(self, kL3DLastDrawableSizeKey);
-    CGSize curSz = CGSizeMake((CGFloat)realTex.width, (CGFloat)realTex.height);
-    if (prevSzVal) {
-        CGSize prevSz = prevSzVal.CGSizeValue;
-        if (prevSz.width >= 200 && prevSz.height >= 200 &&
-            (fabs(prevSz.width - curSz.width) > 8.0 || fabs(prevSz.height - curSz.height) > 8.0)) {
-            objc_setAssociatedObject(self, kL3DLastDrawableSizeKey, [NSValue valueWithCGSize:curSz], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            [[L3DEngine shared] pauseSynthesisTemporarilyForReason:@"MetalSizeChanged" resumeDelay:0.35];
-            return real;
-        }
+    if (gTrackedMetalLock && gTrackedHostMetalLayers) {
+        [gTrackedMetalLock lock];
+        [gTrackedHostMetalLayers addObject:self];
+        [gTrackedMetalLock unlock];
     }
-    objc_setAssociatedObject(self, kL3DLastDrawableSizeKey, [NSValue valueWithCGSize:curSz], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [[L3DEngine shared] noteSynthesizableSurfaceActivity];
+
+    if (![L3DEngine shared].isActive) {
+        return real;
+    }
 
     static int metalLogCnt = 0;
     if (metalLogCnt++ < 5) {
@@ -379,6 +376,29 @@ static void L3DHookCommandBufferClass(Class cbCls, NSMutableSet<NSString *> *hoo
     L3DDiagLog(@"MetalHook hooked commandBuffer class %@", clsName);
 }
 
+BOOL L3DHasVisibleMetalSurface(void) {
+    if (!gTrackedMetalLock || !gTrackedHostMetalLayers) return NO;
+    [gTrackedMetalLock lock];
+    NSArray<CAMetalLayer *> *layers = gTrackedHostMetalLayers.allObjects;
+    [gTrackedMetalLock unlock];
+    for (CAMetalLayer *lay in layers) {
+        if (L3DIsOwnMetalLayer(lay)) continue;
+        if (lay.bounds.size.width < 80 || lay.bounds.size.height < 80) continue;
+        BOOL visible = YES;
+        CALayer *cur = lay;
+        CALayer *root = nil;
+        while (cur) {
+            if (cur.hidden || cur.opacity <= 0.01f) { visible = NO; break; }
+            root = cur;
+            cur = cur.superlayer;
+        }
+        if (visible && root && [root.delegate isKindOfClass:[UIWindow class]] && !((UIWindow *)root.delegate).hidden) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 void L3DDrainMetalHookQueue(void (^completion)(void)) {
     dispatch_async(L3DGetMetalRenderQueue(), ^{
         if (completion) completion();
@@ -388,6 +408,8 @@ void L3DDrainMetalHookQueue(void (^completion)(void)) {
 void L3DInstallMetalHooks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        gTrackedHostMetalLayers = [NSHashTable weakObjectsHashTable];
+        gTrackedMetalLock = [[NSLock alloc] init];
         Class layerCls = [CAMetalLayer class];
         Method mNext = class_getInstanceMethod(layerCls, @selector(nextDrawable));
         if (mNext) {

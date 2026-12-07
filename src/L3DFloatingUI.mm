@@ -74,8 +74,6 @@
 
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
-    // Freeze fix: pause 3D synthesis across window rotation/resize and auto-resume once settled
-    [[L3DEngine shared] pauseSynthesisTemporarilyForReason:@"WindowTransition" resumeDelay:0.45];
     __weak L3DOverlayRootVC *weakSelf = self;
     [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext>  _Nonnull context) {
         L3DRefreshCachedScreenOrientation();
@@ -143,6 +141,8 @@
 @property (nonatomic, strong) UISegmentedControl *scaleSeg;
 @property (nonatomic, strong) UISwitch *swapEyesSwitch;
 @property (nonatomic, strong) UISwitch *autoBrightnessSwitch;
+@property (nonatomic, strong) UILabel *depthStrengthLabel;
+@property (nonatomic, strong) UISlider *depthStrengthSlider;
 @property (nonatomic, strong) UISwitch *eyeTrackSwitch;
 @property (nonatomic, strong) UISwitch *eyeDistSwitch;
 @property (nonatomic, strong) UISwitch *eyeAlertSwitch;
@@ -466,6 +466,29 @@
     self.swapEyesSwitch = [self addSwitchTo:s1 title:@"左右眼交换" subtitle:@"立体景深反转或交叉眼片源时开启" action:@selector(onSwapEyesChanged:)];
     self.autoBrightnessSwitch = [self addSwitchTo:s1 title:@"3D 自动最大亮度" subtitle:@"开启 3D 合成时自动拉满亮度，关闭 3D 时恢复原亮度" action:@selector(onAutoBrightnessChanged:)];
 
+    // AI 2D->3D Depth Strength slider (0.5 .. 5.0)
+    UIStackView *dsHeader = [[UIStackView alloc] init];
+    dsHeader.axis = UILayoutConstraintAxisHorizontal;
+    dsHeader.alignment = UIStackViewAlignmentCenter;
+    UILabel *dsTitle = [[UILabel alloc] init];
+    dsTitle.text = @"AI 深度强度";
+    dsTitle.textColor = [UIColor whiteColor];
+    dsTitle.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    self.depthStrengthLabel = [[UILabel alloc] init];
+    self.depthStrengthLabel.textColor = [UIColor colorWithRed:0.35 green:0.88 blue:1.0 alpha:1.0];
+    self.depthStrengthLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold];
+    self.depthStrengthLabel.textAlignment = NSTextAlignmentRight;
+    [dsHeader addArrangedSubview:dsTitle];
+    [dsHeader addArrangedSubview:self.depthStrengthLabel];
+    [s1 addArrangedSubview:dsHeader];
+
+    self.depthStrengthSlider = [[UISlider alloc] init];
+    self.depthStrengthSlider.minimumValue = 0.5f;
+    self.depthStrengthSlider.maximumValue = 5.0f;
+    self.depthStrengthSlider.minimumTrackTintColor = [UIColor colorWithRed:0.14 green:0.72 blue:0.86 alpha:1.0];
+    [self.depthStrengthSlider addTarget:self action:@selector(onDepthStrengthChanged:) forControlEvents:UIControlEventValueChanged];
+    [s1 addArrangedSubview:self.depthStrengthSlider];
+
     // 2. Eye Tracking & Official Render Options
     [self addSectionHeader:@"人眼追踪与增强"];
     UIStackView *s2 = nil;
@@ -520,6 +543,8 @@
     self.scaleSeg.selectedSegmentIndex = MAX(0, MIN(2, (NSInteger)e.scaleMode));
     self.swapEyesSwitch.on = e.swapEyes;
     self.autoBrightnessSwitch.on = e.autoMaxBrightness;
+    self.depthStrengthSlider.value = MAX(0.5f, MIN(5.0f, e.aiDepthStrength));
+    self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 5.0", self.depthStrengthSlider.value];
     self.eyeTrackSwitch.on = e.eyeTrackingEnabled;
     self.eyeDistSwitch.on = e.showEyeDistance;
     self.eyeAlertSwitch.on = e.showEyeDistanceAlert;
@@ -541,6 +566,9 @@
 
 - (void)refreshStatus {
     L3DEngine *e = [L3DEngine shared];
+    if (self.displaySeg.selectedSegmentIndex != (NSInteger)e.displayFormat) {
+        self.displaySeg.selectedSegmentIndex = (NSInteger)e.displayFormat;
+    }
     NSString *calibStr = e.isCalibrated ? @"已校准" : @"未校准";
     NSString *eyeStr = !e.eyeTrackingEnabled ? @"关" : (e.eyeTrackStatus > 0 ? [NSString stringWithFormat:@"%dmm", e.eyeTrackStatus] : @"搜索中");
     NSString *resStr = (e.lastInputWidth > 0)
@@ -562,7 +590,17 @@
 // MARK: - Actions
 
 - (void)onDisplayChanged:(UISegmentedControl *)seg {
-    [L3DEngine shared].displayFormat = (L3DDisplayFormat)seg.selectedSegmentIndex;
+    L3DEngine *e = [L3DEngine shared];
+    if (seg.selectedSegmentIndex == L3DDisplayFormat3D) {
+        if (![e tryEnable3DSynthesis]) {
+            seg.selectedSegmentIndex = L3DDisplayFormat2D;
+            [self showAlert:@"未检测到可合成界面" message:@"请先进入视频播放、串流或 3D 渲染界面后再开启合成，以免退出后屏幕一直保持常亮。"];
+            [self refreshStatus];
+            return;
+        }
+    } else {
+        e.displayFormat = L3DDisplayFormat2D;
+    }
     [self refreshStatus];
 }
 
@@ -570,8 +608,12 @@
     L3DEngine *e = [L3DEngine shared];
     e.sourceFormat = (L3DSourceFormat)btn.tag;
     if (e.displayFormat == L3DDisplayFormat2D) {
-        e.displayFormat = L3DDisplayFormat3D;
-        self.displaySeg.selectedSegmentIndex = L3DDisplayFormat3D;
+        if ([e tryEnable3DSynthesis]) {
+            self.displaySeg.selectedSegmentIndex = L3DDisplayFormat3D;
+        } else {
+            self.displaySeg.selectedSegmentIndex = L3DDisplayFormat2D;
+            [self showAlert:@"未检测到可合成界面" message:@"已切换片源格式；请先进入视频或渲染画面后再开启 3D 合成。"];
+        }
     }
     [self refreshSourceButtonHighlights];
     [self refreshStatus];
@@ -587,6 +629,12 @@
 
 - (void)onAutoBrightnessChanged:(UISwitch *)sw {
     [L3DEngine shared].autoMaxBrightness = sw.on;
+}
+
+- (void)onDepthStrengthChanged:(UISlider *)slider {
+    float snapped = roundf(slider.value * 10.0f) / 10.0f;
+    [L3DEngine shared].aiDepthStrength = snapped;
+    self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 5.0", snapped];
 }
 
 - (void)onEyeTrackChanged:(UISwitch *)sw {

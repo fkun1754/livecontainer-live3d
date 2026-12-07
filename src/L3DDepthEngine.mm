@@ -159,8 +159,10 @@ kernel void l3d_dibr_sbs(
 
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
 
-    // Eye direction: Left eye shifts +shift, Right eye shifts -shift (reversed if swapSign < 0)
-    float eyeDir = (isRightEye ? -1.0f : 1.0f) * p.swapSign;
+    // Eye direction for inverse warp (Depth Anything V2 output: near foreground has larger depth):
+    // Near object projects right in Left eye -> inverse lookup samples left (-shift)
+    // Near object projects left in Right eye -> inverse lookup samples right (+shift)
+    float eyeDir = (isRightEye ? 1.0f : -1.0f) * p.swapSign;
 
     // 2-step iterative inverse depth warp with foreground-occlusion protection:
     // Samples depth at current UV and shifted UV so foreground silhouettes don't tear into background
@@ -764,7 +766,8 @@ struct L3DDIBRParamsCPU {
 - (nullable id<MTLTexture>)synthesizeSBSTextureFromInput:(id<MTLTexture>)inputTexture
                                                   device:(id<MTLDevice>)device
                                                 swapEyes:(BOOL)swapEyes
-                                                plusMode:(BOOL)plusMode {
+                                                plusMode:(BOOL)plusMode
+                                           depthStrength:(float)depthStrength {
     if (!inputTexture || !device) return nil;
     if (!self.isReady) {
         [self prepareWithDevice:device];
@@ -857,11 +860,13 @@ struct L3DDIBRParamsCPU {
     if (!self.sbsOutputTex) return nil;
 
     // 4. GPU DIBR Stereo Synthesis (~0.3ms on A18 GPU!)
+    // depthStrength range: 0.5 .. 5.0 (1.0 ~= 1.6% disparity, 5.0 ~= 8.0% strong pop)
+    float clampedStrength = fmaxf(0.5f, fminf(5.0f, depthStrength));
     L3DDIBRParamsCPU dp;
-    dp.maxDisparity = plusMode ? 0.028f : 0.021f;
+    dp.maxDisparity = fminf(0.095f, 0.016f * clampedStrength * (plusMode ? 1.2f : 1.0f));
     dp.convergence  = 0.45f;
     dp.swapSign     = swapEyes ? -1.0f : 1.0f;
-    dp.edgeMargin   = dp.maxDisparity * 0.55f;
+    dp.edgeMargin   = fminf(0.045f, dp.maxDisparity * 0.50f);
 
     id<MTLCommandBuffer> cb = [self.cmdQueue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];

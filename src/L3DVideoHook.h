@@ -16,4 +16,7 @@ void L3DDrainVideoHookQueues(void (^completion)(void));
 // Returns YES if any tracked AVPlayer is actively playing (rate > 0.01).
 BOOL L3DHasActivePlayingAVPlayer(void);
 
+// Returns YES if any tracked AVPlayerLayer / AVSampleBufferDisplayLayer / CAEAGLLayer is visibly on screen.
+BOOL L3DHasVisibleVideoSurface(void);
+
 NS_ASSUME_NONNULL_END

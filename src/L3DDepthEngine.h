@@ -35,7 +35,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable id<MTLTexture>)synthesizeSBSTextureFromInput:(id<MTLTexture>)inputTexture
                                                   device:(id<MTLDevice>)device
                                                 swapEyes:(BOOL)swapEyes
-                                                plusMode:(BOOL)plusMode;
+                                                plusMode:(BOOL)plusMode
+                                           depthStrength:(float)depthStrength;
 
 @end
 

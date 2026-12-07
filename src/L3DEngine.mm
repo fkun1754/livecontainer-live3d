@@ -17,30 +17,38 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
 // -1 = unknown, 0 = portrait, 1 = landscape
 static std::atomic<int> gCachedIsLandscape{-1};
 
-// Track host UI's idleTimerDisabled & last touch time so eye-tracking camera never blocks system auto-sleep
-// when the host UI allows auto-lock, and calibration never clobbers host keep-awake!
+// Track host UI's idleTimerDisabled so disabling 3D / exiting calibration restores host rule,
+// while active 3D synthesis ALWAYS keeps screen awake (常亮)!
 static std::atomic<bool> gHostIdleTimerDisabled{false};
-static std::atomic<double> gLastUserTouchTime{0.0};
-static __thread BOOL tlsInCalibIdleTimerChange = NO;
+static std::atomic<bool> gCalibIdleOverride{false};
+static __thread BOOL tlsInLive3DIdleTimerChange = NO;
+
+static void L3DApplyEffectiveIdleTimerDisabled(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            L3DApplyEffectiveIdleTimerDisabled();
+        });
+        return;
+    }
+    BOOL wantKeepAwake = [L3DEngine shared].isActive || gCalibIdleOverride.load(std::memory_order_acquire);
+    BOOL desired = wantKeepAwake ? YES : (gHostIdleTimerDisabled.load(std::memory_order_acquire) ? YES : NO);
+    if ([UIApplication sharedApplication].idleTimerDisabled != desired) {
+        tlsInLive3DIdleTimerChange = YES;
+        [UIApplication sharedApplication].idleTimerDisabled = desired;
+        tlsInLive3DIdleTimerChange = NO;
+    }
+}
 
 static IMP orig_setIdleTimerDisabled = NULL;
 static void swizzled_setIdleTimerDisabled(UIApplication *self, SEL _cmd, BOOL disabled) {
-    if (!tlsInCalibIdleTimerChange) {
-        bool prev = gHostIdleTimerDisabled.exchange(disabled ? true : false, std::memory_order_acq_rel);
-        if (prev != (bool)disabled) {
-            [[L3DEngine shared] updateEyeTrackingState];
+    if (!tlsInLive3DIdleTimerChange) {
+        gHostIdleTimerDisabled.store(disabled ? true : false, std::memory_order_release);
+        // While 3D synthesis or Calibration is active, keep screen awake; once exited, host value takes over
+        if ([L3DEngine shared].isActive || gCalibIdleOverride.load(std::memory_order_acquire)) {
+            disabled = YES;
         }
     }
     ((void (*)(id, SEL, BOOL))orig_setIdleTimerDisabled)(self, _cmd, disabled);
-}
-
-static IMP orig_sendEvent = NULL;
-static void swizzled_sendEvent(UIApplication *self, SEL _cmd, UIEvent *event) {
-    if (event.type == UIEventTypeTouches) {
-        gLastUserTouchTime.store(CACurrentMediaTime(), std::memory_order_relaxed);
-        [[L3DEngine shared] notifyUserInteractionIfIdlePaused];
-    }
-    ((void (*)(id, SEL, UIEvent *))orig_sendEvent)(self, _cmd, event);
 }
 
 void L3DSetCalibrationIdleTimerOverride(BOOL active, BOOL *outSavedHostState) {
@@ -51,23 +59,12 @@ void L3DSetCalibrationIdleTimerOverride(BOOL active, BOOL *outSavedHostState) {
         return;
     }
     if (active) {
-        BOOL cur = [UIApplication sharedApplication].idleTimerDisabled;
-        gHostIdleTimerDisabled.store(cur ? true : false, std::memory_order_release);
-        if (outSavedHostState) *outSavedHostState = cur;
-        tlsInCalibIdleTimerChange = YES;
-        [UIApplication sharedApplication].idleTimerDisabled = YES;
-        tlsInCalibIdleTimerChange = NO;
+        if (outSavedHostState) *outSavedHostState = gHostIdleTimerDisabled.load(std::memory_order_acquire) ? YES : NO;
+        gCalibIdleOverride.store(true, std::memory_order_release);
     } else {
-        BOOL target = gHostIdleTimerDisabled.load(std::memory_order_acquire);
-        tlsInCalibIdleTimerChange = YES;
-        [UIApplication sharedApplication].idleTimerDisabled = target;
-        tlsInCalibIdleTimerChange = NO;
+        gCalibIdleOverride.store(false, std::memory_order_release);
     }
-}
-
-BOOL L3DHasAnyActivePlayingAVPlayer(void) {
-    // Defined in L3DVideoHook.mm: checks if any tracked AVPlayer is actively playing (rate > 0.01)
-    return L3DHasActivePlayingAVPlayer();
+    L3DApplyEffectiveIdleTimerDisabled();
 }
 
 void L3DRefreshCachedScreenOrientation(void) {
@@ -144,10 +141,9 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 @implementation L3DEngine {
     std::atomic<bool> _atomicMixDirty;
     std::atomic<bool> _atomicPlusModeDirty;
-    std::atomic<bool> _atomicTransitionPaused;
-    std::atomic<bool> _eyeIdlePaused;
-    std::atomic<uint64_t> _transitionToken;
-    NSTimer *_idleCheckTimer;
+    std::atomic<double> _lastSurfaceActivityTime;
+    std::atomic<double> _activeStartTime;
+    NSTimer *_surfaceWatchTimer;
 }
 
 + (instancetype)shared {
@@ -187,6 +183,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _showEyeDistance = YES;
         _showEyeDistanceAlert = YES;
         _plusModeEnabled = NO;                // 官方默认: 关闭
+        _aiDepthStrength = 1.5f;              // Depth Anything V2 立体深度强度 (0.5 ~ 5.0)
         _isCalibrating = NO;
         _initReturnCode = -99;
         _lastRenderBackend = @"未检测到画面";
@@ -195,10 +192,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _lastInType = -1;
         _atomicMixDirty.store(true);
         _atomicPlusModeDirty.store(true);
-        _atomicTransitionPaused.store(false);
-        _eyeIdlePaused.store(false);
-        _transitionToken.store(0);
-        gLastUserTouchTime.store(CACurrentMediaTime(), std::memory_order_relaxed);
+        _lastSurfaceActivityTime.store(0.0);
+        _activeStartTime.store(0.0);
         [self reloadSharedPreferences];
 
         static dispatch_once_t appHookOnce;
@@ -207,10 +202,6 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
             Method mIdle = class_getInstanceMethod(appCls, @selector(setIdleTimerDisabled:));
             if (mIdle) {
                 orig_setIdleTimerDisabled = method_setImplementation(mIdle, (IMP)swizzled_setIdleTimerDisabled);
-            }
-            Method mSend = class_getInstanceMethod(appCls, @selector(sendEvent:));
-            if (mSend) {
-                orig_sendEvent = method_setImplementation(mSend, (IMP)swizzled_sendEvent);
             }
         });
 
@@ -242,51 +233,56 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     return self;
 }
 
-- (void)notifyUserInteractionIfIdlePaused {
-    if (_eyeIdlePaused.exchange(false, std::memory_order_acq_rel)) {
-        [self updateEyeTrackingState];
-    }
+- (void)noteSynthesizableSurfaceActivity {
+    _lastSurfaceActivityTime.store(CACurrentMediaTime(), std::memory_order_relaxed);
 }
 
-- (void)refreshIdleSleepGuardTimer {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self refreshIdleSleepGuardTimer]; });
-        return;
+- (BOOL)hasSynthesizableSurface {
+    double now = CACurrentMediaTime();
+    if ((now - _lastSurfaceActivityTime.load(std::memory_order_relaxed)) <= 2.5) {
+        return YES;
     }
-    BOOL needWatch = (self.eyeTrackingEnabled && self.displayFormat == L3DDisplayFormat3D && !self.isCalibrating);
-    if (!needWatch) {
-        [_idleCheckTimer invalidate];
-        _idleCheckTimer = nil;
-        _eyeIdlePaused.store(false, std::memory_order_release);
-        return;
-    }
-    if (!_idleCheckTimer) {
-        _idleCheckTimer = [NSTimer scheduledTimerWithTimeInterval:5.0
-                                                           target:self
-                                                         selector:@selector(checkIdleSleepGuard)
-                                                         userInfo:nil
-                                                          repeats:YES];
-    }
-}
-
-- (void)checkIdleSleepGuard {
-    if (self.displayFormat != L3DDisplayFormat3D || !self.eyeTrackingEnabled || self.isCalibrating) {
-        [self refreshIdleSleepGuardTimer];
-        return;
-    }
-    BOOL hostWantsAwake = [UIApplication sharedApplication].idleTimerDisabled || L3DHasActivePlayingAVPlayer();
-    if (hostWantsAwake) {
-        if (_eyeIdlePaused.exchange(false, std::memory_order_acq_rel)) {
-            [self updateEyeTrackingState];
+    if ([NSThread isMainThread]) {
+        if (L3DHasVisibleVideoSurface() || L3DHasVisibleMetalSurface()) {
+            return YES;
         }
+    }
+    return NO;
+}
+
+- (void)refreshSurfaceWatchTimer {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self refreshSurfaceWatchTimer]; });
         return;
     }
-    // Host UI allows auto-lock (idleTimerDisabled == NO & no active playing AVPlayer).
-    // After 22s with no user touch, release front camera AVCaptureSession so iOS auto-locks on schedule!
-    double idleSec = CACurrentMediaTime() - gLastUserTouchTime.load(std::memory_order_relaxed);
-    if (idleSec >= 22.0 && !_eyeIdlePaused.exchange(true, std::memory_order_acq_rel)) {
-        L3DDiagLog(@"Host UI allows auto-lock and idle %.0fs -> pausing eye-tracking camera to allow normal screen sleep", idleSec);
-        [self updateEyeTrackingState];
+    BOOL needWatch = (self.displayFormat == L3DDisplayFormat3D && !self.isCalibrating);
+    if (!needWatch) {
+        [_surfaceWatchTimer invalidate];
+        _surfaceWatchTimer = nil;
+        return;
+    }
+    if (!_surfaceWatchTimer) {
+        _surfaceWatchTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                              target:self
+                                                            selector:@selector(checkSurfaceStillActive)
+                                                            userInfo:nil
+                                                             repeats:YES];
+    }
+}
+
+- (void)checkSurfaceStillActive {
+    if (self.displayFormat != L3DDisplayFormat3D || self.isCalibrating) {
+        [self refreshSurfaceWatchTimer];
+        return;
+    }
+    double now = CACurrentMediaTime();
+    // Grace period 2.5s after enabling 3D
+    if ((now - _activeStartTime.load(std::memory_order_relaxed)) < 2.5) {
+        return;
+    }
+    if (![self hasSynthesizableSurface]) {
+        L3DDiagLog(@"Synthesizable interface exited -> auto turning OFF 3D synthesis & keep-awake");
+        self.displayFormat = L3DDisplayFormat2D;
     }
 }
 
@@ -297,6 +293,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 - (void)onAppDidBecomeActive {
     L3DRefreshCachedScreenOrientation();
     [self syncBrightnessForCurrentState];
+    L3DApplyEffectiveIdleTimerDisabled();
 }
 
 - (void)onAppWillResignOrBackground {
@@ -304,8 +301,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 - (void)syncBrightnessForCurrentState {
-    // Keep brightness steady across brief geometry transition pauses so screen never flickers
-    BOOL wantMax = (self.autoMaxBrightness && self.displayFormat == L3DDisplayFormat3D && !self.isCalibrating);
+    BOOL wantMax = (self.autoMaxBrightness && self.isActive);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (wantMax) {
             if (!self.hasSavedBrightness) {
@@ -330,43 +326,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     });
 }
 
-- (BOOL)isTransitionPaused {
-    return _atomicTransitionPaused.load(std::memory_order_acquire);
-}
-
 - (BOOL)isActive {
-    return (self.displayFormat == L3DDisplayFormat3D) &&
-           !self.isCalibrating &&
-           !_atomicTransitionPaused.load(std::memory_order_acquire);
+    return (self.displayFormat == L3DDisplayFormat3D) && !self.isCalibrating;
 }
 
 - (NSString *)ai2D3DStatusString {
     return [L3DDepthEngine shared].engineStatusName;
-}
-
-- (void)pauseSynthesisTemporarilyForReason:(NSString *)reason resumeDelay:(NSTimeInterval)delay {
-    if (self.displayFormat != L3DDisplayFormat3D || self.isCalibrating) return;
-
-    uint64_t tok = _transitionToken.fetch_add(1, std::memory_order_acq_rel) + 1;
-    bool wasPaused = _atomicTransitionPaused.exchange(true, std::memory_order_acq_rel);
-    if (!wasPaused) {
-        L3DDiagLog(@"Temporarily pausing 3D synthesis (%@, resume in %.2fs)", reason ?: @"transition", delay);
-        L3DHideAllVideoOverlays();
-    }
-
-    NSTimeInterval clampedDelay = MAX(0.15, MIN(1.5, delay));
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(clampedDelay * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (self->_transitionToken.load(std::memory_order_acquire) != tok) {
-            return; // Another transition extended the debounce window
-        }
-        L3DRefreshCachedScreenOrientation();
-        [[L3DDepthEngine shared] resetTemporalHistory];
-        self->_atomicMixDirty.store(true, std::memory_order_release);
-        self->_atomicTransitionPaused.store(false, std::memory_order_release);
-        L3DDiagLog(@"Resumed 3D synthesis after %@", reason ?: @"transition");
-        [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
-    });
 }
 
 - (void)stopSynthesisAndDrainWithCompletion:(void (^)(void))completion {
@@ -376,10 +341,6 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         });
         return;
     }
-
-    // Cancel any pending temporary-pause resume timer
-    _transitionToken.fetch_add(1, std::memory_order_acq_rel);
-    _atomicTransitionPaused.store(false, std::memory_order_release);
 
     // 1. Turn OFF 3D synthesis and mark calibrating immediately so no new frames enter S3dapi
     if (self.displayFormat != L3DDisplayFormat2D) {
@@ -477,6 +438,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     if (dict[@"showEyeDistance"]) _showEyeDistance = [dict[@"showEyeDistance"] boolValue];
     if (dict[@"showEyeDistanceAlert"]) _showEyeDistanceAlert = [dict[@"showEyeDistanceAlert"] boolValue];
     if (dict[@"plusModeEnabled"]) _plusModeEnabled = [dict[@"plusModeEnabled"] boolValue];
+    if (dict[@"aiDepthStrength"]) {
+        float s = [dict[@"aiDepthStrength"] floatValue];
+        _aiDepthStrength = MAX(0.5f, MIN(5.0f, s));
+    }
 }
 
 - (void)saveSharedPreferences {
@@ -489,6 +454,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         @"showEyeDistance": @(self.showEyeDistance),
         @"showEyeDistanceAlert": @(self.showEyeDistanceAlert),
         @"plusModeEnabled": @(self.plusModeEnabled),
+        @"aiDepthStrength": @(self.aiDepthStrength),
     };
     [dict writeToFile:[self prefsFilePath] atomically:YES];
 }
@@ -754,7 +720,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         depthSBSTex = [depthEngine synthesizeSBSTextureFromInput:inputTexture
                                                         device:dev
                                                       swapEyes:self.swapEyes
-                                                      plusMode:self.plusModeEnabled];
+                                                      plusMode:self.plusModeEnabled
+                                                 depthStrength:self.aiDepthStrength];
         if (depthSBSTex) {
             inType = (int)L3DSourceFormatLR; // Feed pre-warped Full-SBS directly to S3dapi lenticular weaver!
         }
@@ -901,13 +868,29 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 
 // MARK: - Lock-Free Property Setters (NEVER block main thread!)
 
+- (BOOL)tryEnable3DSynthesis {
+    if (self.displayFormat == L3DDisplayFormat3D) return YES;
+    if (!self.hasSynthesizableSurface) {
+        L3DDiagLog(@"Blocked enabling 3D synthesis: no synthesizable surface detected on current UI");
+        return NO;
+    }
+    self.displayFormat = L3DDisplayFormat3D;
+    return (self.displayFormat == L3DDisplayFormat3D);
+}
+
 - (void)setDisplayFormat:(L3DDisplayFormat)displayFormat {
+    if (displayFormat == L3DDisplayFormat3D && !self.hasSynthesizableSurface) {
+        L3DDiagLog(@"Refused setDisplayFormat:3D because no synthesizable surface is active");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
+        });
+        return;
+    }
     if (_displayFormat == displayFormat) return;
     _displayFormat = displayFormat;
     _atomicMixDirty.store(true, std::memory_order_release);
     if (displayFormat == L3DDisplayFormat3D) {
-        gLastUserTouchTime.store(CACurrentMediaTime(), std::memory_order_relaxed);
-        _eyeIdlePaused.store(false, std::memory_order_release);
+        _activeStartTime.store(CACurrentMediaTime(), std::memory_order_release);
         [[L3DDepthEngine shared] resetTemporalHistory];
         dispatch_async(self.eyeTrackQueue, ^{
             id<MTLDevice> dev = self.device ?: MTLCreateSystemDefaultDevice();
@@ -920,8 +903,9 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     } else {
         [self updateEyeTrackingState];
     }
-    [self refreshIdleSleepGuardTimer];
+    [self refreshSurfaceWatchTimer];
     [self syncBrightnessForCurrentState];
+    L3DApplyEffectiveIdleTimerDisabled();
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
     });
@@ -972,6 +956,11 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     [self saveSharedPreferences];
 }
 
+- (void)setAiDepthStrength:(float)aiDepthStrength {
+    _aiDepthStrength = MAX(0.5f, MIN(5.0f, aiDepthStrength));
+    [self saveSharedPreferences];
+}
+
 - (void)setEyeTrackingEnabled:(BOOL)eyeTrackingEnabled {
     _eyeTrackingEnabled = eyeTrackingEnabled;
     [self updateEyeTrackingState];
@@ -1005,20 +994,18 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         [self beginManualAdjustStep:0];
     }
     [self updateEyeTrackingState];
-    [self refreshIdleSleepGuardTimer];
+    [self refreshSurfaceWatchTimer];
     [self syncBrightnessForCurrentState];
+    L3DApplyEffectiveIdleTimerDisabled();
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
     });
 }
 
 - (void)updateEyeTrackingState {
-    // Keep front camera running across brief geometry transition pauses,
-    // UNLESS host UI allows auto-lock and user has been idle >22s (so AVCaptureSession won't block auto-sleep!).
     BOOL shouldRun = (self.eyeTrackingEnabled &&
                       self.displayFormat == L3DDisplayFormat3D &&
-                      !self.isCalibrating &&
-                      !_eyeIdlePaused.load(std::memory_order_acquire));
+                      !self.isCalibrating);
     dispatch_async(self.eyeTrackQueue, ^{
         if (shouldRun) {
             AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];

@@ -16,4 +16,7 @@ void L3DInstallMetalHooks(void);
 // Drains MetalHook's background 3D render queue before launching calibration.
 void L3DDrainMetalHookQueue(void (^completion)(void));
 
+// Returns YES if any hooked Metal CAMetalLayer is currently visible on screen.
+BOOL L3DHasVisibleMetalSurface(void);
+
 NS_ASSUME_NONNULL_END

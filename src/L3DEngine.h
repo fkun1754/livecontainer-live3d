@@ -54,13 +54,13 @@ void L3DRefreshCachedScreenOrientation(void);
 @property (nonatomic, assign) BOOL showEyeDistance;
 @property (nonatomic, assign) BOOL showEyeDistanceAlert;
 @property (nonatomic, assign) BOOL plusModeEnabled;
+@property (nonatomic, assign) float aiDepthStrength;     // AI 2D->3D 深度强度调节 (0.5 ~ 5.0)
 
 // When YES, normal app video/game hooks pause S3dapi rendering so calibration has exclusive access
 @property (nonatomic, assign) BOOL isCalibrating;
-// When YES, 3D synthesis is briefly paused while window size / rotation / UI geometry settles
-@property (nonatomic, readonly) BOOL isTransitionPaused;
 
 @property (nonatomic, readonly) BOOL isActive;
+@property (nonatomic, readonly) BOOL hasSynthesizableSurface;
 @property (nonatomic, readonly) BOOL isS3DReady;
 @property (nonatomic, readonly) BOOL isCalibrated;
 @property (nonatomic, readonly) int initReturnCode;
@@ -80,15 +80,17 @@ void L3DRefreshCachedScreenOrientation(void);
 - (void)reloadAfterCalibrationSync;
 - (nullable NSString *)readUUIDFromLocalConfig;
 
-// Pause 3D synthesis during resize / rotation / layout transitions and auto-resume once settled
-- (void)pauseSynthesisTemporarilyForReason:(NSString *)reason resumeDelay:(NSTimeInterval)delay;
+// Called by Video/Metal/PtCore hooks whenever a synthesizable video or 3D surface is active
+- (void)noteSynthesizableSurfaceActivity;
+
+// Attempts to enable 3D synthesis; returns NO if no synthesizable UI surface is currently detected
+- (BOOL)tryEnable3DSynthesis;
 
 // Safely turns OFF 3D synthesis, stops eye tracking, hides overlays, and drains all render/decode queues
 // before launching Auto/Manual calibration (prevents crashes when opening calibration while 3D is active).
 - (void)stopSynthesisAndDrainWithCompletion:(void (^)(void))completion;
 
-// Preserves host app's idleTimerDisabled rule across calibration screens
-- (void)notifyUserInteractionIfIdlePaused;
+// Preserves host app's idleTimerDisabled rule across 3D synthesis & calibration screens
 - (void)updateEyeTrackingState;
 void L3DSetCalibrationIdleTimerOverride(BOOL active, BOOL * _Nullable outSavedHostState);
 

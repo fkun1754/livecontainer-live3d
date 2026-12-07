@@ -575,18 +575,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     BOOL visible = (!ownerLayer.hidden && ownerLayer.superlayer != nil &&
                     newBounds.size.width >= 80 && newBounds.size.height >= 80);
 
-    // Freeze fix: if an active video layer's size changed significantly (window resize / rotation / UI change),
-    // immediately pause 3D synthesis (passthrough 2D) and auto-resume once geometry settles!
-    if (visible && [L3DEngine shared].isActive &&
-        cache.ownerBounds.size.width >= 80 && cache.ownerBounds.size.height >= 80 &&
-        (fabs(cache.ownerBounds.size.width - newBounds.size.width) > 6.0 ||
-         fabs(cache.ownerBounds.size.height - newBounds.size.height) > 6.0)) {
-        cache.ownerBounds = newBounds;
-        cache.lastSyncTime = CACurrentMediaTime();
-        [[L3DEngine shared] pauseSynthesisTemporarilyForReason:@"VideoBoundsChanged" resumeDelay:0.35];
-        return;
-    }
-
+    cache.ownerBounds = newBounds;
     cache.isVisible = visible;
     cache.lastSyncTime = CACurrentMediaTime();
 
@@ -879,12 +868,9 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
             }
         } else {
             self.displayLink.paused = YES;
-            // Only tear down VTDecompressionSession when 3D is truly OFF/calibrating (keep warm across brief 0.35s transitions!)
-            if (![L3DEngine shared].isTransitionPaused) {
-                dispatch_async(self.vtDecodeQueue, ^{
-                    [self teardownVTSessionLocked];
-                });
-            }
+            dispatch_async(self.vtDecodeQueue, ^{
+                [self teardownVTSessionLocked];
+            });
             [self hideAllOverlaysNow];
         }
     });
@@ -902,6 +888,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
         }
         AVPlayer *player = pl.player;
         if (!player || !player.currentItem) continue;
+        [[L3DEngine shared] noteSynthesizableSurfaceActivity];
 
         AVPlayerItemVideoOutput *output = [self attachOutputIfNeededForPlayer:player];
         if (!output) continue;
@@ -1013,6 +1000,7 @@ static void swizzled_enqueueSampleBuffer(AVSampleBufferDisplayLayer *self, SEL _
     tlsInSBDLEnqueue = YES;
     ((void (*)(id, SEL, CMSampleBufferRef))orig_enqueueSampleBuffer)(self, _cmd, sampleBuffer);
     tlsInSBDLEnqueue = NO;
+    [[L3DEngine shared] noteSynthesizableSurfaceActivity];
     L3DHandleSampleBufferForLayer(sampleBuffer, self, @"SampleBuffer");
 }
 
@@ -1031,7 +1019,9 @@ static IMP orig_rendererEnqueueSampleBuffer = NULL;
 static void swizzled_rendererEnqueueSampleBuffer(id self, SEL _cmd, CMSampleBufferRef sampleBuffer) {
     ((void (*)(id, SEL, CMSampleBufferRef))orig_rendererEnqueueSampleBuffer)(self, _cmd, sampleBuffer);
     if (tlsInSBDLEnqueue) return; // Prevent double-decoding when AVSampleBufferDisplayLayer forwards to renderer!
-    if (!sampleBuffer || ![L3DEngine shared].isActive) return;
+    if (!sampleBuffer) return;
+    [[L3DEngine shared] noteSynthesizableSurfaceActivity];
+    if (![L3DEngine shared].isActive) return;
 
     AVSampleBufferDisplayLayer *ownerLayer = objc_getAssociatedObject(self, kL3DRendererOwnerLayerKey);
     if (!ownerLayer) {
@@ -1217,6 +1207,9 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
 
 static IMP orig_presentRenderbuffer = NULL;
 static BOOL swizzled_presentRenderbuffer(EAGLContext *self, SEL _cmd, NSUInteger target) {
+    if (objc_getAssociatedObject(self, kL3DEAGLLayerKey) != nil) {
+        [[L3DEngine shared] noteSynthesizableSurfaceActivity];
+    }
     if ([L3DEngine shared].isActive) {
         L3DCaptureCurrentRenderbuffer(self);
     }
@@ -1225,6 +1218,9 @@ static BOOL swizzled_presentRenderbuffer(EAGLContext *self, SEL _cmd, NSUInteger
 
 static IMP orig_presentRenderbufferAtTime = NULL;
 static BOOL swizzled_presentRenderbufferAtTime(EAGLContext *self, SEL _cmd, NSUInteger target, CFTimeInterval time) {
+    if (objc_getAssociatedObject(self, kL3DEAGLLayerKey) != nil) {
+        [[L3DEngine shared] noteSynthesizableSurfaceActivity];
+    }
     if ([L3DEngine shared].isActive) {
         L3DCaptureCurrentRenderbuffer(self);
     }
@@ -1233,6 +1229,9 @@ static BOOL swizzled_presentRenderbufferAtTime(EAGLContext *self, SEL _cmd, NSUI
 
 static IMP orig_presentRenderbufferAfterMin = NULL;
 static BOOL swizzled_presentRenderbufferAfterMin(EAGLContext *self, SEL _cmd, NSUInteger target, CFTimeInterval dur) {
+    if (objc_getAssociatedObject(self, kL3DEAGLLayerKey) != nil) {
+        [[L3DEngine shared] noteSynthesizableSurfaceActivity];
+    }
     if ([L3DEngine shared].isActive) {
         L3DCaptureCurrentRenderbuffer(self);
     }
@@ -1251,6 +1250,65 @@ void L3DDrainVideoHookQueues(void (^completion)(void)) {
             if (completion) completion();
         });
     });
+}
+
+static BOOL L3DIsCALayerVisibleOnScreen(CALayer *lay) {
+    if (!lay || lay.bounds.size.width < 80 || lay.bounds.size.height < 80) return NO;
+    CALayer *cur = lay;
+    CALayer *root = nil;
+    while (cur) {
+        if (cur.hidden || cur.opacity <= 0.01f) return NO;
+        root = cur;
+        cur = cur.superlayer;
+    }
+    if (root && [root.delegate isKindOfClass:[UIWindow class]]) {
+        return !((UIWindow *)root.delegate).hidden;
+    }
+    return NO;
+}
+
+BOOL L3DHasVisibleVideoSurface(void) {
+    if (![NSThread isMainThread]) return NO;
+    L3DVideoHookManager *mgr = [L3DVideoHookManager shared];
+    for (AVPlayerLayer *pl in mgr.playerLayers.allObjects) {
+        if (L3DIsCALayerVisibleOnScreen(pl) && pl.player && pl.player.currentItem) {
+            return YES;
+        }
+    }
+    [mgr.layerTableLock lock];
+    NSArray<CAEAGLLayer *> *glLayers = mgr.trackedEAGLLayers.allObjects;
+    NSArray<CALayer *> *owners = mgr.allOverlayOwners.allObjects;
+    [mgr.layerTableLock unlock];
+    for (CAEAGLLayer *gl in glLayers) {
+        if (L3DIsCALayerVisibleOnScreen(gl)) return YES;
+    }
+    for (CALayer *own in owners) {
+        if (L3DIsCALayerVisibleOnScreen(own)) return YES;
+    }
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if (![s isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)s).windows) {
+                if (w.hidden) continue;
+                NSMutableArray<CALayer *> *stack = [NSMutableArray arrayWithObject:w.layer];
+                while (stack.count > 0) {
+                    CALayer *cur = stack.lastObject;
+                    [stack removeLastObject];
+                    if (cur.hidden || cur.opacity <= 0.01f) continue;
+                    if (([cur isKindOfClass:[AVPlayerLayer class]] ||
+                         [cur isKindOfClass:[AVSampleBufferDisplayLayer class]] ||
+                         [cur isKindOfClass:[CAEAGLLayer class]]) &&
+                        cur.bounds.size.width >= 80 && cur.bounds.size.height >= 80) {
+                        return YES;
+                    }
+                    if (cur.sublayers.count > 0) {
+                        [stack addObjectsFromArray:cur.sublayers];
+                    }
+                }
+            }
+        }
+    }
+    return NO;
 }
 
 BOOL L3DHasActivePlayingAVPlayer(void) {

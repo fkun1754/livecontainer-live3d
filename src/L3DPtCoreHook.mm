@@ -7,7 +7,6 @@
 #import <objc/runtime.h>
 
 static NSMutableDictionary<NSValue *, id<MTLTexture>> *gPtMediaTextures = nil;
-static NSMutableDictionary<NSValue *, NSValue *> *gPtLastDrawSizes = nil;
 static NSLock *gPtLock = nil;
 static BOOL gPtHooksInstalled = NO;
 
@@ -42,7 +41,6 @@ static void swizzled_ptCleanupRenderer(id self, SEL _cmd, void *renderer) {
         NSValue *key = [NSValue valueWithPointer:renderer];
         [gPtLock lock];
         [gPtMediaTextures removeObjectForKey:key];
-        [gPtLastDrawSizes removeObjectForKey:key];
         [gPtLock unlock];
     }
     if (orig_ptCleanupRenderer) {
@@ -103,6 +101,10 @@ static BOOL swizzled_ptDrawFrame(id self,
         L3DMarkOwnMetalLayer(drawable.layer);
     }
 
+    if (renderer && drawable) {
+        [[L3DEngine shared] noteSynthesizableSurfaceActivity];
+    }
+
     if (renderer && drawable && rpd && [L3DEngine shared].isActive) {
         id<MTLTexture> mediaTex = nil;
         NSValue *key = [NSValue valueWithPointer:renderer];
@@ -118,34 +120,6 @@ static BOOL swizzled_ptDrawFrame(id self,
             CGFloat viewH = (height >= 2.0f) ? (CGFloat)height : drawH;
             CGFloat refH = (screenHeight >= 2.0f) ? (CGFloat)screenHeight : drawH;
             CGFloat viewY = (height >= 2.0f) ? MAX(0.0, refH - ((CGFloat)bottom + viewH)) : 0.0;
-
-            // Freeze fix: if drawable or viewport size shifts (rotation/UI layout change),
-            // pause 3D synthesis briefly and let native PtCore draw 2D until settled.
-            CGRect curGeom = CGRectMake(drawW, drawH, viewW, viewH);
-            BOOL geomChanged = NO;
-            [gPtLock lock];
-            NSValue *prevGeomVal = gPtLastDrawSizes[key];
-            if (prevGeomVal) {
-                CGRect prevGeom = prevGeomVal.CGRectValue;
-                if (fabs(prevGeom.origin.x - drawW) > 8.0 ||
-                    fabs(prevGeom.origin.y - drawH) > 8.0 ||
-                    fabs(prevGeom.size.width - viewW) > 8.0 ||
-                    fabs(prevGeom.size.height - viewH) > 8.0) {
-                    geomChanged = YES;
-                }
-            }
-            gPtLastDrawSizes[key] = [NSValue valueWithCGRect:curGeom];
-            [gPtLock unlock];
-
-            if (geomChanged) {
-                [[L3DEngine shared] pauseSynthesisTemporarilyForReason:@"PtCoreSizeChanged" resumeDelay:0.30];
-                if (orig_ptDrawFrame) {
-                    return ((BOOL (*)(id, SEL, void *, float, float, float, float, float, float, void *, void *))orig_ptDrawFrame)(
-                        self, _cmd, renderer, left, bottom, width, height, screenWidth, screenHeight, rpdPtr, drawablePtr
-                    );
-                }
-                return NO;
-            }
 
             static int ptLogCnt = 0;
             if (ptLogCnt++ < 5) {
@@ -240,7 +214,6 @@ void L3DInstallPtCoreHooks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         gPtMediaTextures = [NSMutableDictionary dictionary];
-        gPtLastDrawSizes = [NSMutableDictionary dictionary];
         gPtLock = [[NSLock alloc] init];
         L3DTryInstallPtCoreHooksNow();
         // Retry once after app launch in case ptcore.framework is dynamically loaded later
