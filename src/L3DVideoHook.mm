@@ -42,13 +42,65 @@ static std::atomic<double> gLastVTRenderSubmitTime{0.0};
 static std::atomic<bool> gRequestMoonlightIDR{false};
 static std::atomic<double> gLastIDRRequestTime{0.0};
 
+@interface L3DWeakBox : NSObject
+@property (nonatomic, weak, nullable) id value;
++ (instancetype)boxWithValue:(nullable id)value;
+@end
+
+@implementation L3DWeakBox
++ (instancetype)boxWithValue:(nullable id)value {
+    L3DWeakBox *b = [[L3DWeakBox alloc] init];
+    b.value = value;
+    return b;
+}
+@end
+
+static BOOL L3DComputeLayerOnScreenInfo(CALayer *lay,
+                                        CGRect * _Nullable outRectInWin,
+                                        CGFloat * _Nullable outVisibleArea,
+                                        CALayer * _Nullable * _Nullable outRootLayer) {
+    if (!lay || lay.bounds.size.width < 80 || lay.bounds.size.height < 80) return NO;
+    CALayer *cur = lay;
+    CALayer *root = nil;
+    while (cur) {
+        if (cur.hidden || cur.opacity <= 0.01f) return NO;
+        root = cur;
+        cur = cur.superlayer;
+    }
+    if (!root || ![root.delegate isKindOfClass:[UIWindow class]]) return NO;
+    UIWindow *win = (UIWindow *)root.delegate;
+    if (win.hidden || win.alpha <= 0.01f) return NO;
+
+    CGRect rectInWin = [lay convertRect:lay.bounds toLayer:root];
+    CGRect visRect = CGRectIntersection(rectInWin, root.bounds);
+    if (CGRectIsNull(visRect) || CGRectIsEmpty(visRect)) return NO;
+
+    CGFloat visArea = visRect.size.width * visRect.size.height;
+    CGFloat fullArea = MAX(1.0, rectInWin.size.width * rectInWin.size.height);
+    if (outRectInWin) *outRectInWin = rectInWin;
+    if (outVisibleArea) *outVisibleArea = visArea;
+    if (outRootLayer) *outRootLayer = root;
+
+    return (visRect.size.width >= 60.0 &&
+            visRect.size.height >= 60.0 &&
+            visArea >= 6400.0 &&
+            (visArea / fullArea) >= 0.30);
+}
+
 @interface L3DOverlayGeometryCache : NSObject
 @property (nonatomic, assign) CGRect ownerBounds;
+@property (nonatomic, assign) CGRect rectInWindow;
 @property (nonatomic, assign) CGRect rectPx;
 @property (nonatomic, assign) CGSize targetDrawableSize;
+@property (nonatomic, assign) CGFloat onScreenArea;
 @property (nonatomic, assign) BOOL isLandscape;
 @property (nonatomic, assign) BOOL isVisible;
+@property (nonatomic, assign) BOOL isOnScreen;
 @property (nonatomic, assign) CFTimeInterval lastSyncTime;
+@property (nonatomic, assign) CFTimeInterval lastRenderedTime;
+@property (nonatomic, assign) CFTimeInterval lastPresentTime;
+@property (nonatomic, assign) NSUInteger lastInputWidth;
+@property (nonatomic, assign) NSUInteger lastInputHeight;
 @end
 
 @implementation L3DOverlayGeometryCache
@@ -58,6 +110,9 @@ static std::atomic<double> gLastIDRRequestTime{0.0};
 @property (nonatomic, strong) NSHashTable<AVPlayerLayer *> *playerLayers;
 @property (nonatomic, strong) NSHashTable<CALayer *> *allOverlayOwners;
 @property (nonatomic, strong) NSHashTable<CAEAGLLayer *> *trackedEAGLLayers;
+@property (nonatomic, weak, nullable) CAEAGLLayer *primaryGLLayer;
+@property (nonatomic, strong, nullable) NSTimer *overlayMaintenanceTimer;
+@property (nonatomic, assign) CFTimeInterval lastMaintScanTime;
 @property (nonatomic, strong) NSLock *layerTableLock;
 @property (nonatomic, strong) dispatch_queue_t renderQueue;
 @property (nonatomic, strong) dispatch_queue_t vtDecodeQueue;
@@ -93,6 +148,7 @@ static std::atomic<double> gLastIDRRequestTime{0.0};
 - (void)submitGLTexture:(id<MTLTexture>)tex ontoOwnerLayer:(CALayer *)ownerLayer;
 - (nullable id<MTLTexture>)reusableTextureForOwner:(CALayer *)owner width:(NSUInteger)w height:(NSUInteger)h format:(MTLPixelFormat)fmt;
 - (void)scanAllWindowsForVideoLayers;
+- (void)maintainActiveOverlays;
 - (void)refreshActiveState;
 @end
 
@@ -150,12 +206,12 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
         }
     }
 
+    // Never block vtDecodeQueue: drop ONLY the 3D render if previous frame is still rendering!
     if (gVTRenderInFlight.load(std::memory_order_acquire) &&
-        (nowT - gVTRenderStart.load(std::memory_order_relaxed)) > 1.5) {
+        (nowT - gVTRenderStart.load(std::memory_order_relaxed)) > 0.6) {
         gVTRenderInFlight.store(false, std::memory_order_release);
     }
 
-    // Never block vtDecodeQueue: drop ONLY the 3D render if previous frame is still rendering!
     bool expected = false;
     if (!gVTRenderInFlight.compare_exchange_strong(expected, true)) {
         return;
@@ -170,7 +226,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     L3DOverlayGeometryCache *cache = objc_getAssociatedObject(ownerLayer, kL3DGeometryCacheKey);
     CFTimeInterval now = CACurrentMediaTime();
 
-    if (!overlay || !cache || !cache.isVisible || (now - cache.lastSyncTime) > 1.0) {
+    if (!overlay || overlay.hidden || !cache || !cache.isVisible || !cache.isOnScreen || (now - cache.lastSyncTime) > 0.35) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [mgr syncOverlayFrameForLayer:ownerLayer createIfNeeded:YES];
             CAMetalLayer *ov = objc_getAssociatedObject(ownerLayer, kL3DVideoOverlayKey);
@@ -392,37 +448,64 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
 - (nullable CAEAGLLayer *)bestVisibleEAGLLayerMatchingWidth:(int)w height:(int)h preferred:(nullable CAEAGLLayer *)preferred {
     CGFloat scale = self.cachedNativeScale;
 
-    auto isLayerVisible = ^BOOL(CAEAGLLayer *lay) {
+    auto isLayerAttached = ^BOOL(CAEAGLLayer *lay) {
         if (!lay || lay.hidden || !lay.superlayer) return NO;
         CGRect b = lay.bounds;
         return (b.size.width >= 80 && b.size.height >= 80);
     };
 
     auto layerMatchesSize = ^BOOL(CAEAGLLayer *lay) {
-        if (!isLayerVisible(lay)) return NO;
+        if (!isLayerAttached(lay)) return NO;
         CGRect b = lay.bounds;
         CGFloat lScale = lay.contentsScale > 0.5 ? lay.contentsScale : scale;
         int ew = (int)round(b.size.width * lScale);
         int eh = (int)round(b.size.height * lScale);
-        return (abs(ew - w) <= 48 && abs(eh - h) <= 48);
+        return (abs(ew - w) <= 64 && abs(eh - h) <= 64);
     };
 
-    if (preferred && layerMatchesSize(preferred)) {
-        return preferred;
-    }
-
+    CAEAGLLayer *primary = nil;
     NSArray<CAEAGLLayer *> *snapshot = nil;
     [self.layerTableLock lock];
+    primary = self.primaryGLLayer;
     snapshot = self.trackedEAGLLayers.allObjects;
     [self.layerTableLock unlock];
+
+    // CRITICAL ANTI-FREEZE RULE FOR SHORT-VIDEO FEEDS (e.g. lilite 刷视频模式 / orientation switch):
+    // When multiple CAEAGLLayers exist simultaneously (current video + off-screen preloaded cell),
+    // ONLY capture frames belonging to the single on-screen primaryGLLayer! Capturing secondary/off-screen
+    // CAEAGLLayers causes SetTextureMixParam thrashing AND 1.0s CAMetalLayer.nextDrawable stalls!
+    if (primary && isLayerAttached(primary)) {
+        if (preferred != nil && preferred != primary) {
+            return nil; // Ignore background/off-screen preloader EAGLContext completely!
+        }
+        if (preferred == primary || layerMatchesSize(primary) || snapshot.count <= 1) {
+            return primary;
+        }
+        // Size mismatch on shared context without preferred binding -> ignore off-screen cell frame
+        return nil;
+    }
+
+    // Primary not chosen yet: prefer an on-screen layer matching size, and schedule main-thread primary election
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self maintainActiveOverlays];
+    });
+
+    if (preferred && layerMatchesSize(preferred)) {
+        L3DOverlayGeometryCache *pc = objc_getAssociatedObject(preferred, kL3DGeometryCacheKey);
+        if (!pc || pc.isOnScreen || pc.lastSyncTime == 0.0) {
+            return preferred;
+        }
+    }
 
     CAEAGLLayer *bestExact = nil;
     CGFloat bestExactArea = 0;
     CAEAGLLayer *bestFallback = nil;
     CGFloat bestFallbackArea = 0;
     for (CAEAGLLayer *lay in snapshot) {
-        if (!isLayerVisible(lay)) continue;
-        CGFloat area = lay.bounds.size.width * lay.bounds.size.height;
+        if (!isLayerAttached(lay)) continue;
+        L3DOverlayGeometryCache *c = objc_getAssociatedObject(lay, kL3DGeometryCacheKey);
+        if (c && c.lastSyncTime > 0.0 && !c.isOnScreen) continue;
+        CGFloat area = (c && c.onScreenArea > 0.0) ? c.onScreenArea : (lay.bounds.size.width * lay.bounds.size.height);
         if (layerMatchesSize(lay)) {
             if (area > bestExactArea) {
                 bestExactArea = area;
@@ -435,8 +518,12 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
         }
     }
     if (bestExact) return bestExact;
-    // CRITICAL RESIZE/ROTATION FIX: never drop frames (causing frozen overlay!) when bounds are mid-animation!
-    if (preferred && isLayerVisible(preferred)) return preferred;
+    if (preferred && isLayerAttached(preferred)) {
+        L3DOverlayGeometryCache *pc = objc_getAssociatedObject(preferred, kL3DGeometryCacheKey);
+        if (!pc || pc.isOnScreen || pc.lastSyncTime == 0.0) {
+            return preferred;
+        }
+    }
     return bestFallback;
 }
 
@@ -471,7 +558,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
             AVSampleBufferDisplayLayer *sbdl = (AVSampleBufferDisplayLayer *)layer;
             id renderer = sbdl.sampleBufferRenderer;
             if (renderer) {
-                objc_setAssociatedObject(renderer, kL3DRendererOwnerLayerKey, sbdl, OBJC_ASSOCIATION_ASSIGN);
+                objc_setAssociatedObject(renderer, kL3DRendererOwnerLayerKey, [L3DWeakBox boxWithValue:sbdl], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
         }
     }
@@ -572,10 +659,29 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
 
     L3DOverlayGeometryCache *cache = [self geometryCacheForOwner:ownerLayer];
     CGRect newBounds = ownerLayer.bounds;
-    BOOL visible = (!ownerLayer.hidden && ownerLayer.superlayer != nil &&
-                    newBounds.size.width >= 80 && newBounds.size.height >= 80);
+    CGRect rectInWin = CGRectZero;
+    CGFloat visArea = 0.0;
+    CALayer *rootLayer = nil;
+    BOOL onScreen = L3DComputeLayerOnScreenInfo(ownerLayer, &rectInWin, &visArea, &rootLayer);
 
+    // For OpenGL layers, enforce single active primaryGLLayer so off-screen/secondary feed cells NEVER show overlays
+    BOOL allowedGL = YES;
+    if ([ownerLayer isKindOfClass:[CAEAGLLayer class]]) {
+        [self.layerTableLock lock];
+        CAEAGLLayer *primary = self.primaryGLLayer;
+        if (!primary && onScreen) {
+            self.primaryGLLayer = (CAEAGLLayer *)ownerLayer;
+            primary = (CAEAGLLayer *)ownerLayer;
+        }
+        allowedGL = (primary == ownerLayer);
+        [self.layerTableLock unlock];
+    }
+
+    BOOL visible = (onScreen && allowedGL);
     cache.ownerBounds = newBounds;
+    cache.rectInWindow = rectInWin;
+    cache.onScreenArea = visArea;
+    cache.isOnScreen = onScreen;
     cache.isVisible = visible;
     cache.lastSyncTime = CACurrentMediaTime();
 
@@ -619,10 +725,13 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
         [CATransaction commit];
     }
 
-    CALayer *rootLayer = overlay;
-    while (rootLayer.superlayer) rootLayer = rootLayer.superlayer;
+    if (!rootLayer) {
+        rootLayer = overlay;
+        while (rootLayer.superlayer) rootLayer = rootLayer.superlayer;
+    }
     CGRect rectInRoot = [overlay convertRect:overlay.bounds toLayer:rootLayer];
     cache.ownerBounds = ownerLayer.bounds;
+    cache.rectInWindow = rectInWin;
     cache.targetDrawableSize = targetDrawableSize;
     cache.rectPx = CGRectMake(rectInRoot.origin.x * scale,
                               rectInRoot.origin.y * scale,
@@ -651,11 +760,12 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     return tex;
 }
 
-// Runs OFF main thread on self.renderQueue so TFLite 2D->3D AI & Metal never freeze UI!
+// Runs OFF main thread on self.renderQueue so AI 2D->3D & Metal never freeze UI!
 - (void)renderInputTextureOnRenderQueue:(id<MTLTexture>)inputTex
                                 overlay:(CAMetalLayer *)overlay
                                  rectPx:(CGRect)rectPx
                             isLandscape:(BOOL)isLandscape
+                             ownerLayer:(nullable CALayer *)ownerLayer
                                 backend:(NSString *)backend {
     if (!inputTex || !overlay || overlay.hidden || !overlay.superlayer || ![L3DEngine shared].isActive) return;
 
@@ -677,14 +787,20 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
         rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
         rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
 
-        [[L3DEngine shared] renderTexture:inputTex
-                               toDrawable:drawable
-                     renderPassDescriptor:rpd
-                               viewRectPx:rectPx
-                              isLandscape:isLandscape
-                           overrideSource:[L3DEngine shared].sourceFormat
-                             forCalibMode:NO
-                                  backend:backend];
+        BOOL ok = [[L3DEngine shared] renderTexture:inputTex
+                                         toDrawable:drawable
+                               renderPassDescriptor:rpd
+                                         viewRectPx:rectPx
+                                        isLandscape:isLandscape
+                                     overrideSource:[L3DEngine shared].sourceFormat
+                                       forCalibMode:NO
+                                            backend:backend];
+        if (ok && ownerLayer) {
+            L3DOverlayGeometryCache *cache = objc_getAssociatedObject(ownerLayer, kL3DGeometryCacheKey);
+            if (cache) {
+                cache.lastRenderedTime = CACurrentMediaTime();
+            }
+        }
     }
 }
 
@@ -742,6 +858,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
                                       overlay:overlay
                                        rectPx:rectPx
                                   isLandscape:isLandscape
+                                   ownerLayer:ownerLayer
                                       backend:backend];
     }
 
@@ -763,20 +880,23 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     CAMetalLayer *overlay = [self overlayLayerForOwner:ownerLayer createIfNeeded:NO];
     L3DOverlayGeometryCache *cache = [self geometryCacheForOwner:ownerLayer];
     CFTimeInterval now = CACurrentMediaTime();
+    BOOL dimChanged = (cache.lastInputWidth != tex.width || cache.lastInputHeight != tex.height);
+    cache.lastInputWidth = tex.width;
+    cache.lastInputHeight = tex.height;
 
-    if (!overlay || !cache.isVisible || (now - cache.lastSyncTime) > 1.0) {
+    if (!overlay || overlay.hidden || !cache.isVisible || !cache.isOnScreen || dimChanged || (now - cache.lastSyncTime) > 0.30) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [self syncOverlayFrameForLayer:ownerLayer createIfNeeded:YES];
             CAMetalLayer *ov = [self overlayLayerForOwner:ownerLayer createIfNeeded:NO];
             L3DOverlayGeometryCache *c = [self geometryCacheForOwner:ownerLayer];
-            if (!ov || !c.isVisible || ![L3DEngine shared].isActive) {
+            if (!ov || ov.hidden || !c.isVisible || !c.isOnScreen || ![L3DEngine shared].isActive) {
                 gGLInFlight.store(false);
                 return;
             }
             CGRect rPx = c.rectPx;
             BOOL isLand = c.isLandscape;
             dispatch_async(self.renderQueue, ^{
-                [self renderInputTextureOnRenderQueue:tex overlay:ov rectPx:rPx isLandscape:isLand backend:@"OpenGL"];
+                [self renderInputTextureOnRenderQueue:tex overlay:ov rectPx:rPx isLandscape:isLand ownerLayer:ownerLayer backend:@"OpenGL"];
                 gGLInFlight.store(false);
             });
         });
@@ -786,7 +906,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     CGRect rPx = cache.rectPx;
     BOOL isLand = cache.isLandscape;
     dispatch_async(self.renderQueue, ^{
-        [self renderInputTextureOnRenderQueue:tex overlay:overlay rectPx:rPx isLandscape:isLand backend:@"OpenGL"];
+        [self renderInputTextureOnRenderQueue:tex overlay:overlay rectPx:rPx isLandscape:isLand ownerLayer:ownerLayer backend:@"OpenGL"];
         gGLInFlight.store(false);
     });
 }
@@ -846,11 +966,143 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     [CATransaction commit];
 }
 
+- (void)maintainActiveOverlays {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self maintainActiveOverlays];
+        });
+        return;
+    }
+    if (![L3DEngine shared].isActive) {
+        [self.overlayMaintenanceTimer invalidate];
+        self.overlayMaintenanceTimer = nil;
+        return;
+    }
+
+    CFTimeInterval now = CACurrentMediaTime();
+    L3DRefreshCachedScreenOrientation();
+
+    NSArray<CAEAGLLayer *> *glSnapshot = nil;
+    NSArray<CALayer *> *ownersSnapshot = nil;
+    [self.layerTableLock lock];
+    glSnapshot = self.trackedEAGLLayers.allObjects;
+    ownersSnapshot = self.allOverlayOwners.allObjects;
+    [self.layerTableLock unlock];
+
+    // 1. Elect the single largest actively-presenting on-screen CAEAGLLayer
+    // (beats paused background players underneath modal fullscreen VCs AND ignores off-screen preloaded feed cells!)
+    auto pickBestGL = ^CAEAGLLayer *(NSArray<CAEAGLLayer *> *layers, CGFloat *outArea) {
+        CAEAGLLayer *best = nil;
+        BOOL bestActive = NO;
+        CGFloat bestA = 0.0;
+        for (CAEAGLLayer *lay in layers) {
+            CGFloat visArea = 0.0;
+            if (!L3DComputeLayerOnScreenInfo(lay, NULL, &visArea, NULL)) continue;
+            L3DOverlayGeometryCache *c = objc_getAssociatedObject(lay, kL3DGeometryCacheKey);
+            BOOL recActive = (c && c.lastPresentTime > 0.0 && (now - c.lastPresentTime) <= 1.0);
+            if (!best ||
+                (recActive && !bestActive) ||
+                (recActive == bestActive && visArea > bestA)) {
+                best = lay;
+                bestActive = recActive;
+                bestA = visArea;
+            }
+        }
+        if (outArea) *outArea = bestA;
+        return best;
+    };
+
+    CGFloat bestArea = 0.0;
+    CAEAGLLayer *bestGL = pickBestGL(glSnapshot, &bestArea);
+
+    // If no on-screen CAEAGLLayer is tracked yet, periodically re-scan windows (catches new SwiftUI/feed cells!)
+    if (!bestGL && (now - self.lastMaintScanTime) >= 1.2) {
+        self.lastMaintScanTime = now;
+        [self scanAllWindowsForVideoLayers];
+        [self.layerTableLock lock];
+        glSnapshot = self.trackedEAGLLayers.allObjects;
+        ownersSnapshot = self.allOverlayOwners.allObjects;
+        [self.layerTableLock unlock];
+        bestGL = pickBestGL(glSnapshot, &bestArea);
+    }
+
+    [self.layerTableLock lock];
+    CAEAGLLayer *prevPrimary = self.primaryGLLayer;
+    self.primaryGLLayer = bestGL;
+    [self.layerTableLock unlock];
+
+    if (bestGL && bestGL != prevPrimary) {
+        L3DDiagLog(@"Primary CAEAGLLayer switched -> %p (%.0fx%.0f, visArea=%.0f)",
+                   bestGL, bestGL.bounds.size.width, bestGL.bounds.size.height, bestArea);
+    }
+
+    // 2. Hide all off-screen, non-primary, or stale overlays so a frozen Metal drawable can NEVER cover live video!
+    for (CALayer *owner in ownersSnapshot) {
+        CAMetalLayer *ov = [self overlayLayerForOwner:owner createIfNeeded:NO];
+        if (!ov) continue;
+        L3DOverlayGeometryCache *cache = [self geometryCacheForOwner:owner];
+        CGRect rInWin = CGRectZero;
+        CGFloat visArea = 0.0;
+        CALayer *rootLay = nil;
+        BOOL onScreen = L3DComputeLayerOnScreenInfo(owner, &rInWin, &visArea, &rootLay);
+        cache.isOnScreen = onScreen;
+        cache.onScreenArea = visArea;
+
+        BOOL shouldHide = !onScreen;
+        if (!shouldHide && [owner isKindOfClass:[CAEAGLLayer class]]) {
+            if (owner != bestGL) {
+                shouldHide = YES;
+            } else if (!ov.hidden && cache.lastRenderedTime > 0.0 && (now - cache.lastRenderedTime) > 0.90) {
+                // Stale-overlay watchdog: if this GL layer stopped presenting frames (cell recycled/paused/rotated),
+                // hide the Metal overlay immediately so the screen NEVER freezes on an old 3D frame!
+                shouldHide = YES;
+            }
+        } else if (!shouldHide && [owner isKindOfClass:[AVSampleBufferDisplayLayer class]]) {
+            if (!ov.hidden && cache.lastRenderedTime > 0.0 && (now - cache.lastRenderedTime) > 1.50) {
+                shouldHide = YES;
+            }
+        }
+
+        if (shouldHide) {
+            cache.isVisible = NO;
+            if (!ov.hidden) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                ov.hidden = YES;
+                [CATransaction commit];
+            }
+            continue;
+        }
+
+        // 3. Re-sync geometry immediately if the active on-screen layer moved (UIScrollView scroll) or rotated!
+        if (!ov.hidden && rootLay) {
+            BOOL curLand = L3DCurrentScreenIsLandscape(rootLay.bounds.size.width, rootLay.bounds.size.height);
+            BOOL geomChanged = (fabs(rInWin.origin.x - cache.rectInWindow.origin.x) > 1.5 ||
+                                fabs(rInWin.origin.y - cache.rectInWindow.origin.y) > 1.5 ||
+                                fabs(owner.bounds.size.width - cache.ownerBounds.size.width) > 1.5 ||
+                                fabs(owner.bounds.size.height - cache.ownerBounds.size.height) > 1.5 ||
+                                cache.isLandscape != curLand);
+            if (geomChanged) {
+                [self syncOverlayFrameForLayer:owner createIfNeeded:NO];
+            }
+        }
+    }
+}
+
 - (void)refreshActiveState {
     dispatch_async(dispatch_get_main_queue(), ^{
         BOOL active = [L3DEngine shared].isActive;
         if (active) {
             [self scanAllWindowsForVideoLayers];
+            [self maintainActiveOverlays];
+            if (!self.overlayMaintenanceTimer) {
+                self.overlayMaintenanceTimer = [NSTimer timerWithTimeInterval:0.35
+                                                                       target:self
+                                                                     selector:@selector(maintainActiveOverlays)
+                                                                     userInfo:nil
+                                                                      repeats:YES];
+                [[NSRunLoop mainRunLoop] addTimer:self.overlayMaintenanceTimer forMode:NSRunLoopCommonModes];
+            }
             // Trigger one-shot IDR refresh if Moonlight is already streaming so 3D locks in ~15ms!
             L3DRequestOneShotIDRIfNeeded();
             // Thermal optimization: only run CADisplayLink when AVPlayerLayer(s) actually exist!
@@ -867,6 +1119,11 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
                 self.displayLink.paused = YES;
             }
         } else {
+            [self.overlayMaintenanceTimer invalidate];
+            self.overlayMaintenanceTimer = nil;
+            [self.layerTableLock lock];
+            self.primaryGLLayer = nil;
+            [self.layerTableLock unlock];
             self.displayLink.paused = YES;
             dispatch_async(self.vtDecodeQueue, ^{
                 [self teardownVTSessionLocked];
@@ -881,9 +1138,14 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
 
     CFTimeInterval nextVSync = link.timestamp + link.duration;
     for (AVPlayerLayer *pl in self.playerLayers.allObjects) {
-        if (pl.hidden || !pl.superlayer || pl.bounds.size.width < 80 || pl.bounds.size.height < 80) {
+        if (!L3DComputeLayerOnScreenInfo(pl, NULL, NULL, NULL)) {
             CAMetalLayer *ov = [self overlayLayerForOwner:pl createIfNeeded:NO];
-            ov.hidden = YES;
+            if (ov && !ov.hidden) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                ov.hidden = YES;
+                [CATransaction commit];
+            }
             continue;
         }
         AVPlayer *player = pl.player;
@@ -925,11 +1187,13 @@ static void swizzled_caLayerLayoutSublayers(CALayer *self, SEL _cmd) {
             [[L3DVideoHookManager shared] registerEAGLLayer:(CAEAGLLayer *)self];
         }
         if ([L3DEngine shared].isActive) {
+            [[L3DVideoHookManager shared] maintainActiveOverlays];
             [[L3DVideoHookManager shared] syncOverlayFrameForLayer:self createIfNeeded:NO];
         }
     } else if ([self isKindOfClass:[AVPlayerLayer class]] ||
                [self isKindOfClass:[AVSampleBufferDisplayLayer class]]) {
         if ([L3DEngine shared].isActive) {
+            [[L3DVideoHookManager shared] maintainActiveOverlays];
             [[L3DVideoHookManager shared] syncOverlayFrameForLayer:self createIfNeeded:NO];
         }
     }
@@ -1010,7 +1274,7 @@ static IMP orig_sampleBufferRenderer = NULL;
 static id swizzled_sampleBufferRenderer(AVSampleBufferDisplayLayer *self, SEL _cmd) {
     id renderer = ((id (*)(id, SEL))orig_sampleBufferRenderer)(self, _cmd);
     if (renderer) {
-        objc_setAssociatedObject(renderer, kL3DRendererOwnerLayerKey, self, OBJC_ASSOCIATION_ASSIGN);
+        objc_setAssociatedObject(renderer, kL3DRendererOwnerLayerKey, [L3DWeakBox boxWithValue:self], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     return renderer;
 }
@@ -1023,7 +1287,8 @@ static void swizzled_rendererEnqueueSampleBuffer(id self, SEL _cmd, CMSampleBuff
     [[L3DEngine shared] noteSynthesizableSurfaceActivity];
     if (![L3DEngine shared].isActive) return;
 
-    AVSampleBufferDisplayLayer *ownerLayer = objc_getAssociatedObject(self, kL3DRendererOwnerLayerKey);
+    L3DWeakBox *box = objc_getAssociatedObject(self, kL3DRendererOwnerLayerKey);
+    AVSampleBufferDisplayLayer *ownerLayer = [box isKindOfClass:[L3DWeakBox class]] ? (AVSampleBufferDisplayLayer *)box.value : nil;
     if (!ownerLayer) {
         [[L3DVideoHookManager shared] scanAllWindowsForVideoLayers];
         return;
@@ -1038,7 +1303,7 @@ static BOOL swizzled_renderbufferStorage(EAGLContext *self, SEL _cmd, NSUInteger
     BOOL ok = ((BOOL (*)(id, SEL, NSUInteger, id<EAGLDrawable>))orig_renderbufferStorage)(self, _cmd, target, drawable);
     if (ok && [(id)drawable isKindOfClass:[CAEAGLLayer class]]) {
         CAEAGLLayer *glLayer = (CAEAGLLayer *)drawable;
-        objc_setAssociatedObject(self, kL3DEAGLLayerKey, glLayer, OBJC_ASSOCIATION_ASSIGN);
+        objc_setAssociatedObject(self, kL3DEAGLLayerKey, [L3DWeakBox boxWithValue:glLayer], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [[L3DVideoHookManager shared] registerEAGLLayer:glLayer];
     }
     return ok;
@@ -1053,7 +1318,7 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
     if ((now - prev) < (1.0 / 33.0)) return;
 
     if (gGLInFlight.load(std::memory_order_acquire) &&
-        (now - gGLInFlightStart.load(std::memory_order_relaxed)) > 1.5) {
+        (now - gGLInFlightStart.load(std::memory_order_relaxed)) > 0.5) {
         gGLInFlight.store(false, std::memory_order_release);
     }
 
@@ -1071,7 +1336,10 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
         return;
     }
 
-    CAEAGLLayer *preferred = objc_getAssociatedObject(ctx, kL3DEAGLLayerKey);
+    [[L3DEngine shared] noteSynthesizableSurfaceActivity];
+
+    L3DWeakBox *prefBox = objc_getAssociatedObject(ctx, kL3DEAGLLayerKey);
+    CAEAGLLayer *preferred = [prefBox isKindOfClass:[L3DWeakBox class]] ? (CAEAGLLayer *)prefBox.value : nil;
     CAEAGLLayer *glLayer = [[L3DVideoHookManager shared] bestVisibleEAGLLayerMatchingWidth:w height:h preferred:preferred];
     if (!glLayer) {
         gGLInFlight.store(false);
@@ -1205,11 +1473,19 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
     }
 }
 
+static void L3DNoteGLContextPresented(EAGLContext *ctx) {
+    L3DWeakBox *box = objc_getAssociatedObject(ctx, kL3DEAGLLayerKey);
+    CAEAGLLayer *glLayer = [box isKindOfClass:[L3DWeakBox class]] ? (CAEAGLLayer *)box.value : nil;
+    if (glLayer) {
+        [[L3DEngine shared] noteSynthesizableSurfaceActivity];
+        L3DOverlayGeometryCache *cache = [[L3DVideoHookManager shared] geometryCacheForOwner:glLayer];
+        cache.lastPresentTime = CACurrentMediaTime();
+    }
+}
+
 static IMP orig_presentRenderbuffer = NULL;
 static BOOL swizzled_presentRenderbuffer(EAGLContext *self, SEL _cmd, NSUInteger target) {
-    if (objc_getAssociatedObject(self, kL3DEAGLLayerKey) != nil) {
-        [[L3DEngine shared] noteSynthesizableSurfaceActivity];
-    }
+    L3DNoteGLContextPresented(self);
     if ([L3DEngine shared].isActive) {
         L3DCaptureCurrentRenderbuffer(self);
     }
@@ -1218,9 +1494,7 @@ static BOOL swizzled_presentRenderbuffer(EAGLContext *self, SEL _cmd, NSUInteger
 
 static IMP orig_presentRenderbufferAtTime = NULL;
 static BOOL swizzled_presentRenderbufferAtTime(EAGLContext *self, SEL _cmd, NSUInteger target, CFTimeInterval time) {
-    if (objc_getAssociatedObject(self, kL3DEAGLLayerKey) != nil) {
-        [[L3DEngine shared] noteSynthesizableSurfaceActivity];
-    }
+    L3DNoteGLContextPresented(self);
     if ([L3DEngine shared].isActive) {
         L3DCaptureCurrentRenderbuffer(self);
     }
@@ -1229,9 +1503,7 @@ static BOOL swizzled_presentRenderbufferAtTime(EAGLContext *self, SEL _cmd, NSUI
 
 static IMP orig_presentRenderbufferAfterMin = NULL;
 static BOOL swizzled_presentRenderbufferAfterMin(EAGLContext *self, SEL _cmd, NSUInteger target, CFTimeInterval dur) {
-    if (objc_getAssociatedObject(self, kL3DEAGLLayerKey) != nil) {
-        [[L3DEngine shared] noteSynthesizableSurfaceActivity];
-    }
+    L3DNoteGLContextPresented(self);
     if ([L3DEngine shared].isActive) {
         L3DCaptureCurrentRenderbuffer(self);
     }
@@ -1253,18 +1525,7 @@ void L3DDrainVideoHookQueues(void (^completion)(void)) {
 }
 
 static BOOL L3DIsCALayerVisibleOnScreen(CALayer *lay) {
-    if (!lay || lay.bounds.size.width < 80 || lay.bounds.size.height < 80) return NO;
-    CALayer *cur = lay;
-    CALayer *root = nil;
-    while (cur) {
-        if (cur.hidden || cur.opacity <= 0.01f) return NO;
-        root = cur;
-        cur = cur.superlayer;
-    }
-    if (root && [root.delegate isKindOfClass:[UIWindow class]]) {
-        return !((UIWindow *)root.delegate).hidden;
-    }
-    return NO;
+    return L3DComputeLayerOnScreenInfo(lay, NULL, NULL, NULL);
 }
 
 BOOL L3DHasVisibleVideoSurface(void) {

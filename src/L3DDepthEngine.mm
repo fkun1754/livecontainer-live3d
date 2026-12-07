@@ -159,10 +159,9 @@ kernel void l3d_dibr_sbs(
 
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
 
-    // Eye direction for inverse warp (Depth Anything V2 output: near foreground has larger depth):
-    // Near object projects right in Left eye -> inverse lookup samples left (-shift)
-    // Near object projects left in Right eye -> inverse lookup samples right (+shift)
-    float eyeDir = (isRightEye ? 1.0f : -1.0f) * p.swapSign;
+    // Eye direction for S3dapi lenticular weaver (matches S3dapi flipX=1 convention so SwapEyes=OFF is natural):
+    // Depth Anything V2 output: near foreground has larger depth; default eyeDir (-1 right / +1 left)
+    float eyeDir = (isRightEye ? -1.0f : 1.0f) * p.swapSign;
 
     // 4-step iterative foreground-aware inverse warp with high-convergence crosstalk suppression:
     // Mild 3-tap depth smoothing softens sharp depth cliffs that cause lenticular ghosting.

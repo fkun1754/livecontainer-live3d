@@ -2,6 +2,7 @@
 #import "L3DEngine.h"
 #import "L3DCalibrationVC.h"
 #import "L3DConnectSync.h"
+#import "L3DPathAndHooks.h"
 
 // ============================================================================
 // MARK: - Pass-through Overlay Window (Non-blocking for Moonlight / App Touch)
@@ -792,6 +793,8 @@
 @property (nonatomic, assign) BOOL isDockedToEdge;
 @property (nonatomic, assign) BOOL dockedRight;
 @property (nonatomic, assign) CGFloat handleCenterY;
+@property (nonatomic, assign) CGFloat savedCenterYRatio;
+@property (nonatomic, assign) CGFloat lastLayoutHeight;
 @end
 
 @implementation L3DFloatingUI
@@ -803,9 +806,38 @@
         ui = [[L3DFloatingUI alloc] init];
         ui.dockedRight = YES;
         ui.isDockedToEdge = NO;
+        ui.savedCenterYRatio = 0.35;
         ui.handleCenterY = 160.0;
+        ui.lastLayoutHeight = 0.0;
+        [ui loadSavedHandlePosition];
     });
     return ui;
+}
+
+- (NSString *)uiPrefsFilePath {
+    return [L3DGetSharedConfigDir() stringByAppendingPathComponent:@"live3d_ui_prefs.plist"];
+}
+
+- (void)loadSavedHandlePosition {
+    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:[self uiPrefsFilePath]];
+    if (![dict isKindOfClass:[NSDictionary class]]) return;
+    if (dict[@"dockedRight"] != nil) {
+        self.dockedRight = [dict[@"dockedRight"] boolValue];
+    }
+    if (dict[@"centerYRatio"] != nil) {
+        CGFloat ratio = (CGFloat)[dict[@"centerYRatio"] doubleValue];
+        if (ratio >= 0.02 && ratio <= 0.98) {
+            self.savedCenterYRatio = ratio;
+        }
+    }
+}
+
+- (void)saveHandlePosition {
+    NSDictionary *dict = @{
+        @"dockedRight": @(self.dockedRight),
+        @"centerYRatio": @(self.savedCenterYRatio),
+    };
+    [dict writeToFile:[self uiPrefsFilePath] atomically:YES];
 }
 
 - (UIWindowScene *)activeWindowScene {
@@ -975,7 +1007,9 @@
         self.pillButton = btn;
         self.edgeBarView = bar;
         self.overlayWindow = win;
-        self.handleCenterY = MAX(80.0, MIN(win.bounds.size.height - 80.0, win.bounds.size.height * 0.35));
+        [self loadSavedHandlePosition];
+        self.lastLayoutHeight = win.bounds.size.height;
+        self.handleCenterY = win.bounds.size.height * self.savedCenterYRatio;
 
         // Thermal optimization: stop polling retryTimer once overlayWindow is successfully installed!
         [self.retryTimer invalidate];
@@ -1020,6 +1054,11 @@
     if (!parent || !self.handleContainer) return;
     CGRect b = parent.bounds;
     if (b.size.width < 60 || b.size.height < 60) return;
+
+    if (self.lastLayoutHeight > 1.0 && fabs(b.size.height - self.lastLayoutHeight) > 1.0) {
+        self.handleCenterY = b.size.height * self.savedCenterYRatio;
+    }
+    self.lastLayoutHeight = b.size.height;
 
     CGFloat cy = [self clampedHandleCenterYInBounds:b];
     self.handleCenterY = cy;
@@ -1140,6 +1179,12 @@
             [self relayoutFloatingHandleAnimated:NO];
             [pan setTranslation:CGPointZero inView:parent];
         }
+        if (pan.state == UIGestureRecognizerStateEnded ||
+            pan.state == UIGestureRecognizerStateCancelled ||
+            pan.state == UIGestureRecognizerStateFailed) {
+            self.savedCenterYRatio = MAX(0.05, MIN(0.95, self.handleCenterY / MAX(1.0, parent.bounds.size.height)));
+            [self saveHandlePosition];
+        }
         return;
     }
 
@@ -1157,6 +1202,8 @@
                pan.state == UIGestureRecognizerStateFailed) {
         self.dockedRight = (v.center.x >= parent.bounds.size.width * 0.5);
         self.handleCenterY = v.center.y;
+        self.savedCenterYRatio = MAX(0.05, MIN(0.95, self.handleCenterY / MAX(1.0, parent.bounds.size.height)));
+        [self saveHandlePosition];
         [self relayoutFloatingHandleAnimated:YES];
         [self scheduleAutoHideTimer];
     }

@@ -22,31 +22,69 @@ static std::atomic<int> gCachedIsLandscape{-1};
 static std::atomic<bool> gHostIdleTimerDisabled{false};
 static std::atomic<bool> gCalibIdleOverride{false};
 static __thread BOOL tlsInLive3DIdleTimerChange = NO;
+static IMP orig_setIdleTimerDisabled = NULL;
+static CFTimeInterval gLastIdleBounceTime = 0.0;
+static int gLastLoggedIdleDesired = -1;
 
-static void L3DApplyEffectiveIdleTimerDisabled(void) {
+static BOOL L3DWantKeepScreenAwake(void) {
+    return [L3DEngine shared].isActive || gCalibIdleOverride.load(std::memory_order_acquire);
+}
+
+static void L3DCallOrigSetIdleTimerDisabled(UIApplication *app, BOOL disabled) {
+    if (!app) return;
+    tlsInLive3DIdleTimerChange = YES;
+    if (orig_setIdleTimerDisabled) {
+        ((void (*)(id, SEL, BOOL))orig_setIdleTimerDisabled)(app, @selector(setIdleTimerDisabled:), disabled);
+    } else {
+        app.idleTimerDisabled = disabled;
+    }
+    tlsInLive3DIdleTimerChange = NO;
+}
+
+static void L3DApplyEffectiveIdleTimerDisabled(BOOL forceRefresh) {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            L3DApplyEffectiveIdleTimerDisabled();
+            L3DApplyEffectiveIdleTimerDisabled(forceRefresh);
         });
         return;
     }
-    BOOL wantKeepAwake = ([L3DEngine shared].isActive && [L3DEngine shared].hasSynthesizableSurface) ||
-                         gCalibIdleOverride.load(std::memory_order_acquire);
+    UIApplication *app = [UIApplication sharedApplication];
+    if (!app) return;
+    BOOL wantKeepAwake = L3DWantKeepScreenAwake();
     BOOL desired = wantKeepAwake ? YES : (gHostIdleTimerDisabled.load(std::memory_order_acquire) ? YES : NO);
-    if ([UIApplication sharedApplication].idleTimerDisabled != desired) {
-        tlsInLive3DIdleTimerChange = YES;
-        [UIApplication sharedApplication].idleTimerDisabled = desired;
-        tlsInLive3DIdleTimerChange = NO;
+    BOOL current = app.idleTimerDisabled;
+
+    if (desired) {
+        // On iOS, UIKit caches idleTimerDisabled and NO-OPs redundant YES writes even if SpringBoard/AVPlayer
+        // silently dropped the idle assertion; bouncing NO->YES forces a fresh SpringBoard idle-disable IPC!
+        if (!current || forceRefresh) {
+            if (current) {
+                L3DCallOrigSetIdleTimerDisabled(app, NO);
+            }
+            L3DCallOrigSetIdleTimerDisabled(app, YES);
+            gLastIdleBounceTime = CACurrentMediaTime();
+        }
+    } else {
+        if (current) {
+            L3DCallOrigSetIdleTimerDisabled(app, NO);
+        }
+    }
+
+    if (gLastLoggedIdleDesired != (int)desired) {
+        gLastLoggedIdleDesired = (int)desired;
+        L3DDiagLog(@"IdleTimer -> %d (isActive=%d calib=%d host=%d actual=%d)",
+                   (int)desired, (int)[L3DEngine shared].isActive,
+                   (int)gCalibIdleOverride.load(std::memory_order_acquire),
+                   (int)gHostIdleTimerDisabled.load(std::memory_order_acquire),
+                   (int)app.idleTimerDisabled);
     }
 }
 
-static IMP orig_setIdleTimerDisabled = NULL;
 static void swizzled_setIdleTimerDisabled(UIApplication *self, SEL _cmd, BOOL disabled) {
     if (!tlsInLive3DIdleTimerChange) {
         gHostIdleTimerDisabled.store(disabled ? true : false, std::memory_order_release);
         // While 3D synthesis or Calibration is active, keep screen awake; once exited, host value takes over
-        if (([L3DEngine shared].isActive && [L3DEngine shared].hasSynthesizableSurface) ||
-            gCalibIdleOverride.load(std::memory_order_acquire)) {
+        if (L3DWantKeepScreenAwake()) {
             disabled = YES;
         }
     }
@@ -66,7 +104,7 @@ void L3DSetCalibrationIdleTimerOverride(BOOL active, BOOL *outSavedHostState) {
     } else {
         gCalibIdleOverride.store(false, std::memory_order_release);
     }
-    L3DApplyEffectiveIdleTimerDisabled();
+    L3DApplyEffectiveIdleTimerDisabled(active);
 }
 
 void L3DRefreshCachedScreenOrientation(void) {
@@ -229,7 +267,15 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
                                                      name:UIApplicationWillTerminateNotification
                                                    object:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
-            gHostIdleTimerDisabled.store([UIApplication sharedApplication].idleTimerDisabled ? true : false, std::memory_order_release);
+            UIApplication *app = [UIApplication sharedApplication];
+            if (app && app.class != [UIApplication class]) {
+                Method mSub = class_getInstanceMethod(app.class, @selector(setIdleTimerDisabled:));
+                Method mBase = class_getInstanceMethod([UIApplication class], @selector(setIdleTimerDisabled:));
+                if (mSub && mSub != mBase && method_getImplementation(mSub) != (IMP)swizzled_setIdleTimerDisabled) {
+                    orig_setIdleTimerDisabled = method_setImplementation(mSub, (IMP)swizzled_setIdleTimerDisabled);
+                }
+            }
+            gHostIdleTimerDisabled.store(app.idleTimerDisabled ? true : false, std::memory_order_release);
             L3DRefreshCachedScreenOrientation();
         });
     }
@@ -278,13 +324,14 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         [self refreshSurfaceWatchTimer];
         return;
     }
+    double now = CACurrentMediaTime();
     BOOL hasSurf = [self hasSynthesizableSurface];
-    // Always sync keep-awake with whether a synthesizable surface is actually present
-    L3DApplyEffectiveIdleTimerDisabled();
+    // Periodically refresh SpringBoard's idle-timer disable assertion every 15s while 3D is active
+    BOOL needPeriodicBounce = (now - gLastIdleBounceTime) >= 15.0;
+    L3DApplyEffectiveIdleTimerDisabled(needPeriodicBounce);
     if (!self.autoStopWhenNoSurface) {
         return; // Default: keep 3D synthesis enabled (保持合成)
     }
-    double now = CACurrentMediaTime();
     // Grace period 2.5s after enabling 3D
     if ((now - _activeStartTime.load(std::memory_order_relaxed)) < 2.5) {
         return;
@@ -302,7 +349,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 - (void)onAppDidBecomeActive {
     L3DRefreshCachedScreenOrientation();
     [self syncBrightnessForCurrentState];
-    L3DApplyEffectiveIdleTimerDisabled();
+    L3DApplyEffectiveIdleTimerDisabled(YES);
 }
 
 - (void)onAppWillResignOrBackground {
@@ -855,6 +902,9 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     [self.api setDrawable:nil renderPassDescriptor:nil];
 
     if (res >= 0) {
+        if (!forCalibMode) {
+            [self noteSynthesizableSurfaceActivity];
+        }
         self.renderedFrameCount += 1;
         self.fpsFrameCount += 1;
         CFTimeInterval now = CACurrentMediaTime();
@@ -916,7 +966,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     }
     [self refreshSurfaceWatchTimer];
     [self syncBrightnessForCurrentState];
-    L3DApplyEffectiveIdleTimerDisabled();
+    L3DApplyEffectiveIdleTimerDisabled(displayFormat == L3DDisplayFormat3D);
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
     });
@@ -1018,7 +1068,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     [self updateEyeTrackingState];
     [self refreshSurfaceWatchTimer];
     [self syncBrightnessForCurrentState];
-    L3DApplyEffectiveIdleTimerDisabled();
+    L3DApplyEffectiveIdleTimerDisabled(self.isActive);
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
     });
