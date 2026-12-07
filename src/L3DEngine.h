@@ -89,6 +89,7 @@ void L3DRefreshCachedScreenOrientation(void);
 
 // Preserves host app's idleTimerDisabled rule across calibration screens
 - (void)notifyUserInteractionIfIdlePaused;
+- (void)updateEyeTrackingState;
 void L3DSetCalibrationIdleTimerOverride(BOOL active, BOOL * _Nullable outSavedHostState);
 
 // Render an input BGRA8Unorm MTLTexture into a CAMetalDrawable using verified 1:1 V3DMTKView params:
