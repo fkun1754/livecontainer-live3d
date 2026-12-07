@@ -103,8 +103,8 @@ jobs:
         run: |
           (cd build && zip -r -q DepthAnythingV2Small.mlmodelc.zip DepthAnythingV2Small.mlmodelc)
           ls -lh build/DepthAnythingV2Small.mlmodelc.zip
-          if gh release view model-dav2-v1 >/dev/null 2>&1; then
-            gh release upload model-dav2-v1 build/DepthAnythingV2Small.mlmodelc.zip --clobber
+          if gh release view model-dav2-v1 -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload model-dav2-v1 build/DepthAnythingV2Small.mlmodelc.zip -R "${{ github.repository }}" --clobber
           else
-            gh release create model-dav2-v1 build/DepthAnythingV2Small.mlmodelc.zip --title "Depth Anything V2-Small CoreML (518x294 FP16)" --notes "Pre-compiled CoreML Depth Anything V2-Small ANE model for Live3D."
+            gh release create model-dav2-v1 build/DepthAnythingV2Small.mlmodelc.zip -R "${{ github.repository }}" --title "Depth Anything V2-Small CoreML (518x294 FP16)" --notes "Pre-compiled CoreML Depth Anything V2-Small ANE model for Live3D."
           fi
