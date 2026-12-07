@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-15-intel
@@ -93,3 +96,15 @@ jobs:
         with:
           name: DepthAnythingV2Small-mlmodelc
           path: build/DepthAnythingV2Small.mlmodelc
+
+      - name: Publish DepthAnythingV2Small.mlmodelc.zip to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          (cd build && zip -r -q DepthAnythingV2Small.mlmodelc.zip DepthAnythingV2Small.mlmodelc)
+          ls -lh build/DepthAnythingV2Small.mlmodelc.zip
+          if gh release view model-dav2-v1 >/dev/null 2>&1; then
+            gh release upload model-dav2-v1 build/DepthAnythingV2Small.mlmodelc.zip --clobber
+          else
+            gh release create model-dav2-v1 build/DepthAnythingV2Small.mlmodelc.zip --title "Depth Anything V2-Small CoreML (518x294 FP16)" --notes "Pre-compiled CoreML Depth Anything V2-Small ANE model for Live3D."
+          fi
