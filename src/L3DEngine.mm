@@ -30,7 +30,8 @@ static void L3DApplyEffectiveIdleTimerDisabled(void) {
         });
         return;
     }
-    BOOL wantKeepAwake = [L3DEngine shared].isActive || gCalibIdleOverride.load(std::memory_order_acquire);
+    BOOL wantKeepAwake = ([L3DEngine shared].isActive && [L3DEngine shared].hasSynthesizableSurface) ||
+                         gCalibIdleOverride.load(std::memory_order_acquire);
     BOOL desired = wantKeepAwake ? YES : (gHostIdleTimerDisabled.load(std::memory_order_acquire) ? YES : NO);
     if ([UIApplication sharedApplication].idleTimerDisabled != desired) {
         tlsInLive3DIdleTimerChange = YES;
@@ -44,7 +45,8 @@ static void swizzled_setIdleTimerDisabled(UIApplication *self, SEL _cmd, BOOL di
     if (!tlsInLive3DIdleTimerChange) {
         gHostIdleTimerDisabled.store(disabled ? true : false, std::memory_order_release);
         // While 3D synthesis or Calibration is active, keep screen awake; once exited, host value takes over
-        if ([L3DEngine shared].isActive || gCalibIdleOverride.load(std::memory_order_acquire)) {
+        if (([L3DEngine shared].isActive && [L3DEngine shared].hasSynthesizableSurface) ||
+            gCalibIdleOverride.load(std::memory_order_acquire)) {
             disabled = YES;
         }
     }
@@ -179,11 +181,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _scaleMode = L3DScaleModeStandard;    // 官方默认: 1 = 标准
         _swapEyes = NO;
         _autoMaxBrightness = YES;             // 3D合成自动最大亮度，退出3D恢复原亮度
+        _autoStopWhenNoSurface = NO;          // 默认保持合成，不自动关闭
         _eyeTrackingEnabled = YES;
         _showEyeDistance = YES;
         _showEyeDistanceAlert = YES;
         _plusModeEnabled = NO;                // 官方默认: 关闭
-        _aiDepthStrength = 1.5f;              // Depth Anything V2 立体深度强度 (0.5 ~ 5.0)
+        _aiDepthStrength = 2.0f;              // Depth Anything V2 立体深度强度 (0.5 ~ 5.0)
         _isCalibrating = NO;
         _initReturnCode = -99;
         _lastRenderBackend = @"未检测到画面";
@@ -275,13 +278,19 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         [self refreshSurfaceWatchTimer];
         return;
     }
+    BOOL hasSurf = [self hasSynthesizableSurface];
+    // Always sync keep-awake with whether a synthesizable surface is actually present
+    L3DApplyEffectiveIdleTimerDisabled();
+    if (!self.autoStopWhenNoSurface) {
+        return; // Default: keep 3D synthesis enabled (保持合成)
+    }
     double now = CACurrentMediaTime();
     // Grace period 2.5s after enabling 3D
     if ((now - _activeStartTime.load(std::memory_order_relaxed)) < 2.5) {
         return;
     }
-    if (![self hasSynthesizableSurface]) {
-        L3DDiagLog(@"Synthesizable interface exited -> auto turning OFF 3D synthesis & keep-awake");
+    if (!hasSurf) {
+        L3DDiagLog(@"Synthesizable interface exited (autoStopWhenNoSurface=YES) -> auto turning OFF 3D synthesis & keep-awake");
         self.displayFormat = L3DDisplayFormat2D;
     }
 }
@@ -434,6 +443,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     if (dict[@"scaleMode"]) _scaleMode = (L3DScaleMode)[dict[@"scaleMode"] integerValue];
     if (dict[@"swapEyes"]) _swapEyes = [dict[@"swapEyes"] boolValue];
     if (dict[@"autoMaxBrightness"]) _autoMaxBrightness = [dict[@"autoMaxBrightness"] boolValue];
+    if (dict[@"autoStopWhenNoSurface"]) _autoStopWhenNoSurface = [dict[@"autoStopWhenNoSurface"] boolValue];
     if (dict[@"eyeTrackingEnabled"]) _eyeTrackingEnabled = [dict[@"eyeTrackingEnabled"] boolValue];
     if (dict[@"showEyeDistance"]) _showEyeDistance = [dict[@"showEyeDistance"] boolValue];
     if (dict[@"showEyeDistanceAlert"]) _showEyeDistanceAlert = [dict[@"showEyeDistanceAlert"] boolValue];
@@ -450,6 +460,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         @"scaleMode": @(self.scaleMode),
         @"swapEyes": @(self.swapEyes),
         @"autoMaxBrightness": @(self.autoMaxBrightness),
+        @"autoStopWhenNoSurface": @(self.autoStopWhenNoSurface),
         @"eyeTrackingEnabled": @(self.eyeTrackingEnabled),
         @"showEyeDistance": @(self.showEyeDistance),
         @"showEyeDistanceAlert": @(self.showEyeDistanceAlert),
@@ -870,8 +881,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 
 - (BOOL)tryEnable3DSynthesis {
     if (self.displayFormat == L3DDisplayFormat3D) return YES;
-    if (!self.hasSynthesizableSurface) {
-        L3DDiagLog(@"Blocked enabling 3D synthesis: no synthesizable surface detected on current UI");
+    if (self.autoStopWhenNoSurface && !self.hasSynthesizableSurface) {
+        L3DDiagLog(@"Blocked enabling 3D synthesis (autoStopWhenNoSurface=YES): no synthesizable surface detected");
         return NO;
     }
     self.displayFormat = L3DDisplayFormat3D;
@@ -879,8 +890,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 - (void)setDisplayFormat:(L3DDisplayFormat)displayFormat {
-    if (displayFormat == L3DDisplayFormat3D && !self.hasSynthesizableSurface) {
-        L3DDiagLog(@"Refused setDisplayFormat:3D because no synthesizable surface is active");
+    if (displayFormat == L3DDisplayFormat3D && self.autoStopWhenNoSurface && !self.hasSynthesizableSurface) {
+        L3DDiagLog(@"Refused setDisplayFormat:3D because autoStopWhenNoSurface=YES and no surface active");
         dispatch_async(dispatch_get_main_queue(), ^{
             [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
         });
@@ -949,6 +960,11 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     [self saveSharedPreferences];
 }
 
+- (void)setAutoStopWhenNoSurface:(BOOL)autoStopWhenNoSurface {
+    _autoStopWhenNoSurface = autoStopWhenNoSurface;
+    [self saveSharedPreferences];
+}
+
 - (void)setPlusModeEnabled:(BOOL)plusModeEnabled {
     _plusModeEnabled = plusModeEnabled;
     _atomicPlusModeDirty.store(true, std::memory_order_release);
@@ -957,8 +973,14 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 - (void)setAiDepthStrength:(float)aiDepthStrength {
+    [self setAiDepthStrength:aiDepthStrength persist:YES];
+}
+
+- (void)setAiDepthStrength:(float)aiDepthStrength persist:(BOOL)persist {
     _aiDepthStrength = MAX(0.5f, MIN(5.0f, aiDepthStrength));
-    [self saveSharedPreferences];
+    if (persist) {
+        [self saveSharedPreferences];
+    }
 }
 
 - (void)setEyeTrackingEnabled:(BOOL)eyeTrackingEnabled {

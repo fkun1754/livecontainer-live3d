@@ -141,6 +141,7 @@
 @property (nonatomic, strong) UISegmentedControl *scaleSeg;
 @property (nonatomic, strong) UISwitch *swapEyesSwitch;
 @property (nonatomic, strong) UISwitch *autoBrightnessSwitch;
+@property (nonatomic, strong) UISwitch *autoStopSwitch;
 @property (nonatomic, strong) UILabel *depthStrengthLabel;
 @property (nonatomic, strong) UISlider *depthStrengthSlider;
 @property (nonatomic, strong) UISwitch *eyeTrackSwitch;
@@ -465,6 +466,7 @@
     self.scaleSeg = [self addSegmentedTo:s1 title:@"画面比例" items:@[@"满屏", @"标准", @"3D 全宽"] action:@selector(onScaleChanged:)];
     self.swapEyesSwitch = [self addSwitchTo:s1 title:@"左右眼交换" subtitle:@"立体景深反转或交叉眼片源时开启" action:@selector(onSwapEyesChanged:)];
     self.autoBrightnessSwitch = [self addSwitchTo:s1 title:@"3D 自动最大亮度" subtitle:@"开启 3D 合成时自动拉满亮度，关闭 3D 时恢复原亮度" action:@selector(onAutoBrightnessChanged:)];
+    self.autoStopSwitch = [self addSwitchTo:s1 title:@"无画面自动关闭 3D" subtitle:@"退出可合成画面后自动关闭合成（关闭则默认保持合成）" action:@selector(onAutoStopChanged:)];
 
     // AI 2D->3D Depth Strength slider (0.5 .. 5.0)
     UIStackView *dsHeader = [[UIStackView alloc] init];
@@ -487,6 +489,7 @@
     self.depthStrengthSlider.maximumValue = 5.0f;
     self.depthStrengthSlider.minimumTrackTintColor = [UIColor colorWithRed:0.14 green:0.72 blue:0.86 alpha:1.0];
     [self.depthStrengthSlider addTarget:self action:@selector(onDepthStrengthChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.depthStrengthSlider addTarget:self action:@selector(onDepthStrengthCommit:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
     [s1 addArrangedSubview:self.depthStrengthSlider];
 
     // 2. Eye Tracking & Official Render Options
@@ -543,6 +546,7 @@
     self.scaleSeg.selectedSegmentIndex = MAX(0, MIN(2, (NSInteger)e.scaleMode));
     self.swapEyesSwitch.on = e.swapEyes;
     self.autoBrightnessSwitch.on = e.autoMaxBrightness;
+    self.autoStopSwitch.on = e.autoStopWhenNoSurface;
     self.depthStrengthSlider.value = MAX(0.5f, MIN(5.0f, e.aiDepthStrength));
     self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 5.0", self.depthStrengthSlider.value];
     self.eyeTrackSwitch.on = e.eyeTrackingEnabled;
@@ -631,9 +635,19 @@
     [L3DEngine shared].autoMaxBrightness = sw.on;
 }
 
+- (void)onAutoStopChanged:(UISwitch *)sw {
+    [L3DEngine shared].autoStopWhenNoSurface = sw.on;
+}
+
 - (void)onDepthStrengthChanged:(UISlider *)slider {
     float snapped = roundf(slider.value * 10.0f) / 10.0f;
-    [L3DEngine shared].aiDepthStrength = snapped;
+    [[L3DEngine shared] setAiDepthStrength:snapped persist:NO];
+    self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 5.0", snapped];
+}
+
+- (void)onDepthStrengthCommit:(UISlider *)slider {
+    float snapped = roundf(slider.value * 10.0f) / 10.0f;
+    [[L3DEngine shared] setAiDepthStrength:snapped persist:YES];
     self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 5.0", snapped];
 }
 

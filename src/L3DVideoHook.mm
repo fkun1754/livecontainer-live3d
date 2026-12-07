@@ -142,10 +142,10 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     if (!ownerLayer) return;
 
     double nowT = CACurrentMediaTime();
-    // Thermal optimization: in AI 2D->3D mode, pace 60fps Moonlight streams to 30fps synthesis
+    // Lock cleanly to 30 Hz in AI 2D->3D mode (1/33s avoids 60Hz VSync beat-skipping to 20fps!)
     if ([L3DEngine shared].sourceFormat == L3DSourceFormat2D) {
         double prevSub = gLastVTRenderSubmitTime.load(std::memory_order_relaxed);
-        if ((nowT - prevSub) < (1.0 / 30.0)) {
+        if ((nowT - prevSub) < (1.0 / 33.0)) {
             return;
         }
     }
@@ -1049,8 +1049,8 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
 
     double now = CACurrentMediaTime();
     double prev = gLastGLCaptureTime.load(std::memory_order_relaxed);
-    double minInterval = ([L3DEngine shared].sourceFormat == L3DSourceFormat2D) ? (1.0 / 24.0) : (1.0 / 30.0);
-    if ((now - prev) < minInterval) return;
+    // Lock cleanly to 30 Hz on 60Hz displays (1/33s = 30.3ms avoids beat-skipping down to 20fps!)
+    if ((now - prev) < (1.0 / 33.0)) return;
 
     if (gGLInFlight.load(std::memory_order_acquire) &&
         (now - gGLInFlightStart.load(std::memory_order_relaxed)) > 1.5) {

@@ -50,6 +50,7 @@ void L3DRefreshCachedScreenOrientation(void);
 @property (nonatomic, assign) L3DScaleMode scaleMode;
 @property (nonatomic, assign) BOOL swapEyes;             // 左右眼交换 (GPU硬件Blit零延迟交换左右/上下半幅)
 @property (nonatomic, assign) BOOL autoMaxBrightness;    // 3D合成时自动最大亮度，关闭3D时恢复原亮度
+@property (nonatomic, assign) BOOL autoStopWhenNoSurface;// 无可合成画面时自动关闭3D合成（默认关闭=保持合成）
 @property (nonatomic, assign) BOOL eyeTrackingEnabled;
 @property (nonatomic, assign) BOOL showEyeDistance;
 @property (nonatomic, assign) BOOL showEyeDistanceAlert;
@@ -90,7 +91,8 @@ void L3DRefreshCachedScreenOrientation(void);
 // before launching Auto/Manual calibration (prevents crashes when opening calibration while 3D is active).
 - (void)stopSynthesisAndDrainWithCompletion:(void (^)(void))completion;
 
-// Preserves host app's idleTimerDisabled rule across 3D synthesis & calibration screens
+// Updates AI depth strength without writing disk on every drag tick (call saveSharedPreferences on touch up)
+- (void)setAiDepthStrength:(float)aiDepthStrength persist:(BOOL)persist;
 - (void)updateEyeTrackingState;
 void L3DSetCalibrationIdleTimerOverride(BOOL active, BOOL * _Nullable outSavedHostState);
 
