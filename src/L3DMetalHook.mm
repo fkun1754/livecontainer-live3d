@@ -386,13 +386,15 @@ BOOL L3DHasVisibleMetalSurface(void) {
         if (lay.bounds.size.width < 80 || lay.bounds.size.height < 80) continue;
         BOOL visible = YES;
         CALayer *cur = lay;
-        CALayer *root = nil;
+        UIWindow *win = nil;
         while (cur) {
             if (cur.hidden || cur.opacity <= 0.01f) { visible = NO; break; }
-            root = cur;
+            if (!win && [cur.delegate isKindOfClass:[UIWindow class]]) {
+                win = (UIWindow *)cur.delegate;
+            }
             cur = cur.superlayer;
         }
-        if (visible && root && [root.delegate isKindOfClass:[UIWindow class]] && !((UIWindow *)root.delegate).hidden) {
+        if (visible && win && !win.hidden && win.alpha > 0.01f) {
             return YES;
         }
     }

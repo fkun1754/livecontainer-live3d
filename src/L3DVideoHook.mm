@@ -61,25 +61,38 @@ static BOOL L3DComputeLayerOnScreenInfo(CALayer *lay,
                                         CALayer * _Nullable * _Nullable outRootLayer) {
     if (!lay || lay.bounds.size.width < 80 || lay.bounds.size.height < 80) return NO;
     CALayer *cur = lay;
-    CALayer *root = nil;
+    UIWindow *win = nil;
+    CALayer *winLayer = nil;
+    CALayer *topLayer = nil;
     while (cur) {
         if (cur.hidden || cur.opacity <= 0.01f) return NO;
-        root = cur;
+        // On iOS 16+/27, UIWindow.layer has a private superlayer (_UIContextLayer) whose delegate is nil!
+        // Capture UIWindow during the walk instead of assuming the topmost CALayer is UIWindow.layer!
+        if (!win && [cur.delegate isKindOfClass:[UIWindow class]]) {
+            win = (UIWindow *)cur.delegate;
+            winLayer = cur;
+        }
+        topLayer = cur;
         cur = cur.superlayer;
     }
-    if (!root || ![root.delegate isKindOfClass:[UIWindow class]]) return NO;
-    UIWindow *win = (UIWindow *)root.delegate;
-    if (win.hidden || win.alpha <= 0.01f) return NO;
+    if (win) {
+        if (win.hidden || win.alpha <= 0.01f) return NO;
+    } else if (topLayer) {
+        winLayer = topLayer;
+    } else {
+        return NO;
+    }
+    if (!winLayer || winLayer.bounds.size.width < 1.0 || winLayer.bounds.size.height < 1.0) return NO;
 
-    CGRect rectInWin = [lay convertRect:lay.bounds toLayer:root];
-    CGRect visRect = CGRectIntersection(rectInWin, root.bounds);
+    CGRect rectInWin = [lay convertRect:lay.bounds toLayer:winLayer];
+    CGRect visRect = CGRectIntersection(rectInWin, winLayer.bounds);
     if (CGRectIsNull(visRect) || CGRectIsEmpty(visRect)) return NO;
 
     CGFloat visArea = visRect.size.width * visRect.size.height;
     CGFloat fullArea = MAX(1.0, rectInWin.size.width * rectInWin.size.height);
     if (outRectInWin) *outRectInWin = rectInWin;
     if (outVisibleArea) *outVisibleArea = visArea;
-    if (outRootLayer) *outRootLayer = root;
+    if (outRootLayer) *outRootLayer = winLayer;
 
     return (visRect.size.width >= 60.0 &&
             visRect.size.height >= 60.0 &&
@@ -584,8 +597,13 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
             }
         }
     }
-    L3DDiagLog(@"Window scan found render layers (%lu): %@",
-               (unsigned long)summary.count, [summary componentsJoinedByString:@", "]);
+    NSString *joined = [summary componentsJoinedByString:@", "];
+    static NSString *lastLoggedSummary = nil;
+    if (![joined isEqualToString:lastLoggedSummary]) {
+        lastLoggedSummary = [joined copy];
+        L3DDiagLog(@"Window scan found render layers (%lu): %@",
+                   (unsigned long)summary.count, joined);
+    }
 }
 
 - (AVPlayerItemVideoOutput *)attachOutputIfNeededForPlayer:(AVPlayer *)player {
