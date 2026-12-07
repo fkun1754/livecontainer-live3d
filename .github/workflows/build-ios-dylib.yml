@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -34,36 +34,57 @@ jobs:
             build/Live3D.dylib
             build/Live3DPrototype
 
-  build-depth-model:
-    runs-on: macos-latest
+  export-depth-model:
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Cache compiled DepthAnythingV2Small.mlmodelc
-        id: cache-model
+      - name: Cache exported DepthAnythingV2Small.mlpackage
+        id: cache-mlpkg
         uses: actions/cache@v4
         with:
-          path: build/DepthAnythingV2Small.mlmodelc
-          key: dav2-small-518x294-fp16-v1-${{ hashFiles('scripts/export_depth_anything_v2_coreml.py') }}
+          path: build/DepthAnythingV2Small.mlpackage
+          key: dav2-small-518x294-fp16-mlpkg-v1-${{ hashFiles('scripts/export_depth_anything_v2_coreml.py') }}
 
       - name: Set up Python 3.11
-        if: steps.cache-model.outputs.cache-hit != 'true'
+        if: steps.cache-mlpkg.outputs.cache-hit != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install PyTorch, Transformers, CoreMLTools
-        if: steps.cache-model.outputs.cache-hit != 'true'
+      - name: Install CPU PyTorch, Transformers, CoreMLTools
+        if: steps.cache-mlpkg.outputs.cache-hit != 'true'
         run: |
           python3 -m pip install --upgrade pip
-          pip install torch==2.4.1 torchvision==0.19.1 transformers==4.45.2 coremltools==8.0 numpy==1.26.4 pillow
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu torch==2.4.1+cpu torchvision==0.19.1+cpu transformers==4.45.2 coremltools==8.0 numpy==1.26.4 pillow
 
-      - name: Export & compile DepthAnythingV2Small (518x294 FP16 ANE)
-        if: steps.cache-model.outputs.cache-hit != 'true'
+      - name: Export DepthAnythingV2Small.mlpackage (518x294 FP16)
+        if: steps.cache-mlpkg.outputs.cache-hit != 'true'
         run: |
           mkdir -p build
           python3 scripts/export_depth_anything_v2_coreml.py --width 518 --height 294 --output build/DepthAnythingV2Small.mlpackage
+          du -sh build/DepthAnythingV2Small.mlpackage
+
+      - name: Upload DepthAnythingV2Small.mlpackage
+        uses: actions/upload-artifact@v4
+        with:
+          name: DepthAnythingV2Small-mlpackage
+          path: build/DepthAnythingV2Small.mlpackage
+          retention-days: 1
+
+  compile-depth-model:
+    needs: [build, export-depth-model]
+    runs-on: macos-15-intel
+    steps:
+      - name: Download DepthAnythingV2Small.mlpackage
+        uses: actions/download-artifact@v4
+        with:
+          name: DepthAnythingV2Small-mlpackage
+          path: build/DepthAnythingV2Small.mlpackage
+
+      - name: Compile to DepthAnythingV2Small.mlmodelc for iOS ANE
+        run: |
           xcrun coremlcompiler compile build/DepthAnythingV2Small.mlpackage build/
           ls -lh build/DepthAnythingV2Small.mlmodelc
 
