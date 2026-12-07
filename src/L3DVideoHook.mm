@@ -8,7 +8,7 @@
 #import <Metal/Metal.h>
 #import <OpenGLES/EAGL.h>
 #import <OpenGLES/EAGLDrawable.h>
-#import <OpenGLES/ES2/gl.h>
+#import <OpenGLES/ES3/gl.h>
 #import <OpenGLES/ES2/glext.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -25,6 +25,9 @@ static const void *kL3DConvTextureKey = &kL3DConvTextureKey;
 static const void *kL3DBusyFlagKey = &kL3DBusyFlagKey;
 static const void *kL3DRendererOwnerLayerKey = &kL3DRendererOwnerLayerKey;
 static const void *kL3DReadFBOKey = &kL3DReadFBOKey;
+static const void *kL3DDownFBOKey = &kL3DDownFBOKey;
+static const void *kL3DDownRBKey = &kL3DDownRBKey;
+static const void *kL3DDownSizeKey = &kL3DDownSizeKey;
 static const void *kL3DGeometryCacheKey = &kL3DGeometryCacheKey;
 
 static std::atomic<bool> gGLInFlight{false};
@@ -35,6 +38,7 @@ static std::atomic<int> gGLBgRaSupport{0}; // 0=untested, 1=BGRA supported, -1=R
 // Moonlight / AVSampleBufferDisplayLayer hardware VideoToolbox state
 static std::atomic<bool> gVTRenderInFlight{false};
 static std::atomic<double> gVTRenderStart{0.0};
+static std::atomic<double> gLastVTRenderSubmitTime{0.0};
 static std::atomic<bool> gRequestMoonlightIDR{false};
 static std::atomic<double> gLastIDRRequestTime{0.0};
 
@@ -138,6 +142,14 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     if (!ownerLayer) return;
 
     double nowT = CACurrentMediaTime();
+    // Thermal optimization: in AI 2D->3D mode, pace 60fps Moonlight streams to 30fps synthesis
+    if ([L3DEngine shared].sourceFormat == L3DSourceFormat2D) {
+        double prevSub = gLastVTRenderSubmitTime.load(std::memory_order_relaxed);
+        if ((nowT - prevSub) < (1.0 / 30.0)) {
+            return;
+        }
+    }
+
     if (gVTRenderInFlight.load(std::memory_order_acquire) &&
         (nowT - gVTRenderStart.load(std::memory_order_relaxed)) > 1.5) {
         gVTRenderInFlight.store(false, std::memory_order_release);
@@ -149,6 +161,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
         return;
     }
     gVTRenderStart.store(nowT, std::memory_order_relaxed);
+    gLastVTRenderSubmitTime.store(nowT, std::memory_order_relaxed);
 
     CVPixelBufferRef pb = (CVPixelBufferRef)imageBuffer;
     CVPixelBufferRetain(pb);
@@ -157,7 +170,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     L3DOverlayGeometryCache *cache = objc_getAssociatedObject(ownerLayer, kL3DGeometryCacheKey);
     CFTimeInterval now = CACurrentMediaTime();
 
-    if (!overlay || !cache || !cache.isVisible || (now - cache.lastSyncTime) > 0.25) {
+    if (!overlay || !cache || !cache.isVisible || (now - cache.lastSyncTime) > 1.0) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [mgr syncOverlayFrameForLayer:ownerLayer createIfNeeded:YES];
             CAMetalLayer *ov = objc_getAssociatedObject(ownerLayer, kL3DVideoOverlayKey);
@@ -558,8 +571,22 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     }
 
     L3DOverlayGeometryCache *cache = [self geometryCacheForOwner:ownerLayer];
+    CGRect newBounds = ownerLayer.bounds;
     BOOL visible = (!ownerLayer.hidden && ownerLayer.superlayer != nil &&
-                    ownerLayer.bounds.size.width >= 80 && ownerLayer.bounds.size.height >= 80);
+                    newBounds.size.width >= 80 && newBounds.size.height >= 80);
+
+    // Freeze fix: if an active video layer's size changed significantly (window resize / rotation / UI change),
+    // immediately pause 3D synthesis (passthrough 2D) and auto-resume once geometry settles!
+    if (visible && [L3DEngine shared].isActive &&
+        cache.ownerBounds.size.width >= 80 && cache.ownerBounds.size.height >= 80 &&
+        (fabs(cache.ownerBounds.size.width - newBounds.size.width) > 6.0 ||
+         fabs(cache.ownerBounds.size.height - newBounds.size.height) > 6.0)) {
+        cache.ownerBounds = newBounds;
+        cache.lastSyncTime = CACurrentMediaTime();
+        [[L3DEngine shared] pauseSynthesisTemporarilyForReason:@"VideoBoundsChanged" resumeDelay:0.35];
+        return;
+    }
+
     cache.isVisible = visible;
     cache.lastSyncTime = CACurrentMediaTime();
 
@@ -731,6 +758,10 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
 
     if (cvTex) {
         CFRelease(cvTex);
+        // Critical thermal/memory fix: flush CVMetalTextureCache every frame to release IOSurface refs
+        if (self.textureCache) {
+            CVMetalTextureCacheFlush(self.textureCache, 0);
+        }
     }
 }
 
@@ -744,7 +775,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     L3DOverlayGeometryCache *cache = [self geometryCacheForOwner:ownerLayer];
     CFTimeInterval now = CACurrentMediaTime();
 
-    if (!overlay || !cache.isVisible || (now - cache.lastSyncTime) > 0.25) {
+    if (!overlay || !cache.isVisible || (now - cache.lastSyncTime) > 1.0) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [self syncOverlayFrameForLayer:ownerLayer createIfNeeded:YES];
             CAMetalLayer *ov = [self overlayLayerForOwner:ownerLayer createIfNeeded:NO];
@@ -806,6 +837,26 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     });
 }
 
+- (void)hideAllOverlaysNow {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self hideAllOverlaysNow];
+        });
+        return;
+    }
+    NSArray<CALayer *> *owners = nil;
+    [self.layerTableLock lock];
+    owners = self.allOverlayOwners.allObjects;
+    [self.layerTableLock unlock];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (CALayer *owner in owners) {
+        CAMetalLayer *overlay = [self overlayLayerForOwner:owner createIfNeeded:NO];
+        overlay.hidden = YES;
+    }
+    [CATransaction commit];
+}
+
 - (void)refreshActiveState {
     dispatch_async(dispatch_get_main_queue(), ^{
         BOOL active = [L3DEngine shared].isActive;
@@ -813,31 +864,28 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
             [self scanAllWindowsForVideoLayers];
             // Trigger one-shot IDR refresh if Moonlight is already streaming so 3D locks in ~15ms!
             L3DRequestOneShotIDRIfNeeded();
-            if (!self.displayLink) {
-                self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
-                if (@available(iOS 15.0, *)) {
-                    self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(24, 60, 30);
+            // Thermal optimization: only run CADisplayLink when AVPlayerLayer(s) actually exist!
+            if (self.playerLayers.count > 0) {
+                if (!self.displayLink) {
+                    self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
+                    if (@available(iOS 15.0, *)) {
+                        self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(24, 60, 30);
+                    }
+                    [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
                 }
-                [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+                self.displayLink.paused = NO;
+            } else {
+                self.displayLink.paused = YES;
             }
-            self.displayLink.paused = NO;
         } else {
             self.displayLink.paused = YES;
-            // Cleanly tear down VTDecompressionSession when 3D is OFF (zero overhead in 2D!)
-            dispatch_async(self.vtDecodeQueue, ^{
-                [self teardownVTSessionLocked];
-            });
-            NSArray<CALayer *> *owners = nil;
-            [self.layerTableLock lock];
-            owners = self.allOverlayOwners.allObjects;
-            [self.layerTableLock unlock];
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            for (CALayer *owner in owners) {
-                CAMetalLayer *overlay = [self overlayLayerForOwner:owner createIfNeeded:NO];
-                overlay.hidden = YES;
+            // Only tear down VTDecompressionSession when 3D is truly OFF/calibrating (keep warm across brief 0.35s transitions!)
+            if (![L3DEngine shared].isTransitionPaused) {
+                dispatch_async(self.vtDecodeQueue, ^{
+                    [self teardownVTSessionLocked];
+                });
             }
-            [CATransaction commit];
+            [self hideAllOverlaysNow];
         }
     });
 }
@@ -1011,7 +1059,8 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
 
     double now = CACurrentMediaTime();
     double prev = gLastGLCaptureTime.load(std::memory_order_relaxed);
-    if ((now - prev) < (1.0 / 30.0)) return;
+    double minInterval = ([L3DEngine shared].sourceFormat == L3DSourceFormat2D) ? (1.0 / 24.0) : (1.0 / 30.0);
+    if ((now - prev) < minInterval) return;
 
     if (gGLInFlight.load(std::memory_order_acquire) &&
         (now - gGLInFlightStart.load(std::memory_order_relaxed)) > 1.5) {
@@ -1053,8 +1102,57 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
 
     id<MTLTexture> uploadTex = nil;
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
-        size_t rowBytes = (size_t)w * 4;
-        size_t totalBytes = rowBytes * (size_t)h;
+        GLint capW = w;
+        GLint capH = h;
+        GLuint activeReadFBO = readFBO;
+
+        // Thermal optimization: GPU hardware downscale via ES3 glBlitFramebuffer to max 1280px
+        // before glReadPixels (cuts GPU->CPU readback & flip bandwidth by up to 4x!)
+        if (ctx.API >= kEAGLRenderingAPIOpenGLES3 && (w > 1280 || h > 1280)) {
+            double scale = 1280.0 / (double)MAX(w, h);
+            GLint targetW = MAX(64, ((GLint)round(w * scale)) & ~1);
+            GLint targetH = MAX(64, ((GLint)round(h * scale)) & ~1);
+
+            GLuint downFBO = (GLuint)[objc_getAssociatedObject(ctx, kL3DDownFBOKey) unsignedIntValue];
+            GLuint downRB = (GLuint)[objc_getAssociatedObject(ctx, kL3DDownRBKey) unsignedIntValue];
+            NSValue *prevSzVal = objc_getAssociatedObject(ctx, kL3DDownSizeKey);
+            CGSize prevSz = prevSzVal ? prevSzVal.CGSizeValue : CGSizeZero;
+
+            if (downFBO == 0) {
+                glGenFramebuffers(1, &downFBO);
+                objc_setAssociatedObject(ctx, kL3DDownFBOKey, @(downFBO), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            if (downRB == 0) {
+                glGenRenderbuffers(1, &downRB);
+                objc_setAssociatedObject(ctx, kL3DDownRBKey, @(downRB), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            if ((GLint)prevSz.width != targetW || (GLint)prevSz.height != targetH) {
+                glBindRenderbuffer(GL_RENDERBUFFER, downRB);
+                glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, targetW, targetH);
+                glBindFramebuffer(GL_FRAMEBUFFER, downFBO);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, downRB);
+                glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)rbId);
+                objc_setAssociatedObject(ctx, kL3DDownSizeKey, [NSValue valueWithCGSize:CGSizeMake(targetW, targetH)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            } else {
+                glBindFramebuffer(GL_FRAMEBUFFER, downFBO);
+            }
+
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, readFBO);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, downFBO);
+                glBlitFramebuffer(0, 0, w, h, 0, 0, targetW, targetH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                glBindFramebuffer(GL_FRAMEBUFFER, downFBO);
+                capW = targetW;
+                capH = targetH;
+                activeReadFBO = downFBO;
+            } else {
+                glBindFramebuffer(GL_FRAMEBUFFER, readFBO);
+            }
+        }
+        (void)activeReadFBO;
+
+        size_t rowBytes = (size_t)capW * 4;
+        size_t totalBytes = rowBytes * (size_t)capH;
         static std::vector<uint8_t> rawBuf;
         static std::vector<uint8_t> flipBuf;
         if (rawBuf.size() < totalBytes) rawBuf.resize(totalBytes);
@@ -1068,7 +1166,7 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
         BOOL readAsBGRA = NO;
         if (bgraMode >= 0) {
             while (glGetError() != GL_NO_ERROR) {}
-            glReadPixels(0, 0, w, h, GL_BGRA_EXT, GL_UNSIGNED_BYTE, rawBuf.data());
+            glReadPixels(0, 0, capW, capH, GL_BGRA_EXT, GL_UNSIGNED_BYTE, rawBuf.data());
             if (glGetError() == GL_NO_ERROR) {
                 if (bgraMode == 0) gGLBgRaSupport.store(1, std::memory_order_relaxed);
                 readAsBGRA = YES;
@@ -1077,17 +1175,17 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
             }
         }
         if (!readAsBGRA) {
-            glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rawBuf.data());
+            glReadPixels(0, 0, capW, capH, GL_RGBA, GL_UNSIGNED_BYTE, rawBuf.data());
         }
         glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlign);
 
-        for (GLint y = 0; y < h; y++) {
-            const uint8_t *srcRow = rawBuf.data() + (size_t)(h - 1 - y) * rowBytes;
+        for (GLint y = 0; y < capH; y++) {
+            const uint8_t *srcRow = rawBuf.data() + (size_t)(capH - 1 - y) * rowBytes;
             uint8_t *dstRow = flipBuf.data() + (size_t)y * rowBytes;
             if (readAsBGRA) {
                 memcpy(dstRow, srcRow, rowBytes);
             } else {
-                for (GLint x = 0; x < w; x++) {
+                for (GLint x = 0; x < capW; x++) {
                     dstRow[x * 4 + 0] = srcRow[x * 4 + 2];
                     dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
                     dstRow[x * 4 + 2] = srcRow[x * 4 + 0];
@@ -1097,11 +1195,11 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
         }
 
         uploadTex = [[L3DVideoHookManager shared] reusableTextureForOwner:glLayer
-                                                                    width:(NSUInteger)w
-                                                                   height:(NSUInteger)h
+                                                                    width:(NSUInteger)capW
+                                                                   height:(NSUInteger)capH
                                                                    format:MTLPixelFormatBGRA8Unorm];
         if (uploadTex) {
-            [uploadTex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h)
+            [uploadTex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)capW, (NSUInteger)capH)
                          mipmapLevel:0
                            withBytes:flipBuf.data()
                          bytesPerRow:rowBytes];
@@ -1139,6 +1237,20 @@ static BOOL swizzled_presentRenderbufferAfterMin(EAGLContext *self, SEL _cmd, NS
         L3DCaptureCurrentRenderbuffer(self);
     }
     return ((BOOL (*)(id, SEL, NSUInteger, CFTimeInterval))orig_presentRenderbufferAfterMin)(self, _cmd, target, dur);
+}
+
+void L3DHideAllVideoOverlays(void) {
+    [[L3DVideoHookManager shared] hideAllOverlaysNow];
+}
+
+void L3DDrainVideoHookQueues(void (^completion)(void)) {
+    L3DVideoHookManager *mgr = [L3DVideoHookManager shared];
+    dispatch_async(mgr.vtDecodeQueue, ^{
+        [mgr teardownVTSessionLocked];
+        dispatch_async(mgr.renderQueue, ^{
+            if (completion) completion();
+        });
+    });
 }
 
 // MARK: - Install All Video & GL Hooks

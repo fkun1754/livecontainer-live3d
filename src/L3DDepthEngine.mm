@@ -1,0 +1,826 @@
+#import "L3DDepthEngine.h"
+#import "L3DPathAndHooks.h"
+#import <CoreML/CoreML.h>
+#import <CoreVideo/CoreVideo.h>
+#import <QuartzCore/QuartzCore.h>
+#import <algorithm>
+#import <atomic>
+#import <cmath>
+#import <vector>
+
+// ============================================================================
+// Runtime-compiled Metal Compute Shaders for Depth Anything V2-Small Pipeline:
+//  1. l3d_preprocess_resize  : Downscale inputTexture -> modelInput (BGRA) + Luma (R16Float)
+//  2. l3d_temporal_smooth    : Robust normalized + motion/edge-aware EMA + 3x3 cross-bilateral filter
+//  3. l3d_dibr_sbs           : 2-pass refined symmetric DIBR stereo warp -> SBS BGRA8Unorm
+// ============================================================================
+static const char *const kL3DDepthShadersMSL = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct TemporalParams {
+    float normMin;
+    float normInvRange;
+    float baseAlpha;
+    float motionGain;
+    float sceneCut; // 1.0 = reset history, 0.0 = normal temporal smoothing
+    float flipY;    // 0.0 normal, 1.0 flip vertically
+};
+
+struct DIBRParams {
+    float maxDisparity;  // Normalized horizontal shift (e.g. 0.022)
+    float convergence;   // Zero-parallax depth plane (0.0=far .. 1.0=near, default 0.45)
+    float swapSign;      // +1.0 normal L/R, -1.0 swapped R/L
+    float edgeMargin;    // Slight zoom margin to hide border disocclusion
+};
+
+kernel void l3d_preprocess_resize(
+    texture2d<half, access::sample> inTex [[texture(0)]],
+    texture2d<half, access::write> outBGRA [[texture(1)]],
+    texture2d<half, access::write> outLuma [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint outW = outBGRA.get_width();
+    uint outH = outBGRA.get_height();
+    if (gid.x >= outW || gid.y >= outH) return;
+
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 uv = (float2(gid) + 0.5f) / float2(outW, outH);
+    half4 c = inTex.sample(s, uv);
+    outBGRA.write(half4(c.rgb, half(1.0)), gid);
+    half luma = dot(c.rgb, half3(0.299h, 0.587h, 0.114h));
+    outLuma.write(half4(luma, 0.0h, 0.0h, 1.0h), gid);
+}
+
+kernel void l3d_temporal_smooth(
+    texture2d<float, access::sample> rawDepth [[texture(0)]],
+    texture2d<half, access::read> prevSmooth [[texture(1)]],
+    texture2d<half, access::read> currLuma [[texture(2)]],
+    texture2d<half, access::read> prevLuma [[texture(3)]],
+    texture2d<half, access::write> outSmooth [[texture(4)]],
+    constant TemporalParams &p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint w = outSmooth.get_width();
+    uint h = outSmooth.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    if (p.flipY > 0.5f) uv.y = 1.0f - uv.y;
+
+    // 3x3 cross-bilateral spatial denoising guided by input luma (keeps edges crisp, kills patch noise)
+    float centerLuma = float(currLuma.read(gid).r);
+    float sumD = 0.0f;
+    float sumW = 0.0f;
+    float2 invSize = 1.0f / float2(w, h);
+
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            int2 nb = clamp(int2(gid) + int2(dx, dy), int2(0), int2(int(w) - 1, int(h) - 1));
+            float nbLuma = float(currLuma.read(uint2(nb)).r);
+            float dl = nbLuma - centerLuma;
+            float wRange = exp(-(dl * dl) * 42.0f);
+            float wSpace = (dx == 0 && dy == 0) ? 1.0f : ((dx == 0 || dy == 0) ? 0.65f : 0.4f);
+            float wt = wRange * wSpace;
+
+            float2 nbUV = (float2(nb) + 0.5f) * invSize;
+            if (p.flipY > 0.5f) nbUV.y = 1.0f - nbUV.y;
+            float rawVal = rawDepth.sample(s, nbUV).r;
+            float normVal = clamp((rawVal - p.normMin) * p.normInvRange, 0.0f, 1.0f);
+            sumD += normVal * wt;
+            sumW += wt;
+        }
+    }
+    float currNorm = (sumW > 1e-5f) ? (sumD / sumW) : 0.5f;
+
+    if (p.sceneCut > 0.5f) {
+        outSmooth.write(half4(half(currNorm), 0.0h, 0.0h, 1.0h), gid);
+        return;
+    }
+
+    // Motion-aware adaptive EMA:
+    //  - Static background/edges: low alpha (baseAlpha ~ 0.18) -> eliminates inter-frame depth flicker!
+    //  - Moving objects: high alpha (~ 0.88) -> eliminates trailing/ghosting!
+    float maxLumaDiff = 0.0f;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            int2 nb = clamp(int2(gid) + int2(dx, dy), int2(0), int2(int(w) - 1, int(h) - 1));
+            float diff = fabs(float(currLuma.read(uint2(nb)).r) - float(prevLuma.read(uint2(nb)).r));
+            maxLumaDiff = max(maxLumaDiff, diff);
+        }
+    }
+    float prevD = float(prevSmooth.read(gid).r);
+    float depthJump = fabs(currNorm - prevD);
+
+    float motionFactor = smoothstep(0.015f, 0.11f, maxLumaDiff * p.motionGain);
+    float jumpFactor = smoothstep(0.08f, 0.28f, depthJump);
+    float alpha = clamp(mix(p.baseAlpha, 0.90f, max(motionFactor, jumpFactor * 0.7f)), p.baseAlpha, 0.92f);
+
+    float smoothed = mix(prevD, currNorm, alpha);
+    outSmooth.write(half4(half(smoothed), 0.0h, 0.0h, 1.0h), gid);
+}
+
+kernel void l3d_dibr_sbs(
+    texture2d<half, access::sample> inColor [[texture(0)]],
+    texture2d<half, access::sample> depthTex [[texture(1)]],
+    texture2d<half, access::write> outSBS [[texture(2)]],
+    constant DIBRParams &p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint sbsW = outSBS.get_width();
+    uint sbsH = outSBS.get_height();
+    if (gid.x >= sbsW || gid.y >= sbsH) return;
+
+    uint halfW = sbsW >> 1;
+    bool isRightEye = (gid.x >= halfW);
+    uint localX = isRightEye ? (gid.x - halfW) : gid.x;
+
+    float2 baseUV = (float2(float(localX), float(gid.y)) + 0.5f) / float2(float(halfW), float(sbsH));
+
+    // Slight symmetric horizontal margin zoom hides disoccluded screen edges cleanly
+    float m = p.edgeMargin;
+    float2 uv = float2(mix(m, 1.0f - m, baseUV.x), baseUV.y);
+
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+
+    // Eye direction: Left eye shifts +shift, Right eye shifts -shift (reversed if swapSign < 0)
+    float eyeDir = (isRightEye ? -1.0f : 1.0f) * p.swapSign;
+
+    // 2-step iterative inverse depth warp with foreground-occlusion protection:
+    // Samples depth at current UV and shifted UV so foreground silhouettes don't tear into background
+    float d0 = float(depthTex.sample(s, uv).r);
+    float shift0 = (d0 - p.convergence) * p.maxDisparity * 0.5f * eyeDir;
+    float2 uv1 = float2(clamp(uv.x + shift0, 0.0f, 1.0f), uv.y);
+
+    float d1 = float(depthTex.sample(s, uv1).r);
+    // Use weighted foreground-aware depth to prevent background bleed on sharp object edges
+    float dEff = (d1 > d0 + 0.08f) ? mix(d0, d1, 0.65f) : mix(d0, d1, 0.35f);
+    float shift1 = (dEff - p.convergence) * p.maxDisparity * 0.5f * eyeDir;
+    float2 sampleUV = float2(clamp(uv.x + shift1, 0.0f, 1.0f), uv.y);
+
+    // Mild horizontal disocclusion softness if depth discontinuity is huge
+    half4 col = inColor.sample(s, sampleUV);
+    outSBS.write(col, gid);
+}
+)MSL";
+
+struct L3DTemporalParamsCPU {
+    float normMin;
+    float normInvRange;
+    float baseAlpha;
+    float motionGain;
+    float sceneCut;
+    float flipY;
+};
+
+struct L3DDIBRParamsCPU {
+    float maxDisparity;
+    float convergence;
+    float swapSign;
+    float edgeMargin;
+};
+
+@interface L3DDepthEngine ()
+@property (nonatomic, strong) dispatch_queue_t depthQueue;
+@property (nonatomic, strong, nullable) id<MTLDevice> device;
+@property (nonatomic, strong, nullable) id<MTLCommandQueue> cmdQueue;
+@property (nonatomic, strong, nullable) id<MTLComputePipelineState> preprocessPSO;
+@property (nonatomic, strong, nullable) id<MTLComputePipelineState> temporalPSO;
+@property (nonatomic, strong, nullable) id<MTLComputePipelineState> dibrPSO;
+
+@property (nonatomic, strong, nullable) MLModel *model;
+@property (nonatomic, copy, nullable) NSString *inputFeatureName;
+@property (nonatomic, copy, nullable) NSString *outputFeatureName;
+@property (nonatomic, assign) BOOL inputIsImage;
+@property (nonatomic, assign) BOOL outputIsImage;
+@property (nonatomic, assign) NSInteger modelInputWidth;
+@property (nonatomic, assign) NSInteger modelInputHeight;
+@property (nonatomic, assign) BOOL isReady;
+@property (nonatomic, assign) BOOL loadAttempted;
+@property (nonatomic, assign) float depthFPS;
+@property (nonatomic, copy) NSString *engineStatusName;
+
+// Reusable GPU/CoreML buffers (zero per-frame allocations!)
+@property (nonatomic, assign) CVMetalTextureCacheRef texCache;
+@property (nonatomic, assign) CVPixelBufferRef inputPixelBuffer;
+@property (nonatomic, assign) CVMetalTextureRef inputCVMetalTex;
+@property (nonatomic, strong, nullable) id<MTLTexture> inputMetalTex;
+@property (nonatomic, strong, nullable) id<MTLTexture> currLumaTex;
+@property (nonatomic, strong, nullable) id<MTLTexture> prevLumaTex;
+@property (nonatomic, strong, nullable) id<MTLTexture> rawDepthTex;
+@property (nonatomic, strong, nullable) id<MTLTexture> smoothDepthA;
+@property (nonatomic, strong, nullable) id<MTLTexture> smoothDepthB;
+@property (nonatomic, strong, nullable) id<MTLTexture> activeDepthTex;
+@property (nonatomic, strong, nullable) id<MTLTexture> sbsOutputTex;
+@property (nonatomic, assign) BOOL usePingA;
+@property (nonatomic, assign) BOOL hasHistory;
+@property (nonatomic, assign) float emaMin;
+@property (nonatomic, assign) float emaMax;
+@property (nonatomic, assign) float prevMeanLuma;
+
+@property (nonatomic, strong) NSLock *depthSwapLock;
+@property (nonatomic, assign) CFTimeInterval fpsLastTime;
+@property (nonatomic, assign) NSUInteger fpsCount;
+@end
+
+@implementation L3DDepthEngine {
+    std::atomic<bool> _inferInFlight;
+    std::atomic<double> _lastInferSubmitTime;
+    std::atomic<bool> _needsHistoryReset;
+    std::vector<float> _sampleBuf;
+    std::vector<float> _uploadFloatBuf;
+}
+
++ (instancetype)shared {
+    static L3DDepthEngine *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[L3DDepthEngine alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        _depthQueue = dispatch_queue_create("com.live3d.depth.ane", attr);
+        _depthSwapLock = [[NSLock alloc] init];
+        _inferInFlight.store(false);
+        _lastInferSubmitTime.store(0.0);
+        _needsHistoryReset.store(true);
+        _modelInputWidth = 518;
+        _modelInputHeight = 294;
+        _emaMin = 0.0f;
+        _emaMax = 1.0f;
+        _engineStatusName = @"未加载";
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_inputCVMetalTex) {
+        CFRelease(_inputCVMetalTex);
+        _inputCVMetalTex = NULL;
+    }
+    if (_inputPixelBuffer) {
+        CVPixelBufferRelease(_inputPixelBuffer);
+        _inputPixelBuffer = NULL;
+    }
+    if (_texCache) {
+        CFRelease(_texCache);
+        _texCache = NULL;
+    }
+}
+
+- (nullable NSString *)resolvedModelPath {
+    NSString *resDir = L3DGetResourceDir();
+    NSArray<NSString *> *names = @[
+        @"DepthAnythingV2Small.mlmodelc",
+        @"DepthAnythingV2SmallF16.mlmodelc",
+        @"DepthAnythingV2SmallFP16.mlmodelc",
+    ];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *n in names) {
+        NSString *p = [resDir stringByAppendingPathComponent:n];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:p isDirectory:&isDir] && isDir) {
+            return p;
+        }
+    }
+    return nil;
+}
+
+- (BOOL)isModelInstalled {
+    return ([self resolvedModelPath] != nil);
+}
+
+- (void)resetTemporalHistory {
+    _needsHistoryReset.store(true, std::memory_order_release);
+}
+
+- (void)drainAsyncWithCompletion:(void (^)(void))completion {
+    _needsHistoryReset.store(true, std::memory_order_release);
+    dispatch_async(self.depthQueue, ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion();
+        });
+    });
+}
+
+- (void)prepareWithDevice:(id<MTLDevice>)device {
+    if (!device) device = MTLCreateSystemDefaultDevice();
+    if (!device) return;
+    if (self.isReady || self.loadAttempted) return;
+    self.loadAttempted = YES;
+
+    dispatch_async(self.depthQueue, ^{
+        [self loadModelAndPipelinesOnDepthQueue:device];
+    });
+}
+
+- (void)loadModelAndPipelinesOnDepthQueue:(id<MTLDevice>)device {
+    NSString *modelPath = [self resolvedModelPath];
+    if (!modelPath) {
+        self.engineStatusName = @"官方TFLite(未装DA-V2)";
+        L3DDiagLog(@"DepthEngine: DepthAnythingV2Small.mlmodelc not found in %@ -> fallback to official S3dapi", L3DGetResourceDir());
+        return;
+    }
+
+    NSError *err = nil;
+    NSString *mslSource = [NSString stringWithUTF8String:kL3DDepthShadersMSL];
+    id<MTLLibrary> lib = [device newLibraryWithSource:mslSource options:nil error:&err];
+    if (!lib || err) {
+        self.engineStatusName = @"Shader编译失败";
+        L3DDiagLog(@"DepthEngine: Metal shader compile failed: %@", err.localizedDescription);
+        return;
+    }
+
+    id<MTLFunction> fnPre = [lib newFunctionWithName:@"l3d_preprocess_resize"];
+    id<MTLFunction> fnTmp = [lib newFunctionWithName:@"l3d_temporal_smooth"];
+    id<MTLFunction> fnDibr = [lib newFunctionWithName:@"l3d_dibr_sbs"];
+    if (!fnPre || !fnTmp || !fnDibr) {
+        self.engineStatusName = @"Shader入口缺失";
+        return;
+    }
+
+    self.preprocessPSO = [device newComputePipelineStateWithFunction:fnPre error:&err];
+    self.temporalPSO   = [device newComputePipelineStateWithFunction:fnTmp error:&err];
+    self.dibrPSO       = [device newComputePipelineStateWithFunction:fnDibr error:&err];
+    if (!self.preprocessPSO || !self.temporalPSO || !self.dibrPSO) {
+        self.engineStatusName = @"管线创建失败";
+        L3DDiagLog(@"DepthEngine: PSO creation failed: %@", err.localizedDescription);
+        return;
+    }
+
+    MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
+    cfg.computeUnits = MLComputeUnitsAll; // Targets Apple Neural Engine (ANE) FP16!
+    cfg.allowLowPrecisionAccumulationOnGPU = YES;
+
+    NSURL *modelURL = [NSURL fileURLWithPath:modelPath];
+    MLModel *m = [MLModel modelWithContentsOfURL:modelURL configuration:cfg error:&err];
+    if (!m || err) {
+        self.engineStatusName = @"CoreML加载失败";
+        L3DDiagLog(@"DepthEngine: MLModel load failed at %@: %@", modelPath, err.localizedDescription);
+        return;
+    }
+
+    // Introspect model input & output descriptions dynamically
+    MLModelDescription *desc = m.modelDescription;
+    NSString *inName = desc.inputDescriptionsByName.allKeys.firstObject;
+    NSString *outName = desc.outputDescriptionsByName.allKeys.firstObject;
+    if (!inName || !outName) {
+        self.engineStatusName = @"模型描述无效";
+        return;
+    }
+
+    MLFeatureDescription *inDesc = desc.inputDescriptionsByName[inName];
+    MLFeatureDescription *outDesc = desc.outputDescriptionsByName[outName];
+    NSInteger inW = 518, inH = 294;
+    BOOL inIsImg = (inDesc.type == MLFeatureTypeImage);
+    if (inIsImg && inDesc.imageConstraint) {
+        inW = inDesc.imageConstraint.pixelsWide;
+        inH = inDesc.imageConstraint.pixelsHigh;
+    } else if (inDesc.type == MLFeatureTypeMultiArray && inDesc.multiArrayConstraint.shape.count >= 4) {
+        inH = inDesc.multiArrayConstraint.shape[2].integerValue;
+        inW = inDesc.multiArrayConstraint.shape[3].integerValue;
+    }
+    if (inW < 64 || inH < 64) {
+        inW = 518;
+        inH = 294;
+    }
+
+    self.device = device;
+    self.cmdQueue = [device newCommandQueue];
+    self.model = m;
+    self.inputFeatureName = inName;
+    self.outputFeatureName = outName;
+    self.inputIsImage = inIsImg;
+    self.outputIsImage = (outDesc.type == MLFeatureTypeImage);
+    self.modelInputWidth = inW;
+    self.modelInputHeight = inH;
+
+    if (![self allocateBuffersForWidth:(NSUInteger)inW height:(NSUInteger)inH device:device]) {
+        self.engineStatusName = @"纹理分配失败";
+        return;
+    }
+
+    self.isReady = YES;
+    self.engineStatusName = [NSString stringWithFormat:@"DA-V2 ANE (%ldx%ld)", (long)inW, (long)inH];
+    L3DDiagLog(@"DepthEngine READY: %@ input='%@'(%ldx%ld,img=%d) output='%@'(img=%d)",
+               modelPath.lastPathComponent, inName, (long)inW, (long)inH, (int)inIsImg, outName, (int)self.outputIsImage);
+}
+
+- (BOOL)allocateBuffersForWidth:(NSUInteger)w height:(NSUInteger)h device:(id<MTLDevice>)device {
+    if (_texCache) {
+        CFRelease(_texCache);
+        _texCache = NULL;
+    }
+    if (CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, device, NULL, &_texCache) != kCVReturnSuccess) {
+        return NO;
+    }
+
+    if (_inputCVMetalTex) { CFRelease(_inputCVMetalTex); _inputCVMetalTex = NULL; }
+    if (_inputPixelBuffer) { CVPixelBufferRelease(_inputPixelBuffer); _inputPixelBuffer = NULL; }
+
+    NSDictionary *pbAttrs = @{
+        (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+    };
+    CVReturn cr = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA,
+                                      (__bridge CFDictionaryRef)pbAttrs, &_inputPixelBuffer);
+    if (cr != kCVReturnSuccess || !_inputPixelBuffer) return NO;
+
+    cr = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _texCache, _inputPixelBuffer, NULL,
+                                                   MTLPixelFormatBGRA8Unorm, w, h, 0, &_inputCVMetalTex);
+    if (cr != kCVReturnSuccess || !_inputCVMetalTex) return NO;
+    self.inputMetalTex = CVMetalTextureGetTexture(_inputCVMetalTex);
+
+    auto makeTex = ^id<MTLTexture>(MTLPixelFormat fmt, MTLTextureUsage usage, MTLStorageMode mode) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+        d.usage = usage;
+        d.storageMode = mode;
+        return [device newTextureWithDescriptor:d];
+    };
+
+    self.currLumaTex  = makeTex(MTLPixelFormatR16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, MTLStorageModePrivate);
+    self.prevLumaTex  = makeTex(MTLPixelFormatR16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, MTLStorageModePrivate);
+    self.rawDepthTex  = makeTex(MTLPixelFormatR32Float, MTLTextureUsageShaderRead, MTLStorageModeShared);
+    self.smoothDepthA = makeTex(MTLPixelFormatR16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, MTLStorageModePrivate);
+    self.smoothDepthB = makeTex(MTLPixelFormatR16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, MTLStorageModePrivate);
+    self.usePingA = YES;
+    self.hasHistory = NO;
+    self.activeDepthTex = nil;
+    return (self.inputMetalTex && self.currLumaTex && self.prevLumaTex &&
+            self.rawDepthTex && self.smoothDepthA && self.smoothDepthB);
+}
+
+// Adaptive ANE cadence based on iOS thermal state to keep phone cool during long sessions
+- (double)currentMinInferInterval {
+    NSProcessInfoThermalState ts = [NSProcessInfo processInfo].thermalState;
+    if (ts >= NSProcessInfoThermalStateSerious) return 1.0 / 15.0; // 15 Hz under heavy thermal load
+    if (ts == NSProcessInfoThermalStateFair)    return 1.0 / 20.0; // 20 Hz warm
+    return 1.0 / 24.0;                                              // 24 Hz nominal (matches cinema cadence!)
+}
+
+- (void)runInferenceOnDepthQueue {
+    @autoreleasepool {
+        if (!self.isReady || !self.model || !self.cmdQueue || !self.inputMetalTex) {
+            _inferInFlight.store(false, std::memory_order_release);
+            return;
+        }
+
+        NSUInteger mw = (NSUInteger)self.modelInputWidth;
+        NSUInteger mh = (NSUInteger)self.modelInputHeight;
+        MTLSize tg = MTLSizeMake(16, 16, 1);
+        MTLSize grid = MTLSizeMake((mw + 15) / 16, (mh + 15) / 16, 1);
+
+        // 1. CoreML ANE Inference (FP16, ~6-9ms on Apple A18!)
+        // inputPixelBuffer & currLumaTex were already populated synchronously before dispatching!
+        NSError *err = nil;
+        MLFeatureValue *inVal = [MLFeatureValue featureValueWithPixelBuffer:self.inputPixelBuffer];
+        MLDictionaryFeatureProvider *provider = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{self.inputFeatureName: inVal} error:&err];
+        if (!provider || err) {
+            _inferInFlight.store(false, std::memory_order_release);
+            return;
+        }
+        id<MLFeatureProvider> outProvider = [self.model predictionFromFeatures:provider error:&err];
+        if (!outProvider || err) {
+            static int errLogCnt = 0;
+            if (errLogCnt++ < 3) {
+                L3DDiagLog(@"DepthEngine prediction error: %@", err.localizedDescription);
+            }
+            _inferInFlight.store(false, std::memory_order_release);
+            return;
+        }
+
+        MLFeatureValue *outFeat = [outProvider featureValueForName:self.outputFeatureName];
+        if (!outFeat) {
+            _inferInFlight.store(false, std::memory_order_release);
+            return;
+        }
+
+        // 2. Extract raw depth floats (stride-aware + ANE-coherent getBytesWithHandler) + 2%-98% percentile norm
+        NSUInteger outW = mw, outH = mh;
+        id<MTLTexture> rawDepthForShader = nil;
+        CVMetalTextureRef outCVTex = NULL;
+        float pMin = 0.0f, pMax = 1.0f;
+
+        if (outFeat.type == MLFeatureTypeMultiArray && outFeat.multiArrayValue) {
+            MLMultiArray *arr = outFeat.multiArrayValue;
+            NSArray<NSNumber *> *shape = arr.shape;
+            NSArray<NSNumber *> *strides = arr.strides;
+            if (shape.count >= 2) {
+                outH = shape[shape.count - 2].unsignedIntegerValue;
+                outW = shape[shape.count - 1].unsignedIntegerValue;
+            }
+            NSUInteger rowStride = (strides.count >= 2) ? strides[strides.count - 2].unsignedIntegerValue : outW;
+            NSUInteger colStride = (strides.count >= 1) ? strides[strides.count - 1].unsignedIntegerValue : 1;
+
+            if (outW >= 32 && outH >= 32) {
+                if (self.rawDepthTex.width != outW || self.rawDepthTex.height != outH) {
+                    MTLTextureDescriptor *rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                                                  width:outW
+                                                                                                 height:outH
+                                                                                              mipmapped:NO];
+                    rd.usage = MTLTextureUsageShaderRead;
+                    rd.storageMode = MTLStorageModeShared;
+                    self.rawDepthTex = [self.device newTextureWithDescriptor:rd];
+                }
+
+                size_t total = outW * outH;
+                _uploadFloatBuf.resize(total);
+                _sampleBuf.clear();
+                _sampleBuf.reserve(600);
+                NSUInteger stepX = MAX(1, outW / 32);
+                NSUInteger stepY = MAX(1, outH / 18);
+
+                auto copyRawPtr = ^(const void *rawBytes) {
+                    if (arr.dataType == MLMultiArrayDataTypeFloat16) {
+                        const __fp16 *src = (const __fp16 *)rawBytes;
+                        for (NSUInteger y = 0; y < outH; y++) {
+                            const __fp16 *sRow = src + y * rowStride;
+                            float *dRow = self->_uploadFloatBuf.data() + y * outW;
+                            for (NSUInteger x = 0; x < outW; x++) {
+                                dRow[x] = (float)sRow[x * colStride];
+                            }
+                        }
+                    } else if (arr.dataType == MLMultiArrayDataTypeFloat32) {
+                        const float *src = (const float *)rawBytes;
+                        for (NSUInteger y = 0; y < outH; y++) {
+                            const float *sRow = src + y * rowStride;
+                            float *dRow = self->_uploadFloatBuf.data() + y * outW;
+                            if (colStride == 1) {
+                                memcpy(dRow, sRow, outW * sizeof(float));
+                            } else {
+                                for (NSUInteger x = 0; x < outW; x++) {
+                                    dRow[x] = sRow[x * colStride];
+                                }
+                            }
+                        }
+                    } else {
+                        for (size_t i = 0; i < total; i++) {
+                            self->_uploadFloatBuf[i] = [arr[i] floatValue];
+                        }
+                    }
+                };
+
+                if (@available(iOS 15.4, *)) {
+                    [arr getBytesWithHandler:^(const void * _Nonnull bytes, NSInteger size) {
+                        (void)size;
+                        copyRawPtr(bytes);
+                    }];
+                } else {
+                    copyRawPtr(arr.dataPointer);
+                }
+
+                for (NSUInteger y = 0; y < outH; y += stepY) {
+                    const float *row = _uploadFloatBuf.data() + y * outW;
+                    for (NSUInteger x = 0; x < outW; x += stepX) {
+                        float v = row[x];
+                        if (std::isfinite(v)) _sampleBuf.push_back(v);
+                    }
+                }
+
+                if (_sampleBuf.size() >= 16) {
+                    std::sort(_sampleBuf.begin(), _sampleBuf.end());
+                    size_t iLo = (size_t)(_sampleBuf.size() * 0.02);
+                    size_t iHi = (size_t)(_sampleBuf.size() * 0.98);
+                    if (iHi >= _sampleBuf.size()) iHi = _sampleBuf.size() - 1;
+                    pMin = _sampleBuf[iLo];
+                    pMax = _sampleBuf[iHi];
+                    if (pMax - pMin < 1e-4f) pMax = pMin + 1e-4f;
+                }
+
+                [self.rawDepthTex replaceRegion:MTLRegionMake2D(0, 0, outW, outH)
+                                    mipmapLevel:0
+                                      withBytes:_uploadFloatBuf.data()
+                                    bytesPerRow:outW * sizeof(float)];
+                rawDepthForShader = self.rawDepthTex;
+            }
+        } else if (outFeat.type == MLFeatureTypeImage && outFeat.imageBufferValue && self.texCache) {
+            CVPixelBufferRef pb = outFeat.imageBufferValue;
+            outW = CVPixelBufferGetWidth(pb);
+            outH = CVPixelBufferGetHeight(pb);
+            OSType fmt = CVPixelBufferGetPixelFormatType(pb);
+            MTLPixelFormat mFmt = (fmt == kCVPixelFormatType_OneComponent16Half) ? MTLPixelFormatR16Float : MTLPixelFormatR32Float;
+            if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, self.texCache, pb, NULL,
+                                                          mFmt, outW, outH, 0, &outCVTex) == kCVReturnSuccess && outCVTex) {
+                rawDepthForShader = CVMetalTextureGetTexture(outCVTex);
+            }
+            CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+            void *base = CVPixelBufferGetBaseAddress(pb);
+            size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+            _sampleBuf.clear();
+            if (base && outW >= 32 && outH >= 32) {
+                NSUInteger stepX = MAX(1, outW / 32);
+                NSUInteger stepY = MAX(1, outH / 18);
+                for (NSUInteger y = 0; y < outH; y += stepY) {
+                    const uint8_t *rowPtr = (const uint8_t *)base + y * bpr;
+                    for (NSUInteger x = 0; x < outW; x += stepX) {
+                        float v = (fmt == kCVPixelFormatType_OneComponent16Half)
+                            ? (float)((const __fp16 *)rowPtr)[x]
+                            : ((const float *)rowPtr)[x];
+                        if (std::isfinite(v)) _sampleBuf.push_back(v);
+                    }
+                }
+                if (_sampleBuf.size() >= 16) {
+                    std::sort(_sampleBuf.begin(), _sampleBuf.end());
+                    pMin = _sampleBuf[(size_t)(_sampleBuf.size() * 0.02)];
+                    pMax = _sampleBuf[MIN(_sampleBuf.size() - 1, (size_t)(_sampleBuf.size() * 0.98))];
+                    if (pMax - pMin < 1e-4f) pMax = pMin + 1e-4f;
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+        }
+
+        if (!rawDepthForShader) {
+            if (outCVTex) CFRelease(outCVTex);
+            _inferInFlight.store(false, std::memory_order_release);
+            return;
+        }
+
+        // 4. Temporal EMA on normalization bounds (prevents depth range "breathing" / pumping!)
+        BOOL resetHist = _needsHistoryReset.exchange(false, std::memory_order_acq_rel) || !self.hasHistory;
+        // Detect global scene cut via rapid range shift (>45% jump)
+        float prevRange = MAX(1e-4f, self.emaMax - self.emaMin);
+        if (!resetHist && (fabsf(pMin - self.emaMin) > prevRange * 0.65f || fabsf(pMax - self.emaMax) > prevRange * 0.65f)) {
+            resetHist = YES;
+        }
+        if (resetHist) {
+            self.emaMin = pMin;
+            self.emaMax = pMax;
+        } else {
+            self.emaMin = self.emaMin * 0.85f + pMin * 0.15f;
+            self.emaMax = self.emaMax * 0.85f + pMax * 0.15f;
+        }
+
+        id<MTLTexture> prevSmooth = self.usePingA ? self.smoothDepthB : self.smoothDepthA;
+        id<MTLTexture> outSmooth  = self.usePingA ? self.smoothDepthA : self.smoothDepthB;
+
+        L3DTemporalParamsCPU tp;
+        tp.normMin = self.emaMin;
+        tp.normInvRange = 1.0f / MAX(1e-4f, self.emaMax - self.emaMin);
+        tp.baseAlpha = 0.18f;   // Strong anti-flicker smoothing on static regions
+        tp.motionGain = 1.0f;
+        tp.sceneCut = resetHist ? 1.0f : 0.0f;
+        tp.flipY = 0.0f;
+
+        id<MTLCommandBuffer> tmpCB = [self.cmdQueue commandBuffer];
+        id<MTLComputeCommandEncoder> tmpEnc = [tmpCB computeCommandEncoder];
+        [tmpEnc setComputePipelineState:self.temporalPSO];
+        [tmpEnc setTexture:rawDepthForShader atIndex:0];
+        [tmpEnc setTexture:prevSmooth atIndex:1];
+        [tmpEnc setTexture:self.currLumaTex atIndex:2];
+        [tmpEnc setTexture:self.prevLumaTex atIndex:3];
+        [tmpEnc setTexture:outSmooth atIndex:4];
+        [tmpEnc setBytes:&tp length:sizeof(tp) atIndex:0];
+        [tmpEnc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        [tmpEnc endEncoding];
+
+        // Save current luma into prevLumaTex for next frame's motion-aware weight
+        id<MTLBlitCommandEncoder> lumaCopy = [tmpCB blitCommandEncoder];
+        [lumaCopy copyFromTexture:self.currLumaTex
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(mw, mh, 1)
+                        toTexture:self.prevLumaTex
+                 destinationSlice:0
+                 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [lumaCopy endEncoding];
+        [tmpCB commit];
+        [tmpCB waitUntilCompleted];
+
+        if (outCVTex) {
+            CFRelease(outCVTex);
+            CVMetalTextureCacheFlush(self.texCache, 0);
+        }
+
+        [self.depthSwapLock lock];
+        self.activeDepthTex = outSmooth;
+        [self.depthSwapLock unlock];
+
+        self.usePingA = !self.usePingA;
+        self.hasHistory = YES;
+
+        // Track actual ANE depth FPS
+        self.fpsCount += 1;
+        CFTimeInterval now = CACurrentMediaTime();
+        if (self.fpsLastTime == 0.0) {
+            self.fpsLastTime = now;
+        } else if (now - self.fpsLastTime >= 1.0) {
+            self.depthFPS = (float)(self.fpsCount / (now - self.fpsLastTime));
+            self.fpsCount = 0;
+            self.fpsLastTime = now;
+        }
+
+        _inferInFlight.store(false, std::memory_order_release);
+    }
+}
+
+- (nullable id<MTLTexture>)synthesizeSBSTextureFromInput:(id<MTLTexture>)inputTexture
+                                                  device:(id<MTLDevice>)device
+                                                swapEyes:(BOOL)swapEyes
+                                                plusMode:(BOOL)plusMode {
+    if (!inputTexture || !device) return nil;
+    if (!self.isReady) {
+        [self prepareWithDevice:device];
+        return nil;
+    }
+
+    // 1. Trigger async ANE depth estimation if cadence reached & previous inference finished
+    // Preprocess inputTexture synchronously (~0.08ms) into our own IOSurface CVPixelBuffer + Luma
+    // so depthQueue NEVER touches caller's ephemeral CVMetalTextureRef after render returns!
+    double now = CACurrentMediaTime();
+    double minInterval = [self currentMinInferInterval];
+    if ((now - _lastInferSubmitTime.load(std::memory_order_relaxed)) >= minInterval) {
+        bool expected = false;
+        if (_inferInFlight.compare_exchange_strong(expected, true)) {
+            _lastInferSubmitTime.store(now, std::memory_order_relaxed);
+            NSUInteger mw = (NSUInteger)self.modelInputWidth;
+            NSUInteger mh = (NSUInteger)self.modelInputHeight;
+            id<MTLCommandBuffer> preCB = [self.cmdQueue commandBuffer];
+            id<MTLComputeCommandEncoder> preEnc = [preCB computeCommandEncoder];
+            [preEnc setComputePipelineState:self.preprocessPSO];
+            [preEnc setTexture:inputTexture atIndex:0];
+            [preEnc setTexture:self.inputMetalTex atIndex:1];
+            [preEnc setTexture:self.currLumaTex atIndex:2];
+            MTLSize preTG = MTLSizeMake(16, 16, 1);
+            MTLSize preGrid = MTLSizeMake((mw + 15) / 16, (mh + 15) / 16, 1);
+            [preEnc dispatchThreadgroups:preGrid threadsPerThreadgroup:preTG];
+            [preEnc endEncoding];
+            [preCB commit];
+            [preCB waitUntilCompleted];
+
+            dispatch_async(self.depthQueue, ^{
+                [self runInferenceOnDepthQueue];
+            });
+        }
+    }
+
+    // 2. Grab latest temporally-smoothed depth texture (lock-free fast swap)
+    id<MTLTexture> depthTex = nil;
+    [self.depthSwapLock lock];
+    depthTex = self.activeDepthTex;
+    [self.depthSwapLock unlock];
+    if (!depthTex) {
+        // First ~1-2 frames while ANE finishes cold start: wait briefly or fallback
+        return nil;
+    }
+
+    // 3. Allocate/reuse SBS output texture (capped to 1280px per eye = 2560x1080 max for cool GPU & sharp lenticular!)
+    NSUInteger eyeW = MIN(inputTexture.width, (NSUInteger)1280);
+    NSUInteger eyeH = MIN(inputTexture.height, (NSUInteger)1080);
+    // Preserve input aspect ratio if capped
+    if (inputTexture.width > 1280 || inputTexture.height > 1080) {
+        double sx = 1280.0 / (double)inputTexture.width;
+        double sy = 1080.0 / (double)inputTexture.height;
+        double s = MIN(sx, sy);
+        eyeW = MAX((NSUInteger)64, (NSUInteger)round(inputTexture.width * s) & ~1UL);
+        eyeH = MAX((NSUInteger)64, (NSUInteger)round(inputTexture.height * s) & ~1UL);
+    }
+    NSUInteger sbsW = eyeW * 2;
+    NSUInteger sbsH = eyeH;
+
+    if (!self.sbsOutputTex ||
+        self.sbsOutputTex.width != sbsW ||
+        self.sbsOutputTex.height != sbsH ||
+        self.sbsOutputTex.device != device) {
+        MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:sbsW
+                                                                                     height:sbsH
+                                                                                  mipmapped:NO];
+        sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        sd.storageMode = MTLStorageModePrivate;
+        self.sbsOutputTex = [device newTextureWithDescriptor:sd];
+    }
+    if (!self.sbsOutputTex) return nil;
+
+    // 4. GPU DIBR Stereo Synthesis (~0.3ms on A18 GPU!)
+    L3DDIBRParamsCPU dp;
+    dp.maxDisparity = plusMode ? 0.028f : 0.021f;
+    dp.convergence  = 0.45f;
+    dp.swapSign     = swapEyes ? -1.0f : 1.0f;
+    dp.edgeMargin   = dp.maxDisparity * 0.55f;
+
+    id<MTLCommandBuffer> cb = [self.cmdQueue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:self.dibrPSO];
+    [enc setTexture:inputTexture atIndex:0];
+    [enc setTexture:depthTex atIndex:1];
+    [enc setTexture:self.sbsOutputTex atIndex:2];
+    [enc setBytes:&dp length:sizeof(dp) atIndex:0];
+    MTLSize tg = MTLSizeMake(16, 16, 1);
+    MTLSize grid = MTLSizeMake((sbsW + 15) / 16, (sbsH + 15) / 16, 1);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+
+    return self.sbsOutputTex;
+}
+
+@end

@@ -9,6 +9,7 @@
 static const void *kL3DOwnLayerKey = &kL3DOwnLayerKey;
 static const void *kL3DCaptureTextureKey = &kL3DCaptureTextureKey;
 static const void *kL3DPendingProxyKey = &kL3DPendingProxyKey;
+static const void *kL3DLastDrawableSizeKey = &kL3DLastDrawableSizeKey;
 
 static std::atomic<bool> gMetalRenderInFlight{false};
 static std::atomic<double> gMetalRenderStartTime{0.0};
@@ -269,6 +270,21 @@ static id<CAMetalDrawable> swizzled_nextDrawable(CAMetalLayer *self, SEL _cmd) {
         return real;
     }
 
+    // Freeze fix: when a CAMetalLayer's drawable dimensions change (window resize / rotation),
+    // immediately pause 3D synthesis and return native 2D drawable until settled!
+    NSValue *prevSzVal = objc_getAssociatedObject(self, kL3DLastDrawableSizeKey);
+    CGSize curSz = CGSizeMake((CGFloat)realTex.width, (CGFloat)realTex.height);
+    if (prevSzVal) {
+        CGSize prevSz = prevSzVal.CGSizeValue;
+        if (prevSz.width >= 200 && prevSz.height >= 200 &&
+            (fabs(prevSz.width - curSz.width) > 8.0 || fabs(prevSz.height - curSz.height) > 8.0)) {
+            objc_setAssociatedObject(self, kL3DLastDrawableSizeKey, [NSValue valueWithCGSize:curSz], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [[L3DEngine shared] pauseSynthesisTemporarilyForReason:@"MetalSizeChanged" resumeDelay:0.35];
+            return real;
+        }
+    }
+    objc_setAssociatedObject(self, kL3DLastDrawableSizeKey, [NSValue valueWithCGSize:curSz], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
     static int metalLogCnt = 0;
     if (metalLogCnt++ < 5) {
         L3DDiagLog(@"MetalHook nextDrawable: layer=%@ size=%lux%lu fmt=%lu fbOnly=%d",
@@ -361,6 +377,12 @@ static void L3DHookCommandBufferClass(Class cbCls, NSMutableSet<NSString *> *hoo
         orig_commit = method_setImplementation(mCommit, (IMP)swizzled_commit);
     }
     L3DDiagLog(@"MetalHook hooked commandBuffer class %@", clsName);
+}
+
+void L3DDrainMetalHookQueue(void (^completion)(void)) {
+    dispatch_async(L3DGetMetalRenderQueue(), ^{
+        if (completion) completion();
+    });
 }
 
 void L3DInstallMetalHooks(void) {

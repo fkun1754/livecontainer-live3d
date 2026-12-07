@@ -57,6 +57,8 @@ void L3DRefreshCachedScreenOrientation(void);
 
 // When YES, normal app video/game hooks pause S3dapi rendering so calibration has exclusive access
 @property (nonatomic, assign) BOOL isCalibrating;
+// When YES, 3D synthesis is briefly paused while window size / rotation / UI geometry settles
+@property (nonatomic, readonly) BOOL isTransitionPaused;
 
 @property (nonatomic, readonly) BOOL isActive;
 @property (nonatomic, readonly) BOOL isS3DReady;
@@ -66,6 +68,7 @@ void L3DRefreshCachedScreenOrientation(void);
 @property (nonatomic, readonly) float renderFPS;
 @property (nonatomic, readonly, nullable) NSString *lastErrorMessage;
 @property (nonatomic, readonly, copy) NSString *lastRenderBackend;
+@property (nonatomic, readonly, copy) NSString *ai2D3DStatusString;
 @property (nonatomic, readonly) NSUInteger renderedFrameCount;
 @property (nonatomic, readonly) int lastInputWidth;
 @property (nonatomic, readonly) int lastInputHeight;
@@ -75,6 +78,14 @@ void L3DRefreshCachedScreenOrientation(void);
 
 - (BOOL)ensureInitializedWithDevice:(id<MTLDevice>)device;
 - (void)reloadAfterCalibrationSync;
+- (nullable NSString *)readUUIDFromLocalConfig;
+
+// Pause 3D synthesis during resize / rotation / layout transitions and auto-resume once settled
+- (void)pauseSynthesisTemporarilyForReason:(NSString *)reason resumeDelay:(NSTimeInterval)delay;
+
+// Safely turns OFF 3D synthesis, stops eye tracking, hides overlays, and drains all render/decode queues
+// before launching Auto/Manual calibration (prevents crashes when opening calibration while 3D is active).
+- (void)stopSynthesisAndDrainWithCompletion:(void (^)(void))completion;
 
 // Render an input BGRA8Unorm MTLTexture into a CAMetalDrawable using verified 1:1 V3DMTKView params:
 // - displaywidth/displayHeight = ALWAYS MAX/MIN of nativeBounds (NEVER swapped in portrait!)

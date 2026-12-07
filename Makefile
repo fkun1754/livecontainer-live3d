@@ -4,6 +4,7 @@ CC := $(shell xcrun --sdk iphoneos --find clang++)
 TARGET := build/Live3D.dylib
 SRCS := \
 	src/L3DPathAndHooks.mm \
+	src/L3DDepthEngine.mm \
 	src/L3DEngine.mm \
 	src/L3DMetalHook.mm \
 	src/L3DVideoHook.mm \
@@ -35,6 +36,7 @@ LDFLAGS := \
 	-framework AVFoundation \
 	-framework CoreGraphics \
 	-framework CoreImage \
+	-framework CoreML \
 	-framework CoreMedia \
 	-framework CoreVideo \
 	-framework VideoToolbox \
@@ -60,6 +62,7 @@ PROTO_LDFLAGS := \
 	-framework AVFoundation \
 	-framework CoreGraphics \
 	-framework CoreImage \
+	-framework CoreML \
 	-framework CoreMedia \
 	-framework CoreVideo \
 	-framework PhotosUI \

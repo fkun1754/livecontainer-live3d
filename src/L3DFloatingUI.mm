@@ -9,6 +9,7 @@
 
 @interface L3DOverlayRootVC : UIViewController
 @property (nonatomic, weak) UIView *pillView;
+@property (nonatomic, copy, nullable) void (^onLayoutUpdatedBlock)(void);
 @property (nonatomic, strong) UILabel *eyeDistPill;
 @property (nonatomic, strong) UILabel *eyeAlertBanner;
 @end
@@ -71,18 +72,27 @@
     return UIInterfaceOrientationMaskAll;
 }
 
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    // Freeze fix: pause 3D synthesis across window rotation/resize and auto-resume once settled
+    [[L3DEngine shared] pauseSynthesisTemporarilyForReason:@"WindowTransition" resumeDelay:0.45];
+    __weak L3DOverlayRootVC *weakSelf = self;
+    [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext>  _Nonnull context) {
+        L3DRefreshCachedScreenOrientation();
+        if (weakSelf.onLayoutUpdatedBlock) {
+            weakSelf.onLayoutUpdatedBlock();
+        }
+    }];
+}
+
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     L3DRefreshCachedScreenOrientation();
     CGRect b = self.view.bounds;
     UIEdgeInsets safe = self.view.safeAreaInsets;
 
-    UIView *v = self.pillView;
-    if (v && b.size.width > 60 && b.size.height > 60) {
-        CGPoint c = v.center;
-        c.x = MAX(28, MIN(b.size.width - 28, c.x));
-        c.y = MAX(MAX(48, safe.top + 26), MIN(b.size.height - MAX(48, safe.bottom + 26), c.y));
-        v.center = c;
+    if (self.onLayoutUpdatedBlock) {
+        self.onLayoutUpdatedBlock();
     }
 
     CGFloat topY = MAX(10.0, safe.top + 6.0);
@@ -105,7 +115,8 @@
     if (self.interactiveView && !self.interactiveView.hidden && self.interactiveView.alpha > 0.01) {
         CGPoint localPt = [self convertPoint:point toView:self.interactiveView];
         if ([self.interactiveView pointInside:localPt withEvent:event]) {
-            return self.interactiveView;
+            UIView *hit = [self.interactiveView hitTest:localPt withEvent:event];
+            return hit ?: self.interactiveView;
         }
     }
     return nil;
@@ -137,7 +148,9 @@
 @property (nonatomic, strong) UISwitch *eyeAlertSwitch;
 @property (nonatomic, strong) UISwitch *plusModeSwitch;
 @property (nonatomic, strong, nullable) NSTimer *statusTimer;
+@property (nonatomic, assign) BOOL isLaunchingCalib;
 @property (nonatomic, copy, nullable) void (^onHidePillBlock)(void);
+@property (nonatomic, copy, nullable) void (^onDismissBlock)(void);
 @end
 
 @implementation L3DControlSheetVC
@@ -270,6 +283,9 @@
     [super viewWillDisappear:animated];
     [self.statusTimer invalidate];
     self.statusTimer = nil;
+    if (self.isBeingDismissed && self.onDismissBlock) {
+        self.onDismissBlock();
+    }
 }
 
 - (void)viewDidLayoutSubviews {
@@ -530,8 +546,11 @@
     NSString *resStr = (e.lastInputWidth > 0)
         ? [NSString stringWithFormat:@"%dx%d %.0ffps", e.lastInputWidth, e.lastInputHeight, e.renderFPS]
         : @"等待画面";
-    self.statusLabel.text = [NSString stringWithFormat:@"画面源: %@ (%@)\n校准: %@  |  人眼: %@  |  已合成: %lu 帧",
-                             e.lastRenderBackend, resStr, calibStr, eyeStr, (unsigned long)e.renderedFrameCount];
+    NSString *aiSuffix = (e.sourceFormat == L3DSourceFormat2D)
+        ? [NSString stringWithFormat:@"\n2D转3D引擎: %@", e.ai2D3DStatusString]
+        : @"";
+    self.statusLabel.text = [NSString stringWithFormat:@"画面源: %@ (%@)\n校准: %@  |  人眼: %@  |  已合成: %lu 帧%@",
+                             e.lastRenderBackend, resStr, calibStr, eyeStr, (unsigned long)e.renderedFrameCount, aiSuffix];
 
     UIInterfaceOrientation ori = UIInterfaceOrientationUnknown;
     if (@available(iOS 13.0, *)) {
@@ -647,18 +666,34 @@
     [self presentViewController:ac animated:YES completion:nil];
 }
 
+- (void)launchCalibrationSafelyWithBuilder:(UIViewController *(^)(void))builder {
+    if (self.isLaunchingCalib || !builder) return;
+    self.isLaunchingCalib = YES;
+    self.displaySeg.selectedSegmentIndex = L3DDisplayFormat2D;
+
+    // Safely turn OFF 3D synthesis and drain all render/decode/ANE/camera queues BEFORE opening calibration!
+    __weak L3DControlSheetVC *weakSelf = self;
+    [[L3DEngine shared] stopSynthesisAndDrainWithCompletion:^{
+        L3DControlSheetVC *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.isLaunchingCalib = NO;
+        [strongSelf.view.window makeKeyAndVisible];
+        UIViewController *vc = builder();
+        vc.modalPresentationStyle = UIModalPresentationFullScreen;
+        [strongSelf presentViewController:vc animated:YES completion:nil];
+    }];
+}
+
 - (void)onOpenAutoCalib {
-    [self.view.window makeKeyAndVisible];
-    UIViewController *vc = L3DCreateAutoCalibrationVC();
-    vc.modalPresentationStyle = UIModalPresentationFullScreen;
-    [self presentViewController:vc animated:YES completion:nil];
+    [self launchCalibrationSafelyWithBuilder:^UIViewController *{
+        return L3DCreateAutoCalibrationVC();
+    }];
 }
 
 - (void)onOpenManualCalib {
-    [self.view.window makeKeyAndVisible];
-    UIViewController *vc = L3DCreateManualCalibrationVC();
-    vc.modalPresentationStyle = UIModalPresentationFullScreen;
-    [self presentViewController:vc animated:YES completion:nil];
+    [self launchCalibrationSafelyWithBuilder:^UIViewController *{
+        return L3DCreateManualCalibrationVC();
+    }];
 }
 
 - (void)onHidePill {
@@ -679,16 +714,22 @@
 @end
 
 // ============================================================================
-// MARK: - L3DFloatingUI
+// MARK: - L3DFloatingUI (Edge-Docked Auto-Hide White Bar + Swipe Reveal)
 // ============================================================================
 
 @interface L3DFloatingUI ()
 @property (nonatomic, strong, nullable) L3DOverlayWindow *overlayWindow;
 @property (nonatomic, strong, nullable) L3DOverlayRootVC *overlayRootVC;
+@property (nonatomic, strong, nullable) UIView *handleContainer;
 @property (nonatomic, strong, nullable) UIButton *pillButton;
+@property (nonatomic, strong, nullable) UIView *edgeBarView;
 @property (nonatomic, strong, nullable) NSTimer *retryTimer;
+@property (nonatomic, strong, nullable) NSTimer *autoHideTimer;
 @property (nonatomic, assign) BOOL pillHiddenByUser;
 @property (nonatomic, assign) BOOL deferredInstallScheduled;
+@property (nonatomic, assign) BOOL isDockedToEdge;
+@property (nonatomic, assign) BOOL dockedRight;
+@property (nonatomic, assign) CGFloat handleCenterY;
 @end
 
 @implementation L3DFloatingUI
@@ -698,6 +739,9 @@
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         ui = [[L3DFloatingUI alloc] init];
+        ui.dockedRight = YES;
+        ui.isDockedToEdge = NO;
+        ui.handleCenterY = 160.0;
     });
     return ui;
 }
@@ -813,11 +857,19 @@
         win.opaque = NO;
 
         L3DOverlayRootVC *rootVC = [[L3DOverlayRootVC alloc] init];
+        __weak L3DFloatingUI *weakSelf = self;
+        rootVC.onLayoutUpdatedBlock = ^{
+            [weakSelf relayoutFloatingHandleAnimated:NO];
+        };
         win.rootViewController = rootVC;
 
+        // Floating container hosting both expanded 3D pill and docked semi-transparent white edge bar
+        UIView *container = [[UIView alloc] initWithFrame:CGRectMake(MAX(16, win.bounds.size.width - 58), 140, 46, 46)];
+        container.backgroundColor = [UIColor clearColor];
+
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-        CGFloat screenW = win.bounds.size.width;
-        btn.frame = CGRectMake(MAX(16, screenW - 60), 140, 46, 46);
+        btn.frame = container.bounds;
+        btn.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         btn.layer.cornerRadius = 23;
         btn.layer.borderWidth = 1.6;
         btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.78].CGColor;
@@ -828,26 +880,153 @@
         btn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
         [btn setTitle:@"3D" forState:UIControlStateNormal];
         [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        [btn addTarget:self action:@selector(showControlPanel) forControlEvents:UIControlEventTouchUpInside];
+        [btn addTarget:self action:@selector(onPillTap) forControlEvents:UIControlEventTouchUpInside];
+        [container addSubview:btn];
 
-        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPillPan:)];
-        [btn addGestureRecognizer:pan];
+        // Semi-transparent white edge bar (半透明小白条) shown when auto-hidden on left/right edge
+        UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(25, 10, 5, 48)];
+        bar.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.62];
+        bar.layer.cornerRadius = 2.5;
+        bar.layer.borderWidth = 0.5;
+        bar.layer.borderColor = [UIColor colorWithWhite:0.0 alpha:0.25].CGColor;
+        bar.layer.shadowColor = [UIColor blackColor].CGColor;
+        bar.layer.shadowOpacity = 0.35;
+        bar.layer.shadowRadius = 2.5;
+        bar.layer.shadowOffset = CGSizeMake(0, 1);
+        bar.userInteractionEnabled = NO;
+        bar.alpha = 0.0;
+        [container addSubview:bar];
 
-        [rootVC.view addSubview:btn];
-        rootVC.pillView = btn;
-        win.interactiveView = btn;
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onHandlePan:)];
+        [container addGestureRecognizer:pan];
+
+        UITapGestureRecognizer *dockTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onDockedBarTap)];
+        [container addGestureRecognizer:dockTap];
+
+        [rootVC.view addSubview:container];
+        rootVC.pillView = container;
+        win.interactiveView = container;
         win.hidden = NO;
 
         self.overlayRootVC = rootVC;
+        self.handleContainer = container;
         self.pillButton = btn;
+        self.edgeBarView = bar;
         self.overlayWindow = win;
+        self.handleCenterY = MAX(80.0, MIN(win.bounds.size.height - 80.0, win.bounds.size.height * 0.35));
+
+        // Thermal optimization: stop polling retryTimer once overlayWindow is successfully installed!
+        [self.retryTimer invalidate];
+        self.retryTimer = nil;
+
         [self updatePillAndEyeHUD];
+        [self relayoutFloatingHandleAnimated:NO];
+        [self scheduleAutoHideTimer];
     } else if (self.overlayWindow.windowScene != scene) {
         self.overlayWindow.windowScene = scene;
         self.overlayWindow.hidden = NO;
     }
 
-    self.pillButton.hidden = self.pillHiddenByUser;
+    self.handleContainer.hidden = self.pillHiddenByUser;
+}
+
+- (void)cancelAutoHideTimer {
+    [self.autoHideTimer invalidate];
+    self.autoHideTimer = nil;
+}
+
+- (void)scheduleAutoHideTimer {
+    [self cancelAutoHideTimer];
+    if (self.pillHiddenByUser || self.isDockedToEdge) return;
+    if (self.overlayWindow.rootViewController.presentedViewController != nil) return;
+    self.autoHideTimer = [NSTimer scheduledTimerWithTimeInterval:2.5
+                                                          target:self
+                                                        selector:@selector(dockToNearestEdgeAnimated)
+                                                        userInfo:nil
+                                                         repeats:NO];
+}
+
+- (CGFloat)clampedHandleCenterYInBounds:(CGRect)b {
+    UIEdgeInsets safe = self.overlayRootVC.view.safeAreaInsets;
+    CGFloat minY = MAX(52.0, safe.top + 36.0);
+    CGFloat maxY = MAX(minY, b.size.height - MAX(52.0, safe.bottom + 36.0));
+    return MAX(minY, MIN(maxY, self.handleCenterY));
+}
+
+- (void)relayoutFloatingHandleAnimated:(BOOL)animated {
+    UIView *parent = self.overlayRootVC.view;
+    if (!parent || !self.handleContainer) return;
+    CGRect b = parent.bounds;
+    if (b.size.width < 60 || b.size.height < 60) return;
+
+    CGFloat cy = [self clampedHandleCenterYInBounds:b];
+    self.handleCenterY = cy;
+
+    CGRect targetFrame;
+    CGRect barFrame;
+    if (self.isDockedToEdge) {
+        CGFloat touchW = 34.0;
+        CGFloat touchH = 68.0;
+        CGFloat x = self.dockedRight ? (b.size.width - touchW) : 0.0;
+        targetFrame = CGRectMake(x, round(cy - touchH * 0.5), touchW, touchH);
+        CGFloat barX = self.dockedRight ? (touchW - 5.0 - 4.0) : 4.0;
+        barFrame = CGRectMake(barX, round((touchH - 48.0) * 0.5), 5.0, 48.0);
+    } else {
+        CGFloat pillSz = 46.0;
+        CGFloat margin = 12.0;
+        CGFloat x = self.dockedRight ? (b.size.width - pillSz - margin) : margin;
+        targetFrame = CGRectMake(x, round(cy - pillSz * 0.5), pillSz, pillSz);
+        barFrame = CGRectMake(self.dockedRight ? (pillSz - 6.0) : 1.0, 0.0, 5.0, pillSz);
+    }
+
+    void (^apply)(void) = ^{
+        self.handleContainer.frame = targetFrame;
+        self.pillButton.frame = self.handleContainer.bounds;
+        self.edgeBarView.frame = barFrame;
+        self.pillButton.alpha = self.isDockedToEdge ? 0.0 : 1.0;
+        self.pillButton.userInteractionEnabled = !self.isDockedToEdge;
+        self.edgeBarView.alpha = self.isDockedToEdge ? 1.0 : 0.0;
+    };
+
+    if (animated) {
+        [UIView animateWithDuration:0.26
+                              delay:0.0
+             usingSpringWithDamping:0.86
+              initialSpringVelocity:0.3
+                            options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                         animations:apply
+                         completion:nil];
+    } else {
+        apply();
+    }
+}
+
+- (void)dockToNearestEdgeAnimated {
+    [self cancelAutoHideTimer];
+    if (self.pillHiddenByUser || self.overlayWindow.rootViewController.presentedViewController != nil) return;
+    self.isDockedToEdge = YES;
+    [self relayoutFloatingHandleAnimated:YES];
+}
+
+- (void)expandFromEdgeAnimated:(BOOL)animated {
+    self.isDockedToEdge = NO;
+    [self relayoutFloatingHandleAnimated:animated];
+    [self scheduleAutoHideTimer];
+}
+
+- (void)onDockedBarTap {
+    if (self.isDockedToEdge) {
+        [self expandFromEdgeAnimated:YES];
+    }
+}
+
+- (void)onPillTap {
+    if (self.isDockedToEdge) {
+        [self expandFromEdgeAnimated:YES];
+        return;
+    }
+    [self cancelAutoHideTimer];
+    [self showControlPanel];
 }
 
 - (void)updatePillAndEyeHUD {
@@ -862,6 +1041,12 @@
             ? [UIColor colorWithRed:0.14 green:0.65 blue:0.82 alpha:0.92]
             : [UIColor colorWithWhite:0.08 alpha:0.68];
     }
+    if (self.edgeBarView) {
+        // Subtle cyan tint on the white edge bar when 3D synthesis is active
+        self.edgeBarView.backgroundColor = active
+            ? [UIColor colorWithRed:0.55 green:0.90 blue:1.0 alpha:0.68]
+            : [UIColor colorWithWhite:1.0 alpha:0.58];
+    }
     if (self.overlayRootVC) {
         int dist = e.eyeTrackStatus;
         BOOL showDist = active && e.eyeTrackingEnabled && e.showEyeDistance;
@@ -874,23 +1059,53 @@
     }
 }
 
-- (void)onPillPan:(UIPanGestureRecognizer *)pan {
-    UIView *v = pan.view;
+- (void)onHandlePan:(UIPanGestureRecognizer *)pan {
+    UIView *v = self.handleContainer;
     UIView *parent = v.superview;
     if (!v || !parent) return;
+
     CGPoint t = [pan translationInView:parent];
-    CGPoint c = CGPointMake(v.center.x + t.x, v.center.y + t.y);
-    c.x = MAX(26, MIN(parent.bounds.size.width - 26, c.x));
-    c.y = MAX(48, MIN(parent.bounds.size.height - 48, c.y));
-    v.center = c;
-    [pan setTranslation:CGPointZero inView:parent];
+
+    if (self.isDockedToEdge) {
+        // Inward horizontal swipe from edge white bar reveals the 3D floating button
+        BOOL inwardSwipe = (self.dockedRight && t.x <= -10.0) || (!self.dockedRight && t.x >= 10.0);
+        if (inwardSwipe) {
+            [self expandFromEdgeAnimated:YES];
+            [pan setTranslation:CGPointZero inView:parent];
+        } else if (fabs(t.y) >= 4.0) {
+            // Allow vertical sliding of the edge white bar along the screen edge
+            self.handleCenterY += t.y;
+            [self relayoutFloatingHandleAnimated:NO];
+            [pan setTranslation:CGPointZero inView:parent];
+        }
+        return;
+    }
+
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        [self cancelAutoHideTimer];
+    } else if (pan.state == UIGestureRecognizerStateChanged) {
+        CGPoint c = CGPointMake(v.center.x + t.x, v.center.y + t.y);
+        c.x = MAX(26, MIN(parent.bounds.size.width - 26, c.x));
+        c.y = MAX(52, MIN(parent.bounds.size.height - 52, c.y));
+        v.center = c;
+        self.handleCenterY = c.y;
+        [pan setTranslation:CGPointZero inView:parent];
+    } else if (pan.state == UIGestureRecognizerStateEnded ||
+               pan.state == UIGestureRecognizerStateCancelled ||
+               pan.state == UIGestureRecognizerStateFailed) {
+        self.dockedRight = (v.center.x >= parent.bounds.size.width * 0.5);
+        self.handleCenterY = v.center.y;
+        [self relayoutFloatingHandleAnimated:YES];
+        [self scheduleAutoHideTimer];
+    }
 }
 
 - (void)onThreeFingerDoubleTap {
     self.pillHiddenByUser = NO;
     [self ensureOverlayWindow];
-    if (self.pillButton) {
-        self.pillButton.hidden = NO;
+    if (self.handleContainer) {
+        self.handleContainer.hidden = NO;
+        [self expandFromEdgeAnimated:YES];
     }
     [self showControlPanel];
 }
@@ -900,11 +1115,16 @@
     UIViewController *root = self.overlayWindow.rootViewController;
     if (!root || root.presentedViewController != nil) return;
 
+    [self cancelAutoHideTimer];
     L3DControlSheetVC *sheet = [[L3DControlSheetVC alloc] init];
     __weak L3DFloatingUI *weakSelf = self;
     sheet.onHidePillBlock = ^{
         weakSelf.pillHiddenByUser = YES;
-        weakSelf.pillButton.hidden = YES;
+        weakSelf.handleContainer.hidden = YES;
+        [weakSelf cancelAutoHideTimer];
+    };
+    sheet.onDismissBlock = ^{
+        [weakSelf scheduleAutoHideTimer];
     };
     [root presentViewController:sheet animated:YES completion:nil];
 }

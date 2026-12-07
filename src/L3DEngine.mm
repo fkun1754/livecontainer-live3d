@@ -1,5 +1,8 @@
 #import "L3DEngine.h"
+#import "L3DDepthEngine.h"
+#import "L3DMetalHook.h"
 #import "L3DPathAndHooks.h"
+#import "L3DVideoHook.h"
 #import "S3DApiBridge.h"
 #import <AVFoundation/AVFoundation.h>
 #import <QuartzCore/QuartzCore.h>
@@ -87,6 +90,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 @implementation L3DEngine {
     std::atomic<bool> _atomicMixDirty;
     std::atomic<bool> _atomicPlusModeDirty;
+    std::atomic<bool> _atomicTransitionPaused;
+    std::atomic<uint64_t> _transitionToken;
 }
 
 + (instancetype)shared {
@@ -134,6 +139,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _lastInType = -1;
         _atomicMixDirty.store(true);
         _atomicPlusModeDirty.store(true);
+        _atomicTransitionPaused.store(false);
+        _transitionToken.store(0);
         [self reloadSharedPreferences];
 
         [[NSNotificationCenter defaultCenter] addObserver:self
@@ -177,7 +184,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 - (void)syncBrightnessForCurrentState {
-    BOOL wantMax = (self.autoMaxBrightness && self.isActive);
+    // Keep brightness steady across brief geometry transition pauses so screen never flickers
+    BOOL wantMax = (self.autoMaxBrightness && self.displayFormat == L3DDisplayFormat3D && !self.isCalibrating);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (wantMax) {
             if (!self.hasSavedBrightness) {
@@ -202,8 +210,99 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     });
 }
 
+- (BOOL)isTransitionPaused {
+    return _atomicTransitionPaused.load(std::memory_order_acquire);
+}
+
 - (BOOL)isActive {
-    return (self.displayFormat == L3DDisplayFormat3D) && !self.isCalibrating;
+    return (self.displayFormat == L3DDisplayFormat3D) &&
+           !self.isCalibrating &&
+           !_atomicTransitionPaused.load(std::memory_order_acquire);
+}
+
+- (NSString *)ai2D3DStatusString {
+    return [L3DDepthEngine shared].engineStatusName;
+}
+
+- (void)pauseSynthesisTemporarilyForReason:(NSString *)reason resumeDelay:(NSTimeInterval)delay {
+    if (self.displayFormat != L3DDisplayFormat3D || self.isCalibrating) return;
+
+    uint64_t tok = _transitionToken.fetch_add(1, std::memory_order_acq_rel) + 1;
+    bool wasPaused = _atomicTransitionPaused.exchange(true, std::memory_order_acq_rel);
+    if (!wasPaused) {
+        L3DDiagLog(@"Temporarily pausing 3D synthesis (%@, resume in %.2fs)", reason ?: @"transition", delay);
+        L3DHideAllVideoOverlays();
+    }
+
+    NSTimeInterval clampedDelay = MAX(0.15, MIN(1.5, delay));
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(clampedDelay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (self->_transitionToken.load(std::memory_order_acquire) != tok) {
+            return; // Another transition extended the debounce window
+        }
+        L3DRefreshCachedScreenOrientation();
+        [[L3DDepthEngine shared] resetTemporalHistory];
+        self->_atomicMixDirty.store(true, std::memory_order_release);
+        self->_atomicTransitionPaused.store(false, std::memory_order_release);
+        L3DDiagLog(@"Resumed 3D synthesis after %@", reason ?: @"transition");
+        [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
+    });
+}
+
+- (void)stopSynthesisAndDrainWithCompletion:(void (^)(void))completion {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self stopSynthesisAndDrainWithCompletion:completion];
+        });
+        return;
+    }
+
+    // Cancel any pending temporary-pause resume timer
+    _transitionToken.fetch_add(1, std::memory_order_acq_rel);
+    _atomicTransitionPaused.store(false, std::memory_order_release);
+
+    // 1. Turn OFF 3D synthesis and mark calibrating immediately so no new frames enter S3dapi
+    if (self.displayFormat != L3DDisplayFormat2D) {
+        self.displayFormat = L3DDisplayFormat2D;
+    }
+    self.isCalibrating = YES;
+    L3DHideAllVideoOverlays();
+
+    // 2. Drain all async render/decode/ANE/eye-tracking queues so S3dapi & front camera are 100% idle
+    dispatch_group_t grp = dispatch_group_create();
+
+    dispatch_group_enter(grp);
+    L3DDrainVideoHookQueues(^{
+        dispatch_group_leave(grp);
+    });
+
+    dispatch_group_enter(grp);
+    L3DDrainMetalHookQueue(^{
+        dispatch_group_leave(grp);
+    });
+
+    dispatch_group_enter(grp);
+    [[L3DDepthEngine shared] drainAsyncWithCompletion:^{
+        dispatch_group_leave(grp);
+    }];
+
+    dispatch_group_enter(grp);
+    dispatch_async(self.eyeTrackQueue, ^{
+        id<L3DMS3DApiProtocol> api = self.api;
+        if (api && [api respondsToSelector:@selector(closeDetectEyes)]) {
+            [api closeDetectEyes];
+        }
+        self.eyeTrackStatus = 0;
+        // Also acquire & release renderLock to confirm no renderTexture: is mid-flight
+        [self.renderLock lock];
+        [self.renderLock unlock];
+        dispatch_group_leave(grp);
+    });
+
+    dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
+        L3DDiagLog(@"stopSynthesisAndDrainWithCompletion finished cleanly");
+        if (completion) completion();
+    });
 }
 
 - (BOOL)isPanoramaFormat {
@@ -526,6 +625,21 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     MTLPixelFormat fmt = drawable.texture.pixelFormat;
     int inType = (int)sourceFmt;
 
+    // 2D -> 3D Upgrade: Use CoreML Depth Anything V2-Small on ANE (518x294 + temporal smoothing + GPU DIBR)
+    // Generates an SBS stereo texture and feeds S3dapi with inType=1, bypassing S3dapi's heavy 66MB TFLite!
+    id<MTLTexture> depthSBSTex = nil;
+    if (!forCalibMode && sourceFmt == L3DSourceFormat2D) {
+        L3DDepthEngine *depthEngine = [L3DDepthEngine shared];
+        [depthEngine prepareWithDevice:dev];
+        depthSBSTex = [depthEngine synthesizeSBSTextureFromInput:inputTexture
+                                                        device:dev
+                                                      swapEyes:self.swapEyes
+                                                      plusMode:self.plusModeEnabled];
+        if (depthSBSTex) {
+            inType = (int)L3DSourceFormatLR; // Feed pre-warped SBS directly to S3dapi lenticular weaver!
+        }
+    }
+
     // Non-blocking tryLock on normal playback prevents frame pile-up / UI freeze under heavy AI load
     if (forCalibMode) {
         [self.renderLock lock];
@@ -533,7 +647,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         return NO;
     }
 
-    if (!self.api || (!forCalibMode && self.isCalibrating)) {
+    if (!self.api || (!forCalibMode && !self.isActive)) {
         [self.renderLock unlock];
         return NO;
     }
@@ -616,8 +730,13 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         renderViewW = MAX(2, viewW - 2);
     }
 
-    id<MTLTexture> texToRender = forCalibMode ? inputTexture
-                                              : [self swapEyesTextureIfNeeded:inputTexture device:dev sourceFmt:sourceFmt];
+    id<MTLTexture> texToRender = inputTexture;
+    if (depthSBSTex) {
+        // Depth Anything V2 DIBR shader already applied swapEyes with zero extra blit cost
+        texToRender = depthSBSTex;
+    } else if (!forCalibMode) {
+        texToRender = [self swapEyesTextureIfNeeded:inputTexture device:dev sourceFmt:sourceFmt];
+    }
 
     [self.api setDrawable:drawable renderPassDescriptor:renderPassDescriptor];
     int res = [self.api RenderByTextureId:texToRender
@@ -658,8 +777,13 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     _displayFormat = displayFormat;
     _atomicMixDirty.store(true, std::memory_order_release);
     if (displayFormat == L3DDisplayFormat3D) {
+        [[L3DDepthEngine shared] resetTemporalHistory];
         dispatch_async(self.eyeTrackQueue, ^{
-            [self ensureInitializedWithDevice:MTLCreateSystemDefaultDevice()];
+            id<MTLDevice> dev = self.device ?: MTLCreateSystemDefaultDevice();
+            [self ensureInitializedWithDevice:dev];
+            if (self.sourceFormat == L3DSourceFormat2D && dev) {
+                [[L3DDepthEngine shared] prepareWithDevice:dev];
+            }
             [self updateEyeTrackingState];
         });
     } else {
@@ -674,6 +798,13 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 - (void)setSourceFormat:(L3DSourceFormat)sourceFormat {
     _sourceFormat = sourceFormat;
     _atomicMixDirty.store(true, std::memory_order_release);
+    if (sourceFormat == L3DSourceFormat2D) {
+        [[L3DDepthEngine shared] resetTemporalHistory];
+        id<MTLDevice> dev = self.device ?: MTLCreateSystemDefaultDevice();
+        if (dev) {
+            [[L3DDepthEngine shared] prepareWithDevice:dev];
+        }
+    }
     if ([self isPanoramaFormat]) {
         [self operatePanoramaRatioX:0.0f ratioY:0.0f fov:80.0f];
     }
@@ -749,7 +880,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 - (void)updateEyeTrackingState {
-    BOOL shouldRun = (self.eyeTrackingEnabled && self.isActive);
+    // Keep front camera running across brief geometry transition pauses to avoid camera restart overhead
+    BOOL shouldRun = (self.eyeTrackingEnabled && self.displayFormat == L3DDisplayFormat3D && !self.isCalibrating);
     dispatch_async(self.eyeTrackQueue, ^{
         if (shouldRun) {
             AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];

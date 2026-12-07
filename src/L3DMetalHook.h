@@ -13,4 +13,7 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer);
 // Installs CAMetalLayer & MTLCommandBuffer hooks for games, emulators, and Metal players.
 void L3DInstallMetalHooks(void);
 
+// Drains MetalHook's background 3D render queue before launching calibration.
+void L3DDrainMetalHookQueue(void (^completion)(void));
+
 NS_ASSUME_NONNULL_END

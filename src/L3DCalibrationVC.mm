@@ -3,16 +3,48 @@
 #import "L3DEngine.h"
 #import "L3DMetalHook.h"
 #import "L3DPathAndHooks.h"
+#import "S3DApiBridge.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <Metal/Metal.h>
 #import <MetalKit/MetalKit.h>
+#import <exception>
+
+// Helper: Request iOS 16+ LandscapeRight geometry update so calibration always matches official landscape lenticular layout
+static void L3DRequestLandscapeGeometryForVC(UIViewController *vc) {
+    if (!vc) return;
+    if (@available(iOS 16.0, *)) {
+        [vc setNeedsUpdateOfSupportedInterfaceOrientations];
+        [vc.presentingViewController setNeedsUpdateOfSupportedInterfaceOrientations];
+        UIWindowScene *ws = vc.view.window.windowScene;
+        if (!ws) {
+            for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+                if ([s isKindOfClass:[UIWindowScene class]] &&
+                    ((UIWindowScene *)s).activationState == UISceneActivationStateForegroundActive) {
+                    ws = (UIWindowScene *)s;
+                    break;
+                }
+            }
+        }
+        if (ws) {
+            UIWindowSceneGeometryPreferencesIOS *prefs =
+                [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscapeRight];
+            [ws requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError * _Nonnull error) {
+                if (error) {
+                    L3DDiagLog(@"Calibration landscape geometry request note: %@", error.localizedDescription);
+                }
+            }];
+        }
+    }
+}
 
 // ============================================================================
-// MARK: - 1. 1:1 Official Auto Calibration (AJAtViewController, Landscape)
+// MARK: - 1. 1:1 Official Auto Calibration (AJAtViewController, Isolated MS3DApi)
 // ============================================================================
 
 @interface L3DAutoCalibVC : UIViewController <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property (nonatomic, strong, nullable) id<L3DMS3DApiProtocol> calibApi;
+@property (nonatomic, strong) NSLock *calibLock;
 @property (nonatomic, strong) UIView *patternContainer;
 @property (nonatomic, strong) UIView *guideOverlay;
 @property (nonatomic, strong) UILabel *titleLabel;
@@ -23,6 +55,7 @@
 @property (nonatomic, strong) dispatch_queue_t cameraQueue;
 @property (nonatomic, assign) BOOL isRunning;
 @property (nonatomic, assign) BOOL isFinished;
+@property (nonatomic, assign) BOOL didTeardown;
 @property (nonatomic, assign) BOOL switchedToVGA;
 @property (nonatomic, assign) BOOL switchingPreset;
 @property (nonatomic, assign) NSInteger frameCounter;
@@ -36,6 +69,7 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor blackColor];
+    self.calibLock = [[NSLock alloc] init];
     self.cameraQueue = dispatch_queue_create("com.live3d.autocalib.camera", DISPATCH_QUEUE_SERIAL);
     self.lastStatusLogged = -999;
     self.savedBrightness = [UIScreen mainScreen].brightness;
@@ -129,13 +163,33 @@
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    self.didTeardown = NO;
     L3DEnsureAppDelegateWindowMethod();
     [L3DEngine shared].isCalibrating = YES;
     L3DSetForceLandscapeForCalibration(YES);
+    L3DRequestLandscapeGeometryForVC(self);
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    L3DRequestLandscapeGeometryForVC(self);
+}
+
+- (void)teardownIsolatedCalibApi {
+    [self.calibLock lock];
+    id<L3DMS3DApiProtocol> api = self.calibApi;
+    self.calibApi = nil;
+    if (api && [api respondsToSelector:@selector(shutDown)]) {
+        [api shutDown];
+    }
+    [self.calibLock unlock];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    if (self.didTeardown) return;
+    self.didTeardown = YES;
+
     [self stopCamera];
     [UIScreen mainScreen].brightness = self.savedBrightness;
     [UIApplication sharedApplication].idleTimerDisabled = NO;
@@ -145,8 +199,11 @@
         }
         [sub removeFromSuperview];
     }
-    [L3DEngine shared].isCalibrating = NO;
+    [self teardownIsolatedCalibApi];
+
     L3DSetForceLandscapeForCalibration(NO);
+    [L3DEngine shared].isCalibrating = NO;
+    [[L3DEngine shared] reloadAfterCalibrationSync];
 }
 
 - (BOOL)shouldAutorotate { return YES; }
@@ -163,6 +220,7 @@
 
 - (void)onStartAutoCalib {
     L3DEnsureAppDelegateWindowMethod();
+    L3DRequestLandscapeGeometryForVC(self);
 
     AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
     if (auth == AVAuthorizationStatusNotDetermined) {
@@ -199,12 +257,43 @@
         }
         [sub removeFromSuperview];
     }
+    [self teardownIsolatedCalibApi];
 
-    int initRet = [[L3DEngine shared] autoAdjustInitWithView:self.patternContainer];
+    int initRet = -1;
+    if (L3DLoadS3DApiAndInstallResourceHooks()) {
+        Class apiCls = L3DGetMS3DApiClass();
+        if (apiCls) {
+            id<L3DMS3DApiProtocol> api = [[apiCls alloc] init];
+            if (api && [api respondsToSelector:@selector(AutoAdjustInit:)]) {
+                [self.calibLock lock];
+                L3DSetSpoofBundleIDOnCurrentThread(YES);
+                initRet = [api AutoAdjustInit:self.patternContainer];
+                L3DSetSpoofBundleIDOnCurrentThread(NO);
+                if (initRet >= 0 && [api respondsToSelector:@selector(SetTextureMixParam:texturewidth:textureHeight:outTextureType:displaywidth:displayHeight:outscaleType:orientation:)]) {
+                    CGRect nb = [UIScreen mainScreen].nativeBounds;
+                    int maxSide = (int)round(MAX(nb.size.width, nb.size.height));
+                    int minSide = (int)round(MIN(nb.size.width, nb.size.height));
+                    [api SetTextureMixParam:1
+                               texturewidth:maxSide
+                              textureHeight:minSide
+                             outTextureType:0
+                               displaywidth:maxSide
+                              displayHeight:maxSide
+                               outscaleType:1
+                                orientation:0];
+                }
+                if (initRet >= 0) {
+                    self.calibApi = api;
+                }
+                [self.calibLock unlock];
+            }
+        }
+    }
+
     [self markAllMetalLayersUnder:self.patternContainer.layer];
-    [self.calibLog appendFormat:@"AutoAdjustInit ret=%d container=%.0fx%.0f\n",
+    [self.calibLog appendFormat:@"Isolated AutoAdjustInit ret=%d container=%.0fx%.0f\n",
      initRet, self.patternContainer.bounds.size.width, self.patternContainer.bounds.size.height];
-    L3DDiagLog(@"AutoAdjustInit returned %d (container=%.0fx%.0f)",
+    L3DDiagLog(@"Isolated AutoAdjustInit returned %d (container=%.0fx%.0f)",
                initRet, self.patternContainer.bounds.size.width, self.patternContainer.bounds.size.height);
 
     if (initRet < 0) {
@@ -238,7 +327,6 @@
 }
 
 - (void)startFrontCamera {
-    // Run session configuration on a global queue (never on cameraQueue to avoid start/stop deadlocks)
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         AVCaptureSession *session = [[AVCaptureSession alloc] init];
         [session beginConfiguration];
@@ -303,7 +391,6 @@
     AVCaptureSession *session = self.captureSession;
     if (!session) return;
     self.switchingPreset = YES;
-    // CRITICAL: Must run off self.cameraQueue — calling stopRunning inside captureOutput: DEADLOCKS!
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         L3DDiagLog(@"AutoAdjust status=7 -> async switch camera preset to 640x480 (startVga)");
         if (session.isRunning) [session stopRunning];
@@ -321,7 +408,6 @@
     });
 }
 
-// 1:1 with official AJAtViewController::imageFromPixelBuffer: (Y-plane grayscale from '420f')
 - (nullable UIImage *)imageFromPixelBuffer:(CVImageBufferRef)pixelBuffer {
     CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
     UIImage *image = nil;
@@ -379,7 +465,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
        fromConnection:(AVCaptureConnection *)connection {
     if (!self.isRunning || self.isFinished || self.switchingPreset) return;
 
-    // Official AJAtViewController cadence: process every 5th camera frame
     self.frameCounter += 1;
     if (self.frameCounter < 5) return;
     self.frameCounter = 0;
@@ -390,17 +475,28 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     UIImage *uiImg = [self imageFromPixelBuffer:pixelBuffer];
     if (!uiImg) return;
 
-    int status = [[L3DEngine shared] autoAdjustProcessImage:uiImg];
+    int status = 0;
+    [self.calibLock lock];
+    id<L3DMS3DApiProtocol> api = self.calibApi;
+    if (api && [api respondsToSelector:@selector(AutoAdjustProcess:)]) {
+        try {
+            status = [api AutoAdjustProcess:uiImg];
+        } catch (const std::exception &ex) {
+            L3DDiagLog(@"AutoAdjustProcess caught C++ exception: %s", ex.what());
+            status = 0;
+        } catch (...) {
+            L3DDiagLog(@"AutoAdjustProcess caught unknown C++ exception");
+            status = 0;
+        }
+    }
+    [self.calibLock unlock];
+
     [self.calibLog appendFormat:@"frame(%dx%d) status=%d\n", (int)uiImg.size.width, (int)uiImg.size.height, status];
     if (status != self.lastStatusLogged) {
         self.lastStatusLogged = status;
         L3DDiagLog(@"AutoAdjustProcess status=%d (img=%.0fx%.0f)", status, uiImg.size.width, uiImg.size.height);
     }
 
-    // Verified from AJAtViewController disassembly:
-    //   status == 7  -> switch to 640x480 VGA
-    //   status == 10 -> calibration complete & save (NOTE: status == 1 is intermediate progress!)
-    //   status < 0   -> failure
     if (status == 7 && !self.switchedToVGA) {
         self.switchedToVGA = YES;
         [self.calibLog appendString:@"-> startVgaAsync\n"];
@@ -409,7 +505,11 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     } else if (status == 10) {
         self.isFinished = YES;
         [self stopCamera];
-        [[L3DEngine shared] saveCalibration];
+        [self.calibLock lock];
+        if (self.calibApi && [self.calibApi respondsToSelector:@selector(setSave)]) {
+            [self.calibApi setSave];
+        }
+        [self.calibLock unlock];
         [self.calibLog appendString:@"-> SUCCESS (status=10)\n"];
         [self flushCalibLog];
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -440,17 +540,31 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 @end
 
 // ============================================================================
-// MARK: - 2. 1:1 Official Manual Calibration V2 (Notice + 3 Steps, Landscape)
+// MARK: - 2. 1:1 Official Manual Calibration V2 (TDHandAdjust2ViewV2 + V3DMTKView)
 // ============================================================================
 
 @interface L3DManualCalibVC : UIViewController <MTKViewDelegate>
+@property (nonatomic, strong, nullable) id<L3DMS3DApiProtocol> calibApi;
+@property (nonatomic, strong) NSLock *calibLock;
+@property (nonatomic, strong) dispatch_queue_t eyeQueue;
 @property (nonatomic, strong) MTKView *mtkView;
 @property (nonatomic, strong, nullable) id<MTLTexture> currentTexture;
 @property (nonatomic, strong, nullable) id<MTLTexture> giraffeTexture;
 @property (nonatomic, assign) NSInteger step; // 1 = Rotate + H-Line, 2 = CotFix + V-Lines, 3 = Move + Giraffe
 
 @property (nonatomic, assign) double initLcdRotate;
+@property (nonatomic, assign) double userRotateStepVal;
+@property (nonatomic, assign) double handADCotFixStepVal;
 @property (nonatomic, assign) double initLcdMove;
+@property (nonatomic, assign) int calibEyeStatus;
+@property (nonatomic, assign) CGFloat savedBrightness;
+@property (nonatomic, assign) BOOL didTeardown;
+
+// Isolated SetTextureMixParam tracking (1:1 official V3DMTKView: outscaleType=0, orientation=0)
+@property (nonatomic, assign) int lastDrawW;
+@property (nonatomic, assign) int lastDrawH;
+@property (nonatomic, assign) int lastOri;
+@property (nonatomic, assign) BOOL mixParamsValid;
 
 @property (nonatomic, strong) UIView *hudContainer;
 @property (nonatomic, strong) UIView *noticeOverlay;
@@ -476,6 +590,10 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor blackColor];
+    self.calibLock = [[NSLock alloc] init];
+    self.eyeQueue = dispatch_queue_create("com.live3d.manualcalib.eye", DISPATCH_QUEUE_SERIAL);
+    self.savedBrightness = [UIScreen mainScreen].brightness;
+    self.lastOri = -1;
 
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     self.mtkView = [[MTKView alloc] initWithFrame:self.view.bounds device:device];
@@ -491,11 +609,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     }
     [self.view addSubview:self.mtkView];
 
-    L3DEngine *e = [L3DEngine shared];
-    [e ensureInitializedWithDevice:device];
-    self.initLcdRotate = e.userRotate;
-    self.initLcdMove = e.userMove;
-
+    [self initIsolatedCalibApiWithDevice:device];
     [self loadGiraffeTexture];
     [self buildOfficialV2HUD];
     [self buildNoticeOverlay];
@@ -508,20 +622,127 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                                                     repeats:YES];
 }
 
+// 1:1 with official V3DMTKView::initWithFrame:withIsManualCalibration:YES
+// Uses an isolated MS3DApi initialized via InitMetalWithDebug:uuid: + live eye tracking ON!
+- (void)initIsolatedCalibApiWithDevice:(id<MTLDevice>)device {
+    if (!device || !L3DLoadS3DApiAndInstallResourceHooks()) return;
+    Class apiCls = L3DGetMS3DApiClass();
+    if (!apiCls) return;
+
+    id<L3DMS3DApiProtocol> api = [[apiCls alloc] init];
+    if (!api) return;
+
+    NSString *savedUUID = [[L3DEngine shared] readUUIDFromLocalConfig];
+    int ret = -1;
+    L3DSetSpoofBundleIDOnCurrentThread(YES);
+    if ([api respondsToSelector:@selector(InitMetalWithDebug:uuid:)]) {
+        ret = [api InitMetalWithDebug:device uuid:(savedUUID ?: @"")];
+    }
+    if (ret <= 0 && [api respondsToSelector:@selector(InitMetalWithDebug:)]) {
+        ret = [api InitMetalWithDebug:device];
+    }
+    if (ret <= 0 && savedUUID.length && [api respondsToSelector:@selector(InitMetalWithUUID:uuid:)]) {
+        ret = [api InitMetalWithUUID:device uuid:savedUUID];
+    }
+    if (ret <= 0 && [api respondsToSelector:@selector(InitMetal:)]) {
+        ret = [api InitMetal:device];
+    }
+    L3DSetSpoofBundleIDOnCurrentThread(NO);
+
+    L3DDiagLog(@"ManualCalib isolated InitMetalWithDebug ret=%d uuid=%@", ret, savedUUID ?: @"(none)");
+    if (ret <= 0) return;
+
+    [self.calibLock lock];
+    self.calibApi = api;
+    self.initLcdRotate = [api respondsToSelector:@selector(getUserRotate)] ? [api getUserRotate] : 0.0;
+    double stepVal = [api respondsToSelector:@selector(getUserRotateStep)] ? [api getUserRotateStep] : 0.01;
+    self.userRotateStepVal = (stepVal > 0.0) ? stepVal : 0.01;
+    double cotStep = [api respondsToSelector:@selector(getHandADCotFix)] ? [api getHandADCotFix] : 0.0001;
+    self.handADCotFixStepVal = (cotStep != 0.0) ? cotStep : 0.0001;
+    self.initLcdMove = [api respondsToSelector:@selector(getUserMove)] ? [api getUserMove] : 0.0;
+    self.mixParamsValid = NO;
+
+    __weak L3DManualCalibVC *weakSelf = self;
+    if ([api respondsToSelector:@selector(SetEyesStatusCallback:)]) {
+        [api SetEyesStatusCallback:^(int status) {
+            weakSelf.calibEyeStatus = status;
+        }];
+    }
+    [self.calibLock unlock];
+
+    // CRITICAL: Official TDHandAdjust2ViewV2 keeps live eye tracking ON during manual calibration!
+    [self startCalibEyeTracking];
+}
+
+- (void)startCalibEyeTracking {
+    dispatch_async(self.eyeQueue, ^{
+        AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+        if (auth == AVAuthorizationStatusNotDetermined) {
+            [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
+                if (granted) [self startCalibEyeTracking];
+            }];
+            return;
+        }
+        if (auth != AVAuthorizationStatusAuthorized) return;
+        id<L3DMS3DApiProtocol> api = self.calibApi;
+        if (api && [api respondsToSelector:@selector(openDetectEyes)]) {
+            [api openDetectEyes];
+            L3DDiagLog(@"ManualCalib live eye tracking started (openDetectEyes)");
+        }
+    });
+}
+
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    self.didTeardown = NO;
     [L3DEngine shared].isCalibrating = YES;
     L3DSetForceLandscapeForCalibration(YES);
+    L3DRequestLandscapeGeometryForVC(self);
+    [UIScreen mainScreen].brightness = 1.0;
+    [UIApplication sharedApplication].idleTimerDisabled = YES;
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    L3DRequestLandscapeGeometryForVC(self);
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    if (self.didTeardown) return;
+    self.didTeardown = YES;
+
     [self.eyeTimer invalidate];
     self.eyeTimer = nil;
     self.mtkView.paused = YES;
     self.mtkView.delegate = nil;
-    [L3DEngine shared].isCalibrating = NO;
+
+    [UIScreen mainScreen].brightness = self.savedBrightness;
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
+
+    [self.calibLock lock];
+    id<L3DMS3DApiProtocol> api = self.calibApi;
+    self.calibApi = nil;
+    [self.calibLock unlock];
+
+    if (api) {
+        dispatch_async(self.eyeQueue, ^{
+            if ([api respondsToSelector:@selector(closeDetectEyes)]) {
+                [api closeDetectEyes];
+            }
+            if ([api respondsToSelector:@selector(handAdjust:)]) {
+                [api handAdjust:0];
+            }
+            if ([api respondsToSelector:@selector(shutDown)]) {
+                [api shutDown];
+            }
+            L3DDiagLog(@"ManualCalib isolated MS3DApi shutDown complete");
+        });
+    }
+
     L3DSetForceLandscapeForCalibration(NO);
+    [L3DEngine shared].isCalibrating = NO;
+    [[L3DEngine shared] reloadAfterCalibrationSync];
 }
 
 - (BOOL)shouldAutorotate { return YES; }
@@ -553,8 +774,14 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 - (nullable id<MTLTexture>)loadOfficialHandAdjustTexture {
     NSString *path = L3DPathForResourceFile(@"adjust08.png");
-    if (path) {
-        id<MTLTexture> tex = [[L3DEngine shared] createHandAdjustTextureWithPath:path device:self.mtkView.device];
+    if (path && self.mtkView.device) {
+        [self.calibLock lock];
+        id<MTLTexture> tex = nil;
+        if (self.calibApi && [self.calibApi respondsToSelector:@selector(setHandADImagePath:mtkDevice:)]) {
+            tex = [self.calibApi setHandADImagePath:path mtkDevice:self.mtkView.device];
+        }
+        self.mixParamsValid = NO;
+        [self.calibLock unlock];
         if (tex) return tex;
     }
     return self.giraffeTexture;
@@ -704,9 +931,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
     UILabel *body = [[UILabel alloc] init];
     body.text =
-        @"1. 保持光线充足，双眼水平正视屏幕中央，观看距离约 350–450mm。\n"
-        @"2. 第 1 步（角度）：调节左侧滑杆使条纹与水平绿线平行对齐。\n"
-        @"3. 第 2 步（节距）：调节左侧滑杆使竖向明暗条纹与垂直绿线平行。\n"
+        @"1. 横握手机（前置镜头在左侧），双眼水平正视屏幕中央，观看距离约 350–450mm。\n"
+        @"2. 第 1 步（角度）：调节左侧滑杆，使红色水平线连续笔直并与绿线对齐。\n"
+        @"3. 第 2 步（节距）：调节左侧滑杆，使竖向明暗条纹与垂直绿线平行。\n"
         @"4. 第 3 步（相位）：微调 3D 长颈鹿至立体清晰、无重影后点击保存。\n"
         @"5. 可点击加减号按钮做正负 1 步精密微调。";
     body.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
@@ -756,6 +983,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 - (void)onDismissNotice {
     self.noticeOverlay.hidden = YES;
+    L3DRequestLandscapeGeometryForVC(self);
 }
 
 - (void)viewDidLayoutSubviews {
@@ -802,7 +1030,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 }
 
 - (void)refreshEyeDistance {
-    int st = [L3DEngine shared].eyeTrackStatus;
+    int st = self.calibEyeStatus;
     if (st > 0) {
         self.eyeDistLabel.text = [NSString stringWithFormat:@"人眼 %dmm", st];
     } else {
@@ -811,24 +1039,37 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 }
 
 - (void)updateParamLabel {
-    L3DEngine *e = [L3DEngine shared];
     double v = self.verticalSlider.value;
+    double rot = 0.0, mov = 0.0;
+    [self.calibLock lock];
+    if (self.calibApi) {
+        if ([self.calibApi respondsToSelector:@selector(getUserRotate)]) rot = [self.calibApi getUserRotate];
+        if ([self.calibApi respondsToSelector:@selector(getUserMove)]) mov = [self.calibApi getUserMove];
+    }
+    [self.calibLock unlock];
+
     if (self.step == 1) {
-        self.paramLabel.text = [NSString stringWithFormat:@"滑:%+.0f Rot:%.4f", v, e.userRotate];
+        self.paramLabel.text = [NSString stringWithFormat:@"滑:%+.0f Rot:%.4f", v, rot];
     } else if (self.step == 2) {
         self.paramLabel.text = [NSString stringWithFormat:@"滑:%+.0f CotFix", v];
     } else {
-        self.paramLabel.text = [NSString stringWithFormat:@"滑:%+.0f Mov:%.3f", v, e.userMove];
+        self.paramLabel.text = [NSString stringWithFormat:@"滑:%+.0f Mov:%.3f", v, mov];
     }
 }
 
 - (void)enterStep:(NSInteger)step {
     self.step = step;
-    L3DEngine *e = [L3DEngine shared];
     self.verticalSlider.value = 0.0f;
 
+    [self.calibLock lock];
+    if (self.calibApi && [self.calibApi respondsToSelector:@selector(handAdjust:)]) {
+        int mode = (step == 1) ? 1 : ((step == 2) ? 2 : 0);
+        [self.calibApi handAdjust:mode];
+    }
+    self.mixParamsValid = NO;
+    [self.calibLock unlock];
+
     if (step == 1) {
-        [e beginManualAdjustStep:1];
         self.currentTexture = [self loadOfficialHandAdjustTexture];
         self.guideLineV1.hidden = YES;
         self.guideLineV2.hidden = YES;
@@ -836,9 +1077,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         self.prevBtn.hidden = YES;
         self.nextBtn.hidden = NO;
         self.saveBtn.hidden = YES;
-        self.hintLabel.text = @"第 1/3 步：拖动左侧滑杆，使方块内条纹与水平绿线对齐";
+        self.hintLabel.text = @"第 1/3 步：拖动左侧滑杆，使红色水平线连续对齐并与绿线平行";
     } else if (step == 2) {
-        [e beginManualAdjustStep:2];
         self.currentTexture = [self loadOfficialHandAdjustTexture];
         self.guideLineV1.hidden = NO;
         self.guideLineV2.hidden = NO;
@@ -848,7 +1088,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         self.saveBtn.hidden = YES;
         self.hintLabel.text = @"第 2/3 步：微调左侧滑杆，使竖向明暗条纹与垂直绿线平行";
     } else {
-        [e beginManualAdjustStep:0];
         self.currentTexture = self.giraffeTexture;
         self.guideLineV1.hidden = YES;
         self.guideLineV2.hidden = YES;
@@ -862,15 +1101,24 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 }
 
 - (void)applySliderValue {
-    L3DEngine *e = [L3DEngine shared];
     double rate = (double)self.verticalSlider.value;
-    if (self.step == 1) {
-        [e setUserRotate:(self.initLcdRotate + rate * e.userRotateStep * 3.0)];
-    } else if (self.step == 2) {
-        [e setHandADCotFix:(rate * e.handADCotFix)];
-    } else {
-        [e setUserMove:(self.initLcdMove + rate * 0.03)];
+    [self.calibLock lock];
+    if (self.calibApi) {
+        if (self.step == 1) {
+            if ([self.calibApi respondsToSelector:@selector(setUserRotate:)]) {
+                [self.calibApi setUserRotate:(self.initLcdRotate + rate * self.userRotateStepVal * 3.0)];
+            }
+        } else if (self.step == 2) {
+            if ([self.calibApi respondsToSelector:@selector(setHandADCotFix:)]) {
+                [self.calibApi setHandADCotFix:(rate * self.handADCotFixStepVal)];
+            }
+        } else {
+            if ([self.calibApi respondsToSelector:@selector(setUserMove:)]) {
+                [self.calibApi setUserMove:(self.initLcdMove + rate * 0.03)];
+            }
+        }
     }
+    [self.calibLock unlock];
     [self updateParamLabel];
 }
 
@@ -890,33 +1138,81 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 - (void)onPrev { if (self.step > 1) [self enterStep:self.step - 1]; }
 - (void)onNext { if (self.step < 3) [self enterStep:self.step + 1]; }
 - (void)onSave {
-    [[L3DEngine shared] saveCalibration];
+    [self.calibLock lock];
+    if (self.calibApi) {
+        if ([self.calibApi respondsToSelector:@selector(handADSave)]) [self.calibApi handADSave];
+        if ([self.calibApi respondsToSelector:@selector(setSave)]) [self.calibApi setSave];
+        if ([self.calibApi respondsToSelector:@selector(handAdjust:)]) [self.calibApi handAdjust:0];
+    }
+    [self.calibLock unlock];
+    [[L3DEngine shared] saveSharedPreferences];
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 - (void)onCancel {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
-- (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {}
+- (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {
+    [self.calibLock lock];
+    self.mixParamsValid = NO;
+    [self.calibLock unlock];
+}
 
+// 1:1 Official V3DMTKView(isManualCalibration:YES) Metal Draw Path:
+// - Uses isolated self.calibApi (InitMetalWithDebug:uuid:)
+// - ALWAYS outscaleType = 0 (满屏) so Step 1 red calibration line aligns 1:1 with lenticular pitch!
+// - displaywidth = MAX(nativeBounds), displayHeight = MIN(nativeBounds), inTextureType = 1 (3D LR)
 - (void)drawInMTKView:(MTKView *)view {
     id<MTLTexture> tex = self.currentTexture;
     if (!tex) return;
     id<CAMetalDrawable> drawable = view.currentDrawable;
     MTLRenderPassDescriptor *rpd = view.currentRenderPassDescriptor;
-    if (!drawable || !rpd) return;
+    if (!drawable || !rpd || !drawable.texture) return;
 
-    CGSize ds = view.drawableSize;
-    BOOL isLandscape = (ds.width > ds.height);
-    CGRect fullPx = CGRectMake(0, 0, ds.width, ds.height);
-    [[L3DEngine shared] renderTexture:tex
-                           toDrawable:drawable
-                 renderPassDescriptor:rpd
-                           viewRectPx:fullPx
-                          isLandscape:isLandscape
-                       overrideSource:L3DSourceFormatLR
-                         forCalibMode:YES
-                              backend:@"Calibration"];
+    int drawW = (int)drawable.texture.width;
+    int drawH = (int)drawable.texture.height;
+    if (drawW < 2 || drawH < 2) return;
+
+    CGRect nb = [UIScreen mainScreen].nativeBounds;
+    int maxSide = (int)round(MAX(nb.size.width, nb.size.height));
+    int minSide = (int)round(MIN(nb.size.width, nb.size.height));
+    int ori = (drawW >= drawH) ? 0 : 1; // Normal forced landscape => 0
+
+    [self.calibLock lock];
+    id<L3DMS3DApiProtocol> api = self.calibApi;
+    if (!api) {
+        [self.calibLock unlock];
+        return;
+    }
+
+    if (!self.mixParamsValid || drawW != self.lastDrawW || drawH != self.lastDrawH || ori != self.lastOri) {
+        [api setDrawable:nil renderPassDescriptor:nil];
+        int mixRet = [api SetTextureMixParam:1
+                                texturewidth:drawW
+                               textureHeight:drawH
+                              outTextureType:0
+                                displaywidth:maxSide
+                               displayHeight:minSide
+                                outscaleType:0 // CRITICAL: official manual calibration ALWAYS uses 0 (满屏)!
+                                 orientation:ori
+                            colorPixelFormat:drawable.texture.pixelFormat];
+        L3DDiagLog(@"ManualCalib SetTextureMixParam ret=%d step=%ld drw=%dx%d scr=%dx%d ori=%d outscale=0",
+                   mixRet, (long)self.step, drawW, drawH, maxSide, minSide, ori);
+        self.lastDrawW = drawW;
+        self.lastDrawH = drawH;
+        self.lastOri = ori;
+        self.mixParamsValid = YES;
+    }
+
+    [api setDrawable:drawable renderPassDescriptor:rpd];
+    [api RenderByTextureId:tex
+             inTextureType:1
+                     viewX:0
+                     viewY:0
+                     viewW:drawW
+                     viewH:drawH];
+    [api setDrawable:nil renderPassDescriptor:nil];
+    [self.calibLock unlock];
 }
 
 @end

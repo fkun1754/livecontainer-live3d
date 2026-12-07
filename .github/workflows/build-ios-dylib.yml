@@ -33,3 +33,42 @@ jobs:
           path: |
             build/Live3D.dylib
             build/Live3DPrototype
+
+  build-depth-model:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Cache compiled DepthAnythingV2Small.mlmodelc
+        id: cache-model
+        uses: actions/cache@v4
+        with:
+          path: build/DepthAnythingV2Small.mlmodelc
+          key: dav2-small-518x294-fp16-v1-${{ hashFiles('scripts/export_depth_anything_v2_coreml.py') }}
+
+      - name: Set up Python 3.11
+        if: steps.cache-model.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PyTorch, Transformers, CoreMLTools
+        if: steps.cache-model.outputs.cache-hit != 'true'
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install torch==2.4.1 torchvision==0.19.1 transformers==4.45.2 coremltools==8.0 numpy==1.26.4 pillow
+
+      - name: Export & compile DepthAnythingV2Small (518x294 FP16 ANE)
+        if: steps.cache-model.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p build
+          python3 scripts/export_depth_anything_v2_coreml.py --width 518 --height 294 --output build/DepthAnythingV2Small.mlpackage
+          xcrun coremlcompiler compile build/DepthAnythingV2Small.mlpackage build/
+          ls -lh build/DepthAnythingV2Small.mlmodelc
+
+      - name: Upload compiled DepthAnythingV2Small.mlmodelc
+        uses: actions/upload-artifact@v4
+        with:
+          name: DepthAnythingV2Small-mlmodelc
+          path: build/DepthAnythingV2Small.mlmodelc
