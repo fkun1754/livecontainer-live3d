@@ -87,6 +87,10 @@ void L3DRefreshCachedScreenOrientation(void);
 // before launching Auto/Manual calibration (prevents crashes when opening calibration while 3D is active).
 - (void)stopSynthesisAndDrainWithCompletion:(void (^)(void))completion;
 
+// Preserves host app's idleTimerDisabled rule across calibration screens
+- (void)notifyUserInteractionIfIdlePaused;
+void L3DSetCalibrationIdleTimerOverride(BOOL active, BOOL * _Nullable outSavedHostState);
+
 // Render an input BGRA8Unorm MTLTexture into a CAMetalDrawable using verified 1:1 V3DMTKView params:
 // - displaywidth/displayHeight = ALWAYS MAX/MIN of nativeBounds (NEVER swapped in portrait!)
 // - texturewidth/textureHeight = drawable.texture.width/height

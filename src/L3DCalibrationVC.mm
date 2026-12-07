@@ -192,7 +192,7 @@ static void L3DRequestLandscapeGeometryForVC(UIViewController *vc) {
 
     [self stopCamera];
     [UIScreen mainScreen].brightness = self.savedBrightness;
-    [UIApplication sharedApplication].idleTimerDisabled = NO;
+    L3DSetCalibrationIdleTimerOverride(NO, NULL);
     for (UIView *sub in self.patternContainer.subviews) {
         if ([sub isKindOfClass:[MTKView class]]) {
             ((MTKView *)sub).paused = YES;
@@ -248,8 +248,9 @@ static void L3DRequestLandscapeGeometryForVC(UIViewController *vc) {
     self.lastStatusLogged = -999;
     self.calibLog = [NSMutableString stringWithString:@"[Live3D AutoCalib] start\n"];
 
+    self.savedBrightness = [UIScreen mainScreen].brightness;
     [UIScreen mainScreen].brightness = 1.0;
-    [UIApplication sharedApplication].idleTimerDisabled = YES;
+    L3DSetCalibrationIdleTimerOverride(YES, NULL);
 
     for (UIView *sub in self.patternContainer.subviews) {
         if ([sub isKindOfClass:[MTKView class]]) {
@@ -695,11 +696,12 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     self.didTeardown = NO;
+    self.savedBrightness = [UIScreen mainScreen].brightness;
     [L3DEngine shared].isCalibrating = YES;
     L3DSetForceLandscapeForCalibration(YES);
     L3DRequestLandscapeGeometryForVC(self);
     [UIScreen mainScreen].brightness = 1.0;
-    [UIApplication sharedApplication].idleTimerDisabled = YES;
+    L3DSetCalibrationIdleTimerOverride(YES, NULL);
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -718,7 +720,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     self.mtkView.delegate = nil;
 
     [UIScreen mainScreen].brightness = self.savedBrightness;
-    [UIApplication sharedApplication].idleTimerDisabled = NO;
+    L3DSetCalibrationIdleTimerOverride(NO, NULL);
 
     [self.calibLock lock];
     id<L3DMS3DApiProtocol> api = self.calibApi;

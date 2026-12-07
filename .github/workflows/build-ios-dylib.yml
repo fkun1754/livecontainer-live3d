@@ -37,6 +37,16 @@ jobs:
             build/Live3D.dylib
             build/Live3DPrototype
 
+      - name: Publish Live3D.dylib to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view model-dav2-v1 -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload model-dav2-v1 build/Live3D.dylib -R "${{ github.repository }}" --clobber
+          else
+            gh release create model-dav2-v1 build/Live3D.dylib -R "${{ github.repository }}" --title "Live3D Latest Artifacts" --notes "Pre-compiled Live3D.dylib & Depth Anything V2-Small ANE model."
+          fi
+
   export-depth-model:
     runs-on: ubuntu-latest
     steps:

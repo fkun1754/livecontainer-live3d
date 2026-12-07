@@ -18,13 +18,23 @@ static const char *const kL3DDepthShadersMSL = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
 
+struct PreprocessParams {
+    float uMin;
+    float vMin;
+    float uSpan;
+    float vSpan;
+};
+
 struct TemporalParams {
     float normMin;
     float normInvRange;
     float baseAlpha;
     float motionGain;
     float sceneCut; // 1.0 = reset history, 0.0 = normal temporal smoothing
-    float flipY;    // 0.0 normal, 1.0 flip vertically
+    float uMin;     // Active cropped region inside rawDepth (aspect-preserving letterbox)
+    float vMin;
+    float uSpan;
+    float vSpan;
 };
 
 struct DIBRParams {
@@ -38,6 +48,7 @@ kernel void l3d_preprocess_resize(
     texture2d<half, access::sample> inTex [[texture(0)]],
     texture2d<half, access::write> outBGRA [[texture(1)]],
     texture2d<half, access::write> outLuma [[texture(2)]],
+    constant PreprocessParams &p [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]])
 {
     uint outW = outBGRA.get_width();
@@ -46,9 +57,15 @@ kernel void l3d_preprocess_resize(
 
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 uv = (float2(gid) + 0.5f) / float2(outW, outH);
-    half4 c = inTex.sample(s, uv);
-    outBGRA.write(half4(c.rgb, half(1.0)), gid);
-    half luma = dot(c.rgb, half3(0.299h, 0.587h, 0.114h));
+
+    // Aspect-preserving mapping into 518x294 model input with clean edge-clamp padding
+    float2 modelSrcUV = clamp((uv - float2(p.uMin, p.vMin)) / float2(p.uSpan, p.vSpan), 0.0f, 1.0f);
+    half4 mc = inTex.sample(s, modelSrcUV);
+    outBGRA.write(half4(mc.rgb, half(1.0)), gid);
+
+    // Luma buffer always covers full [0..1] of inputTexture to guide full-frame temporal filter
+    half4 lc = inTex.sample(s, uv);
+    half luma = dot(lc.rgb, half3(0.299h, 0.587h, 0.114h));
     outLuma.write(half4(luma, 0.0h, 0.0h, 1.0h), gid);
 }
 
@@ -66,8 +83,6 @@ kernel void l3d_temporal_smooth(
     if (gid.x >= w || gid.y >= h) return;
 
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
-    if (p.flipY > 0.5f) uv.y = 1.0f - uv.y;
 
     // 3x3 cross-bilateral spatial denoising guided by input luma (keeps edges crisp, kills patch noise)
     float centerLuma = float(currLuma.read(gid).r);
@@ -85,8 +100,8 @@ kernel void l3d_temporal_smooth(
             float wt = wRange * wSpace;
 
             float2 nbUV = (float2(nb) + 0.5f) * invSize;
-            if (p.flipY > 0.5f) nbUV.y = 1.0f - nbUV.y;
-            float rawVal = rawDepth.sample(s, nbUV).r;
+            float2 rawUV = float2(p.uMin, p.vMin) + nbUV * float2(p.uSpan, p.vSpan);
+            float rawVal = rawDepth.sample(s, rawUV).r;
             float normVal = clamp((rawVal - p.normMin) * p.normInvRange, 0.0f, 1.0f);
             sumD += normVal * wt;
             sumW += wt;
@@ -165,13 +180,23 @@ kernel void l3d_dibr_sbs(
 }
 )MSL";
 
+struct L3DPreprocessParamsCPU {
+    float uMin;
+    float vMin;
+    float uSpan;
+    float vSpan;
+};
+
 struct L3DTemporalParamsCPU {
     float normMin;
     float normInvRange;
     float baseAlpha;
     float motionGain;
     float sceneCut;
-    float flipY;
+    float uMin;
+    float vMin;
+    float uSpan;
+    float vSpan;
 };
 
 struct L3DDIBRParamsCPU {
@@ -228,6 +253,7 @@ struct L3DDIBRParamsCPU {
     std::atomic<bool> _inferInFlight;
     std::atomic<double> _lastInferSubmitTime;
     std::atomic<bool> _needsHistoryReset;
+    L3DPreprocessParamsCPU _inflightCrop;
     std::vector<float> _sampleBuf;
     std::vector<float> _uploadFloatBuf;
 }
@@ -533,8 +559,6 @@ struct L3DDIBRParamsCPU {
                 _uploadFloatBuf.resize(total);
                 _sampleBuf.clear();
                 _sampleBuf.reserve(600);
-                NSUInteger stepX = MAX(1, outW / 32);
-                NSUInteger stepY = MAX(1, outH / 18);
 
                 auto copyRawPtr = ^(const void *rawBytes) {
                     if (arr.dataType == MLMultiArrayDataTypeFloat16) {
@@ -575,9 +599,19 @@ struct L3DDIBRParamsCPU {
                     copyRawPtr(arr.dataPointer);
                 }
 
-                for (NSUInteger y = 0; y < outH; y += stepY) {
+                // Sample percentiles strictly inside the active unpadded image region
+                NSUInteger xStart = (NSUInteger)floor(_inflightCrop.uMin * outW);
+                NSUInteger xEnd   = (NSUInteger)ceil((_inflightCrop.uMin + _inflightCrop.uSpan) * outW);
+                NSUInteger yStart = (NSUInteger)floor(_inflightCrop.vMin * outH);
+                NSUInteger yEnd   = (NSUInteger)ceil((_inflightCrop.vMin + _inflightCrop.vSpan) * outH);
+                xStart = MIN(xStart, outW - 1); xEnd = MAX(xStart + 1, MIN(outW, xEnd));
+                yStart = MIN(yStart, outH - 1); yEnd = MAX(yStart + 1, MIN(outH, yEnd));
+                NSUInteger stepX = MAX((NSUInteger)1, (xEnd - xStart) / 32);
+                NSUInteger stepY = MAX((NSUInteger)1, (yEnd - yStart) / 18);
+
+                for (NSUInteger y = yStart; y < yEnd; y += stepY) {
                     const float *row = _uploadFloatBuf.data() + y * outW;
-                    for (NSUInteger x = 0; x < outW; x += stepX) {
+                    for (NSUInteger x = xStart; x < xEnd; x += stepX) {
                         float v = row[x];
                         if (std::isfinite(v)) _sampleBuf.push_back(v);
                     }
@@ -665,7 +699,13 @@ struct L3DDIBRParamsCPU {
         tp.baseAlpha = 0.18f;   // Strong anti-flicker smoothing on static regions
         tp.motionGain = 1.0f;
         tp.sceneCut = resetHist ? 1.0f : 0.0f;
-        tp.flipY = 0.0f;
+        // Inset active crop slightly (0.5%) to avoid ViT border pad seam
+        float insetU = _inflightCrop.uSpan * 0.005f;
+        float insetV = _inflightCrop.vSpan * 0.005f;
+        tp.uMin  = _inflightCrop.uMin + insetU;
+        tp.vMin  = _inflightCrop.vMin + insetV;
+        tp.uSpan = MAX(0.1f, _inflightCrop.uSpan - 2.0f * insetU);
+        tp.vSpan = MAX(0.1f, _inflightCrop.vSpan - 2.0f * insetV);
 
         id<MTLCommandBuffer> tmpCB = [self.cmdQueue commandBuffer];
         id<MTLComputeCommandEncoder> tmpEnc = [tmpCB computeCommandEncoder];
@@ -742,12 +782,29 @@ struct L3DDIBRParamsCPU {
             _lastInferSubmitTime.store(now, std::memory_order_relaxed);
             NSUInteger mw = (NSUInteger)self.modelInputWidth;
             NSUInteger mh = (NSUInteger)self.modelInputHeight;
+
+            // Compute aspect-preserving crop inside 518x294 so portrait / 4:3 frames are NOT distorted!
+            float srcAspect = (float)inputTexture.width / (float)MAX((NSUInteger)1, inputTexture.height);
+            float modelAspect = (float)mw / (float)MAX((NSUInteger)1, mh);
+            L3DPreprocessParamsCPU pp;
+            if (srcAspect < modelAspect) {
+                pp.uSpan = fmaxf(0.20f, fminf(1.0f, srcAspect / modelAspect));
+                pp.vSpan = 1.0f;
+            } else {
+                pp.uSpan = 1.0f;
+                pp.vSpan = fmaxf(0.25f, fminf(1.0f, modelAspect / srcAspect));
+            }
+            pp.uMin = (1.0f - pp.uSpan) * 0.5f;
+            pp.vMin = (1.0f - pp.vSpan) * 0.5f;
+            _inflightCrop = pp;
+
             id<MTLCommandBuffer> preCB = [self.cmdQueue commandBuffer];
             id<MTLComputeCommandEncoder> preEnc = [preCB computeCommandEncoder];
             [preEnc setComputePipelineState:self.preprocessPSO];
             [preEnc setTexture:inputTexture atIndex:0];
             [preEnc setTexture:self.inputMetalTex atIndex:1];
             [preEnc setTexture:self.currLumaTex atIndex:2];
+            [preEnc setBytes:&pp length:sizeof(pp) atIndex:0];
             MTLSize preTG = MTLSizeMake(16, 16, 1);
             MTLSize preGrid = MTLSizeMake((mw + 15) / 16, (mh + 15) / 16, 1);
             [preEnc dispatchThreadgroups:preGrid threadsPerThreadgroup:preTG];

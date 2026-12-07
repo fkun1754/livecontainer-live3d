@@ -13,4 +13,7 @@ void L3DHideAllVideoOverlays(void);
 // Drains VideoToolbox decode queue & video Metal render queue before launching calibration.
 void L3DDrainVideoHookQueues(void (^completion)(void));
 
+// Returns YES if any tracked AVPlayer is actively playing (rate > 0.01).
+BOOL L3DHasActivePlayingAVPlayer(void);
+
 NS_ASSUME_NONNULL_END

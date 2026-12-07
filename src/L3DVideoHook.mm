@@ -1253,6 +1253,17 @@ void L3DDrainVideoHookQueues(void (^completion)(void)) {
     });
 }
 
+BOOL L3DHasActivePlayingAVPlayer(void) {
+    if (![NSThread isMainThread]) return NO;
+    for (AVPlayerLayer *pl in [L3DVideoHookManager shared].playerLayers.allObjects) {
+        AVPlayer *p = pl.player;
+        if (p && p.rate > 0.01f && p.preventsDisplaySleepDuringVideoPlayback) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 // MARK: - Install All Video & GL Hooks
 
 void L3DInstallVideoHooks(void) {
