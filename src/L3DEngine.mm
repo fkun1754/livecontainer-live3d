@@ -23,15 +23,13 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
 // -1 = unknown, 0 = portrait, 1 = landscape
 static std::atomic<int> gCachedIsLandscape{-1};
 
-// Track host UI's idleTimerDisabled & brightness so disabling 3D / exiting calibration restores host rules,
-// while active 3D synthesis ALWAYS keeps screen awake (常亮) and enforces max brightness when enabled!
+// Track host UI's idleTimerDisabled so disabling 3D / exiting calibration restores host rules,
+// while active 3D synthesis ALWAYS keeps screen awake (常亮)!
 static std::atomic<bool> gHostIdleTimerDisabled{false};
 static std::atomic<bool> gCalibIdleOverride{false};
 static std::atomic<bool> gAppInBackground{false};
 static __thread BOOL tlsInLive3DIdleTimerChange = NO;
-static __thread BOOL tlsInLive3DBrightnessChange = NO;
 static IMP orig_setIdleTimerDisabled = NULL;
-static IMP orig_setScreenBrightness = NULL;
 static int gLastLoggedIdleDesired = -1;
 
 // Forward declaration for kernel-level video-only keep-awake player (works in LiveContainer even when front camera blocks Attention Awareness!)
@@ -40,11 +38,6 @@ static void L3DSyncKeepAwakeMediaAssertion(BOOL wantActive);
 static BOOL L3DWantKeepScreenAwake(void) {
     return ([L3DEngine shared].isActive || gCalibIdleOverride.load(std::memory_order_acquire)) &&
            !gAppInBackground.load(std::memory_order_acquire);
-}
-
-static BOOL L3DWantForceMaxBrightness(void) {
-    L3DEngine *e = [L3DEngine shared];
-    return (e.autoMaxBrightness && e.isActive && !gAppInBackground.load(std::memory_order_acquire));
 }
 
 static void L3DCallOrigSetIdleTimerDisabled(UIApplication *app, BOOL disabled) {
@@ -61,49 +54,6 @@ static void L3DCallOrigSetIdleTimerDisabled(UIApplication *app, BOOL disabled) {
         ((void (*)(id, SEL, BOOL, NSString *))objc_msgSend)(app, reasonSel, disabled, @"Live3DKeepAwake");
     }
     tlsInLive3DIdleTimerChange = NO;
-}
-
-static void L3DCallOrigSetBrightnessOnScreen(UIScreen *scr, CGFloat val) {
-    if (!scr) return;
-    CGFloat clamped = MAX(0.0, MIN(1.0, val));
-    tlsInLive3DBrightnessChange = YES;
-    if (orig_setScreenBrightness) {
-        ((void (*)(id, SEL, CGFloat))orig_setScreenBrightness)(scr, @selector(setBrightness:), clamped);
-    } else {
-        scr.brightness = clamped;
-    }
-    tlsInLive3DBrightnessChange = NO;
-}
-
-static void L3DApplyBrightnessToAllScreens(CGFloat val) {
-    UIScreen *mainScr = [UIScreen mainScreen];
-    if (mainScr) {
-        L3DCallOrigSetBrightnessOnScreen(mainScr, val);
-    }
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
-            if ([s isKindOfClass:[UIWindowScene class]]) {
-                UIScreen *wsScr = ((UIWindowScene *)s).screen;
-                if (wsScr && wsScr != mainScr) {
-                    L3DCallOrigSetBrightnessOnScreen(wsScr, val);
-                }
-            }
-        }
-    }
-}
-
-static CGFloat L3DCurrentActiveScreenBrightness(void) {
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
-            if ([s isKindOfClass:[UIWindowScene class]]) {
-                UIWindowScene *ws = (UIWindowScene *)s;
-                if (ws.activationState == UISceneActivationStateForegroundActive && ws.screen) {
-                    return ws.screen.brightness;
-                }
-            }
-        }
-    }
-    return [UIScreen mainScreen].brightness;
 }
 
 // ============================================================================
@@ -361,14 +311,6 @@ static void swizzled_setIdleTimerDisabled(UIApplication *self, SEL _cmd, BOOL di
     ((void (*)(id, SEL, BOOL))orig_setIdleTimerDisabled)(self, _cmd, disabled);
 }
 
-static void swizzled_setScreenBrightness(UIScreen *self, SEL _cmd, CGFloat brightness) {
-    if (!tlsInLive3DBrightnessChange && L3DWantForceMaxBrightness()) {
-        // Prevent host video players (e.g. lilite) from dimming brightness while 3D autoMaxBrightness is ON!
-        brightness = 1.0;
-    }
-    ((void (*)(id, SEL, CGFloat))orig_setScreenBrightness)(self, _cmd, brightness);
-}
-
 void L3DSetCalibrationIdleTimerOverride(BOOL active, BOOL *outSavedHostState) {
     if (![NSThread isMainThread]) {
         dispatch_sync(dispatch_get_main_queue(), ^{
@@ -443,7 +385,6 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 @property (nonatomic, assign) int lastScaleType;
 @property (nonatomic, assign) int lastOrientation;
 @property (nonatomic, assign) int lastInType;
-@property (nonatomic, assign) BOOL lastAppliedPlusMode;
 @property (nonatomic, assign) MTLPixelFormat lastPixelFormat;
 @property (nonatomic, assign) BOOL mixParamsValid;
 @property (nonatomic, assign) BOOL pendingOrientationCacheBust;
@@ -452,15 +393,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 
 @property (nonatomic, assign) CFTimeInterval fpsLastTime;
 @property (nonatomic, assign) NSUInteger fpsFrameCount;
-@property (nonatomic, assign) BOOL hasSavedBrightness;
-@property (nonatomic, assign) CGFloat savedBrightness;
-@property (nonatomic, assign) CGFloat lastRestoredBrightness;
-@property (nonatomic, assign) CFTimeInterval lastBrightnessRestoreTime;
 @end
 
 @implementation L3DEngine {
     std::atomic<bool> _atomicMixDirty;
-    std::atomic<bool> _atomicPlusModeDirty;
     std::atomic<float> _atomicAiDepthStrength;
     std::atomic<double> _lastSurfaceActivityTime;
     std::atomic<double> _activeStartTime;
@@ -499,12 +435,11 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _sourceFormat = L3DSourceFormatLR;    // 3D 左右 (SBS)
         _scaleMode = L3DScaleModeStandard;    // 官方默认: 1 = 标准
         _swapEyes = NO;
-        _autoMaxBrightness = YES;             // 3D合成自动最大亮度，退出3D恢复原亮度
         _autoStopWhenNoSurface = NO;          // 默认保持合成，不自动关闭
         _eyeTrackingEnabled = YES;
         _showEyeDistance = YES;
         _showEyeDistanceAlert = YES;
-        _plusModeEnabled = NO;                // 官方默认: 关闭
+        _plusModeEnabled = YES;               // 官方3D效果增强默认开启
         _aiDepthStrength = 2.0f;              // Depth Anything V2 立体深度强度 (0.5 ~ 5.0)
         _atomicAiDepthStrength.store(2.0f, std::memory_order_relaxed);
         _isCalibrating = NO;
@@ -514,7 +449,6 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _lastOrientation = -1;
         _lastInType = -1;
         _atomicMixDirty.store(true);
-        _atomicPlusModeDirty.store(true);
         _lastSurfaceActivityTime.store(0.0);
         _activeStartTime.store(0.0);
         [self reloadSharedPreferences];
@@ -525,11 +459,6 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
             Method mIdle = class_getInstanceMethod(appCls, @selector(setIdleTimerDisabled:));
             if (mIdle) {
                 orig_setIdleTimerDisabled = method_setImplementation(mIdle, (IMP)swizzled_setIdleTimerDisabled);
-            }
-            Class scrCls = [UIScreen class];
-            Method mBri = class_getInstanceMethod(scrCls, @selector(setBrightness:));
-            if (mBri) {
-                orig_setScreenBrightness = method_setImplementation(mBri, (IMP)swizzled_setScreenBrightness);
             }
         });
 
@@ -611,10 +540,6 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     BOOL hasSurf = [self hasSynthesizableSurface];
     // Keep both SpringBoard idle-timer & mediaserverd video assertion alive while 3D is active
     L3DApplyEffectiveIdleTimerDisabled(NO);
-    // Re-assert max brightness if host app or Control Center lowered it while autoMaxBrightness is ON
-    if (L3DWantForceMaxBrightness() && L3DCurrentActiveScreenBrightness() < 0.99) {
-        L3DApplyBrightnessToAllScreens(1.0);
-    }
     if (!self.autoStopWhenNoSurface) {
         return; // Default: keep 3D synthesis enabled (保持合成)
     }
@@ -635,53 +560,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 - (void)onAppDidBecomeActive {
     gAppInBackground.store(false, std::memory_order_release);
     L3DRefreshCachedScreenOrientation();
-    [self syncBrightnessForCurrentState];
     L3DApplyEffectiveIdleTimerDisabled(YES);
 }
 
 - (void)onAppDidEnterBackground {
     gAppInBackground.store(true, std::memory_order_release);
-    [self restoreBrightnessIfSaved];
     L3DApplyEffectiveIdleTimerDisabled(YES);
-}
-
-- (void)syncBrightnessForCurrentState {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        BOOL wantMax = L3DWantForceMaxBrightness();
-        if (wantMax) {
-            CGFloat before = L3DCurrentActiveScreenBrightness();
-            if (!self.hasSavedBrightness) {
-                // iOS setBrightness: propagates asynchronously (~50-150ms); if re-enabling right after restore,
-                // keep the actual restored brightness instead of accidentally saving stale 1.00!
-                CFTimeInterval now = CACurrentMediaTime();
-                if (before >= 0.99 && self.lastBrightnessRestoreTime > 0.0 && (now - self.lastBrightnessRestoreTime) < 1.0) {
-                    self.savedBrightness = self.lastRestoredBrightness;
-                } else {
-                    self.savedBrightness = before;
-                }
-                self.hasSavedBrightness = YES;
-            }
-            if (before < 0.99) {
-                L3DApplyBrightnessToAllScreens(1.0);
-                L3DDiagLog(@"Brightness -> 1.00 (saved=%.2f before=%.2f)", self.savedBrightness, before);
-            }
-        } else {
-            [self restoreBrightnessIfSaved];
-        }
-    });
-}
-
-- (void)restoreBrightnessIfSaved {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.hasSavedBrightness) {
-            CGFloat restoreVal = self.savedBrightness;
-            self.hasSavedBrightness = NO;
-            self.lastRestoredBrightness = restoreVal;
-            self.lastBrightnessRestoreTime = CACurrentMediaTime();
-            L3DApplyBrightnessToAllScreens(restoreVal);
-            L3DDiagLog(@"Brightness restored -> %.2f", restoreVal);
-        }
-    });
 }
 
 - (BOOL)isActive {
@@ -791,12 +675,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     if (dict[@"sourceFormat"]) _sourceFormat = (L3DSourceFormat)[dict[@"sourceFormat"] integerValue];
     if (dict[@"scaleMode"]) _scaleMode = (L3DScaleMode)[dict[@"scaleMode"] integerValue];
     if (dict[@"swapEyes"]) _swapEyes = [dict[@"swapEyes"] boolValue];
-    if (dict[@"autoMaxBrightness"]) _autoMaxBrightness = [dict[@"autoMaxBrightness"] boolValue];
     if (dict[@"autoStopWhenNoSurface"]) _autoStopWhenNoSurface = [dict[@"autoStopWhenNoSurface"] boolValue];
     if (dict[@"eyeTrackingEnabled"]) _eyeTrackingEnabled = [dict[@"eyeTrackingEnabled"] boolValue];
     if (dict[@"showEyeDistance"]) _showEyeDistance = [dict[@"showEyeDistance"] boolValue];
     if (dict[@"showEyeDistanceAlert"]) _showEyeDistanceAlert = [dict[@"showEyeDistanceAlert"] boolValue];
-    if (dict[@"plusModeEnabled"]) _plusModeEnabled = [dict[@"plusModeEnabled"] boolValue];
     if (dict[@"aiDepthStrength"]) {
         float s = MAX(0.5f, MIN(5.0f, [dict[@"aiDepthStrength"] floatValue]));
         _aiDepthStrength = s;
@@ -809,12 +691,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         @"sourceFormat": @(self.sourceFormat),
         @"scaleMode": @(self.scaleMode),
         @"swapEyes": @(self.swapEyes),
-        @"autoMaxBrightness": @(self.autoMaxBrightness),
         @"autoStopWhenNoSurface": @(self.autoStopWhenNoSurface),
         @"eyeTrackingEnabled": @(self.eyeTrackingEnabled),
         @"showEyeDistance": @(self.showEyeDistance),
         @"showEyeDistanceAlert": @(self.showEyeDistanceAlert),
-        @"plusModeEnabled": @(self.plusModeEnabled),
         @"aiDepthStrength": @(self.aiDepthStrength),
     };
     [dict writeToFile:[self prefsFilePath] atomically:YES];
@@ -895,12 +775,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     self.lastInType = -1;
     self.lastErrorMessage = nil;
     _atomicMixDirty.store(true);
-    _atomicPlusModeDirty.store(true);
 
-    // Keep official SDK defaults for offsetX (0.0), depthDiscount (1), imageRotate (0)
+    // Official 3D Plus Mode is always enabled by default
     if ([api respondsToSelector:@selector(setPlusMode:)]) {
-        [api setPlusMode:self.plusModeEnabled];
-        self.lastAppliedPlusMode = self.plusModeEnabled;
+        [api setPlusMode:YES];
     }
     if ([api respondsToSelector:@selector(handAdjust:)]) {
         [api handAdjust:0];
@@ -1081,7 +959,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         depthSBSTex = [depthEngine synthesizeSBSTextureFromInput:inputTexture
                                                         device:dev
                                                       swapEyes:self.swapEyes
-                                                      plusMode:self.plusModeEnabled
+                                                      plusMode:YES
                                                  depthStrength:_atomicAiDepthStrength.load(std::memory_order_relaxed)];
         if (depthSBSTex) {
             inType = (int)L3DSourceFormatLR; // Feed pre-warped Full-SBS directly to S3dapi lenticular weaver!
@@ -1107,16 +985,6 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     if (!self.api || (!forCalibMode && !self.isActive)) {
         [self.renderLock unlock];
         return NO;
-    }
-
-    // Apply deferred plusMode toggle on render thread (zero main-thread lock!)
-    if (_atomicPlusModeDirty.exchange(false, std::memory_order_acq_rel)) {
-        BOOL pm = self.plusModeEnabled;
-        if ([self.api respondsToSelector:@selector(setPlusMode:)]) {
-            [self.api setPlusMode:pm];
-        }
-        self.lastAppliedPlusMode = pm;
-        self.mixParamsValid = NO;
     }
 
     // Ensure Depth32Float_Stencil8 (0x104) is attached for S3dapi's render pipeline
@@ -1265,7 +1133,6 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         [self updateEyeTrackingState];
     }
     [self refreshSurfaceWatchTimer];
-    [self syncBrightnessForCurrentState];
     L3DApplyEffectiveIdleTimerDisabled(displayFormat == L3DDisplayFormat3D);
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
@@ -1305,24 +1172,9 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     L3DDiagLog(@"SwapEyes -> %d", (int)swapEyes);
 }
 
-- (void)setAutoMaxBrightness:(BOOL)autoMaxBrightness {
-    _autoMaxBrightness = autoMaxBrightness;
-    [self syncBrightnessForCurrentState];
-    [self saveSharedPreferences];
-    L3DDiagLog(@"AutoMaxBrightness -> %d", (int)autoMaxBrightness);
-}
-
 - (void)setAutoStopWhenNoSurface:(BOOL)autoStopWhenNoSurface {
     _autoStopWhenNoSurface = autoStopWhenNoSurface;
     [self saveSharedPreferences];
-}
-
-- (void)setPlusModeEnabled:(BOOL)plusModeEnabled {
-    _plusModeEnabled = plusModeEnabled;
-    _atomicPlusModeDirty.store(true, std::memory_order_release);
-    _atomicMixDirty.store(true, std::memory_order_release);
-    [self saveSharedPreferences];
-    L3DDiagLog(@"PlusMode -> %d", (int)plusModeEnabled);
 }
 
 - (void)setAiDepthStrength:(float)aiDepthStrength {
@@ -1373,7 +1225,6 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     }
     [self updateEyeTrackingState];
     [self refreshSurfaceWatchTimer];
-    [self syncBrightnessForCurrentState];
     L3DApplyEffectiveIdleTimerDisabled(self.isActive);
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];

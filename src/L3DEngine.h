@@ -49,12 +49,11 @@ void L3DRefreshCachedScreenOrientation(void);
 @property (nonatomic, assign) L3DSourceFormat sourceFormat;
 @property (nonatomic, assign) L3DScaleMode scaleMode;
 @property (nonatomic, assign) BOOL swapEyes;             // 左右眼交换 (GPU硬件Blit零延迟交换左右/上下半幅)
-@property (nonatomic, assign) BOOL autoMaxBrightness;    // 3D合成时自动最大亮度，关闭3D时恢复原亮度
 @property (nonatomic, assign) BOOL autoStopWhenNoSurface;// 无可合成画面时自动关闭3D合成（默认关闭=保持合成）
 @property (nonatomic, assign) BOOL eyeTrackingEnabled;
 @property (nonatomic, assign) BOOL showEyeDistance;
 @property (nonatomic, assign) BOOL showEyeDistanceAlert;
-@property (nonatomic, assign) BOOL plusModeEnabled;
+@property (nonatomic, readonly) BOOL plusModeEnabled;    // 官方3D效果增强模式默认开启
 @property (nonatomic, assign) float aiDepthStrength;     // AI 2D->3D 深度强度调节 (0.5 ~ 5.0)
 
 // When YES, normal app video/game hooks pause S3dapi rendering so calibration has exclusive access

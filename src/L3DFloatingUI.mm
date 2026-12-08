@@ -141,14 +141,12 @@
 @property (nonatomic, strong) NSMutableArray<UIButton *> *sourceButtons;
 @property (nonatomic, strong) UISegmentedControl *scaleSeg;
 @property (nonatomic, strong) UISwitch *swapEyesSwitch;
-@property (nonatomic, strong) UISwitch *autoBrightnessSwitch;
 @property (nonatomic, strong) UISwitch *autoStopSwitch;
 @property (nonatomic, strong) UILabel *depthStrengthLabel;
 @property (nonatomic, strong) UISlider *depthStrengthSlider;
 @property (nonatomic, strong) UISwitch *eyeTrackSwitch;
 @property (nonatomic, strong) UISwitch *eyeDistSwitch;
 @property (nonatomic, strong) UISwitch *eyeAlertSwitch;
-@property (nonatomic, strong) UISwitch *plusModeSwitch;
 @property (nonatomic, strong, nullable) NSTimer *statusTimer;
 @property (nonatomic, assign) BOOL isLaunchingCalib;
 @property (nonatomic, copy, nullable) void (^onHidePillBlock)(void);
@@ -466,7 +464,6 @@
     // Exact official order: 0=满屏, 1=标准, 2=3D全宽
     self.scaleSeg = [self addSegmentedTo:s1 title:@"画面比例" items:@[@"满屏", @"标准", @"3D 全宽"] action:@selector(onScaleChanged:)];
     self.swapEyesSwitch = [self addSwitchTo:s1 title:@"左右眼交换" subtitle:@"立体景深反转或交叉眼片源时开启" action:@selector(onSwapEyesChanged:)];
-    self.autoBrightnessSwitch = [self addSwitchTo:s1 title:@"3D 自动最大亮度" subtitle:@"开启 3D 合成时自动拉满亮度，关闭 3D 时恢复原亮度" action:@selector(onAutoBrightnessChanged:)];
     self.autoStopSwitch = [self addSwitchTo:s1 title:@"无画面自动关闭 3D" subtitle:@"退出可合成画面后自动关闭合成（关闭则默认保持合成）" action:@selector(onAutoStopChanged:)];
 
     // AI 2D->3D Depth Strength slider (0.5 .. 5.0)
@@ -493,14 +490,13 @@
     [self.depthStrengthSlider addTarget:self action:@selector(onDepthStrengthCommit:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
     [s1 addArrangedSubview:self.depthStrengthSlider];
 
-    // 2. Eye Tracking & Official Render Options
-    [self addSectionHeader:@"人眼追踪与增强"];
+    // 2. Eye Tracking Options
+    [self addSectionHeader:@"人眼追踪"];
     UIStackView *s2 = nil;
     [self makeCardWithStack:&s2];
     self.eyeTrackSwitch = [self addSwitchTo:s2 title:@"人眼跟踪" subtitle:@"前置摄像头实时追踪双眼位置与距离" action:@selector(onEyeTrackChanged:)];
     self.eyeDistSwitch  = [self addSwitchTo:s2 title:@"显示人眼距离" subtitle:@"在屏幕右上角显示实时观看距离 (mm)" action:@selector(onEyeDistChanged:)];
     self.eyeAlertSwitch = [self addSwitchTo:s2 title:@"距离过近提醒" subtitle:@"观看距离小于 300mm 时显示提示条" action:@selector(onEyeAlertChanged:)];
-    self.plusModeSwitch = [self addSwitchTo:s2 title:@"3D 效果增强模式" subtitle:@"官方立体增强开关" action:@selector(onPlusModeChanged:)];
 
     // 3. Calibration & Parameter Sync
     [self addSectionHeader:@"光栅校准与全局参数"];
@@ -546,14 +542,12 @@
     self.displaySeg.selectedSegmentIndex = (NSInteger)e.displayFormat;
     self.scaleSeg.selectedSegmentIndex = MAX(0, MIN(2, (NSInteger)e.scaleMode));
     self.swapEyesSwitch.on = e.swapEyes;
-    self.autoBrightnessSwitch.on = e.autoMaxBrightness;
     self.autoStopSwitch.on = e.autoStopWhenNoSurface;
     self.depthStrengthSlider.value = MAX(0.5f, MIN(5.0f, e.aiDepthStrength));
     self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 5.0", self.depthStrengthSlider.value];
     self.eyeTrackSwitch.on = e.eyeTrackingEnabled;
     self.eyeDistSwitch.on = e.showEyeDistance;
     self.eyeAlertSwitch.on = e.showEyeDistanceAlert;
-    self.plusModeSwitch.on = e.plusModeEnabled;
     [self refreshSourceButtonHighlights];
 }
 
@@ -632,10 +626,6 @@
     [L3DEngine shared].swapEyes = sw.on;
 }
 
-- (void)onAutoBrightnessChanged:(UISwitch *)sw {
-    [L3DEngine shared].autoMaxBrightness = sw.on;
-}
-
 - (void)onAutoStopChanged:(UISwitch *)sw {
     [L3DEngine shared].autoStopWhenNoSurface = sw.on;
 }
@@ -663,10 +653,6 @@
 
 - (void)onEyeAlertChanged:(UISwitch *)sw {
     [L3DEngine shared].showEyeDistanceAlert = sw.on;
-}
-
-- (void)onPlusModeChanged:(UISwitch *)sw {
-    [L3DEngine shared].plusModeEnabled = sw.on;
 }
 
 - (void)onScreenshot {
