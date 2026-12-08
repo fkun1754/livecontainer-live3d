@@ -2,10 +2,10 @@
 
 [English](#english)
 
-> 纯AI构建项目（Gemini + DSH）  
+> 纯AI构建项目（Gemini + Antigravity）  
 > 交流 QQ 群：`869206374`
 
-**Live3D** 是一个面向 iOS [LiveContainer](https://github.com/LiveContainer/LiveContainer) 的全局裸眼 3D Tweak 模块（`Live3D.dylib`）。它通过动态隔离加载官方光栅渲染框架 `S3dapi.framework`，结合基于 Apple Neural Engine (CoreML) 的 **Depth Anything V2-Small** 实时 2D→3D 深度估计管线，实现一次校准、容器内所有视频播放、串流及游戏 App 通用的实时裸眼 3D 合成。
+**Live3D** 是一个适用于**立体通（3DFan）裸眼 3D 手机膜**的 iOS [LiveContainer](https://github.com/LiveContainer/LiveContainer) 全局裸眼 3D Tweak 模块（`Live3D.dylib`）。它通过动态隔离加载官方光栅渲染框架 `S3dapi.framework`，结合基于 Apple Neural Engine (CoreML) 的 **Depth Anything V2-Small** 实时 2D→3D 深度估计管线，实现一次校准、容器内所有视频播放、串流及游戏 App 通用的实时裸眼 3D 合成。
 
 > **免责声明**：本仓库仅包含开源 Tweak 代码与 CoreML 模型导出脚本，**不包含**任何第三方闭源专有二进制或资源文件（如 `S3dapi.framework`、`TDBundle.bundle`、`.metallib` 等）。请从您合法持有的正版立体通 / 3D饭（`com.vstar3d.ddd`）安装包中自行提取所需运行资源。
 
@@ -72,10 +72,10 @@ make
 
 # Live3D — Global Glasses-Free 3D Tweak for LiveContainer
 
-> Pure AI-built project (Gemini + DSH)  
+> Pure AI-built project (Gemini + Antigravity)  
 > Community QQ Group: `869206374`
 
-**Live3D** is a global glasses-free 3D tweak module (`Live3D.dylib`) for iOS [LiveContainer](https://github.com/LiveContainer/LiveContainer). It dynamically loads `S3dapi.framework` in an isolated scope (`RTLD_LOCAL`) and pairs it with a CoreML Apple Neural Engine **Depth Anything V2-Small** real-time 2D-to-3D pipeline, bringing unified glasses-free lenticular 3D synthesis and shared optical calibration to video players, streaming clients, and games running inside LiveContainer.
+**Live3D** is a global glasses-free 3D tweak module (`Live3D.dylib`) for iOS [LiveContainer](https://github.com/LiveContainer/LiveContainer), designed for **Lititong / 3DFan (立体通) glasses-free 3D screen protectors**. It dynamically loads `S3dapi.framework` in an isolated scope (`RTLD_LOCAL`) and pairs it with a CoreML Apple Neural Engine **Depth Anything V2-Small** real-time 2D-to-3D pipeline, bringing unified glasses-free lenticular 3D synthesis and shared optical calibration to video players, streaming clients, and games running inside LiveContainer.
 
 > **Disclaimer**: This repository contains only open-source tweak source code and CoreML model export scripts. No proprietary third-party binaries or assets (`S3dapi.framework`, `TDBundle.bundle`, `.metallib`, etc.) are distributed here. Users must extract required runtime resources from their own legally obtained `com.vstar3d.ddd` package.
 
