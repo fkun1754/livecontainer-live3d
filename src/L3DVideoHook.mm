@@ -669,6 +669,8 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
         overlay.opaque = YES;
         overlay.allowsNextDrawableTimeout = YES;
         overlay.contentsScale = self.cachedNativeScale;
+        overlay.magnificationFilter = kCAFilterNearest;
+        overlay.minificationFilter = kCAFilterNearest;
         overlay.zPosition = 999.0;
         L3DMarkOwnMetalLayer(overlay);
         [ownerLayer addSublayer:overlay];
@@ -752,35 +754,51 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     }
 
     CGFloat scale = self.cachedNativeScale;
-    CGSize targetDrawableSize = CGSizeMake(MAX(2.0, round(targetFrame.size.width * scale)),
-                                           MAX(2.0, round(targetFrame.size.height * scale)));
+    if (!rootLayer) {
+        rootLayer = ownerLayer;
+        while (rootLayer.superlayer) rootLayer = rootLayer.superlayer;
+    }
+
+    // CRITICAL PENTILE OLED LENTICULAR 1:1 PIXEL ALIGNMENT:
+    // Snap overlay origin & size to EXACT integer physical screen pixels in UIWindow coordinates!
+    // Even a 0.5px subpixel offset or 1px stretch causes CoreAnimation bilinear resampling across
+    // PenTile R/G/B lenticular columns -> instant loss of 3D + green color cast ("显示发绿，无3D效果")!
+    CGRect rawRectInRoot = [ownerLayer convertRect:targetFrame toLayer:rootLayer];
+    CGFloat pxX = round(rawRectInRoot.origin.x * scale);
+    CGFloat pxY = round(rawRectInRoot.origin.y * scale);
+    CGFloat pxW = MAX(2.0, round(rawRectInRoot.size.width * scale));
+    CGFloat pxH = MAX(2.0, round(rawRectInRoot.size.height * scale));
+    CGRect snappedRootRect = CGRectMake(pxX / scale, pxY / scale, pxW / scale, pxH / scale);
+    CGRect snappedOverlayFrame = [rootLayer convertRect:snappedRootRect toLayer:ownerLayer];
+    if (CGRectIsNull(snappedOverlayFrame) || CGRectIsInfinite(snappedOverlayFrame) ||
+        !isfinite(snappedOverlayFrame.origin.x) || !isfinite(snappedOverlayFrame.origin.y) ||
+        !isfinite(snappedOverlayFrame.size.width) || !isfinite(snappedOverlayFrame.size.height) ||
+        snappedOverlayFrame.size.width < 2.0 || snappedOverlayFrame.size.height < 2.0) {
+        snappedOverlayFrame = targetFrame;
+    }
+
+    CGSize targetDrawableSize = CGSizeMake(pxW, pxH);
 
     // Only update CoreAnimation frame/hidden on main thread; serialize drawableSize updates
     // on renderQueue right before nextDrawable so resize/rotation NEVER races with Metal!
-    BOOL needsLayerUpdate = (overlay.hidden ||
-                             !CGRectEqualToRect(overlay.frame, targetFrame) ||
-                             overlay.contentsScale != scale);
+    BOOL frameDiff = (fabs(overlay.frame.origin.x - snappedOverlayFrame.origin.x) > 0.05 ||
+                      fabs(overlay.frame.origin.y - snappedOverlayFrame.origin.y) > 0.05 ||
+                      fabs(overlay.frame.size.width - snappedOverlayFrame.size.width) > 0.05 ||
+                      fabs(overlay.frame.size.height - snappedOverlayFrame.size.height) > 0.05);
+    BOOL needsLayerUpdate = (overlay.hidden || frameDiff || overlay.contentsScale != scale);
     if (needsLayerUpdate) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         overlay.hidden = NO;
-        overlay.frame = targetFrame;
+        overlay.frame = snappedOverlayFrame;
         overlay.contentsScale = scale;
         [CATransaction commit];
     }
 
-    if (!rootLayer) {
-        rootLayer = overlay;
-        while (rootLayer.superlayer) rootLayer = rootLayer.superlayer;
-    }
-    CGRect rectInRoot = [overlay convertRect:overlay.bounds toLayer:rootLayer];
     cache.ownerBounds = ownerLayer.bounds;
     cache.rectInWindow = rectInWin;
     cache.targetDrawableSize = targetDrawableSize;
-    cache.rectPx = CGRectMake(rectInRoot.origin.x * scale,
-                              rectInRoot.origin.y * scale,
-                              targetDrawableSize.width,
-                              targetDrawableSize.height);
+    cache.rectPx = CGRectMake(pxX, pxY, pxW, pxH);
     L3DRefreshCachedScreenOrientation();
     cache.isLandscape = L3DCurrentScreenIsLandscape(rootLayer.bounds.size.width, rootLayer.bounds.size.height);
 }
@@ -829,15 +847,22 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
 
     @autoreleasepool {
         // Serialize drawableSize updates strictly on renderQueue right before nextDrawable!
+        // Exact 0.5px tolerance ensures 1:1 physical pixel mapping (never stretches lenticular mask!)
         CGSize targetSz = CGSizeMake(MAX(2.0, round(rectPx.size.width)), MAX(2.0, round(rectPx.size.height)));
         if (targetSz.width >= 2.0 && targetSz.height >= 2.0 &&
-            (fabs(overlay.drawableSize.width - targetSz.width) >= 2.0 ||
-             fabs(overlay.drawableSize.height - targetSz.height) >= 2.0)) {
+            (fabs(overlay.drawableSize.width - targetSz.width) >= 0.5 ||
+             fabs(overlay.drawableSize.height - targetSz.height) >= 0.5)) {
             overlay.drawableSize = targetSz;
         }
 
         id<CAMetalDrawable> drawable = [overlay nextDrawable];
         if (!drawable || !drawable.texture) return;
+
+        // Drop stale-sized drawable mid-resize so CoreAnimation NEVER stretches lenticular pixels!
+        if (fabs((double)drawable.texture.width - targetSz.width) >= 1.0 ||
+            fabs((double)drawable.texture.height - targetSz.height) >= 1.0) {
+            return;
+        }
 
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = drawable.texture;
@@ -942,7 +967,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     cache.lastInputWidth = tex.width;
     cache.lastInputHeight = tex.height;
 
-    if (!overlay || overlay.hidden || !cache.isVisible || !cache.isOnScreen || dimChanged || (now - cache.lastSyncTime) > 0.30) {
+    if (!overlay || overlay.hidden || !cache.isVisible || !cache.isOnScreen || dimChanged || (now - cache.lastSyncTime) > 0.12) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [self syncOverlayFrameForLayer:ownerLayer createIfNeeded:YES];
             CAMetalLayer *ov = [self overlayLayerForOwner:ownerLayer createIfNeeded:NO];
@@ -1139,13 +1164,15 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
             continue;
         }
 
-        // 3. Re-sync geometry immediately if the active on-screen layer moved (UIScrollView scroll) or rotated!
+        // 3. Re-sync geometry immediately if the active on-screen layer moved or resized by even 1 physical pixel!
         if (!ov.hidden && rootLay) {
             BOOL curLand = L3DCurrentScreenIsLandscape(rootLay.bounds.size.width, rootLay.bounds.size.height);
-            BOOL geomChanged = (fabs(rInWin.origin.x - cache.rectInWindow.origin.x) > 1.5 ||
-                                fabs(rInWin.origin.y - cache.rectInWindow.origin.y) > 1.5 ||
-                                fabs(owner.bounds.size.width - cache.ownerBounds.size.width) > 1.5 ||
-                                fabs(owner.bounds.size.height - cache.ownerBounds.size.height) > 1.5 ||
+            BOOL geomChanged = (fabs(rInWin.origin.x - cache.rectInWindow.origin.x) > 0.10 ||
+                                fabs(rInWin.origin.y - cache.rectInWindow.origin.y) > 0.10 ||
+                                fabs(owner.bounds.size.width - cache.ownerBounds.size.width) > 0.10 ||
+                                fabs(owner.bounds.size.height - cache.ownerBounds.size.height) > 0.10 ||
+                                fabs(ov.bounds.size.width - owner.bounds.size.width) > 0.40 ||
+                                fabs(ov.bounds.size.height - owner.bounds.size.height) > 0.40 ||
                                 cache.isLandscape != curLand);
             if (geomChanged) {
                 [self syncOverlayFrameForLayer:owner createIfNeeded:NO];
@@ -1161,7 +1188,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
             [self scanAllWindowsForVideoLayers];
             [self maintainActiveOverlays];
             if (!self.overlayMaintenanceTimer) {
-                self.overlayMaintenanceTimer = [NSTimer timerWithTimeInterval:0.35
+                self.overlayMaintenanceTimer = [NSTimer timerWithTimeInterval:0.12
                                                                        target:self
                                                                      selector:@selector(maintainActiveOverlays)
                                                                      userInfo:nil
@@ -1422,8 +1449,18 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
         prevReadFBO = prevDrawFBO;
     }
     GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean prevColorMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+    glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
     GLint prevPackAlign = 4;
     glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlign);
+    GLint prevPackRowLen = 0, prevPackSkipPixels = 0, prevPackSkipRows = 0, prevPackBuf = 0, prevReadBuf = GL_COLOR_ATTACHMENT0;
+    if (isES3) {
+        glGetIntegerv(GL_PACK_ROW_LENGTH, &prevPackRowLen);
+        glGetIntegerv(GL_PACK_SKIP_PIXELS, &prevPackSkipPixels);
+        glGetIntegerv(GL_PACK_SKIP_ROWS, &prevPackSkipRows);
+        glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPackBuf);
+        glGetIntegerv(GL_READ_BUFFER, &prevReadBuf);
+    }
 
     // CRITICAL iOS EAGL ANTI-FREEZE FIX (e.g. lilite vertical short-video feed):
     // Leaving a CAEAGLLayer-backed renderbuffer attached to a secondary FBO pins its CoreAnimation
@@ -1501,7 +1538,9 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
 
             if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
                 if (prevScissor) glDisable(GL_SCISSOR_TEST);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, srcReadFBO);
+                glReadBuffer(GL_COLOR_ATTACHMENT0);
                 glBindFramebuffer(GL_DRAW_FRAMEBUFFER, downFBO);
                 glBlitFramebuffer(0, 0, w, h, 0, 0, targetW, targetH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
                 if (prevScissor) glEnable(GL_SCISSOR_TEST);
@@ -1522,6 +1561,13 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
         if (flipBuf.size() < totalBytes) flipBuf.resize(totalBytes);
 
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        if (isES3) {
+            if (prevPackRowLen != 0) glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+            if (prevPackSkipPixels != 0) glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+            if (prevPackSkipRows != 0) glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+            if (prevPackBuf != 0) glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+        }
 
         // downFBO uses GL_RGBA8 storage -> always read GL_RGBA cleanly (avoid GL_BGRA_EXT GL_INVALID_OPERATION!).
         BOOL readAsBGRA = NO;
@@ -1577,6 +1623,13 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
 
     // Restore EVERY OpenGL ES 2/3 state bit we touched!
     glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlign);
+    glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+    if (isES3) {
+        if (prevPackRowLen != 0) glPixelStorei(GL_PACK_ROW_LENGTH, prevPackRowLen);
+        if (prevPackSkipPixels != 0) glPixelStorei(GL_PACK_SKIP_PIXELS, prevPackSkipPixels);
+        if (prevPackSkipRows != 0) glPixelStorei(GL_PACK_SKIP_ROWS, prevPackSkipRows);
+        if (prevPackBuf != 0) glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)prevPackBuf);
+    }
     if (prevScissor) {
         glEnable(GL_SCISSOR_TEST);
     } else {
@@ -1586,6 +1639,9 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
     if (isES3) {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFBO);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFBO);
+        if (prevReadFBO != 0 && prevReadBuf != 0) {
+            glReadBuffer((GLenum)prevReadBuf);
+        }
     } else {
         glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevDrawFBO);
     }

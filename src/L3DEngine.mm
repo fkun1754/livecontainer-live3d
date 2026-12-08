@@ -454,6 +454,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 @property (nonatomic, assign) NSUInteger fpsFrameCount;
 @property (nonatomic, assign) BOOL hasSavedBrightness;
 @property (nonatomic, assign) CGFloat savedBrightness;
+@property (nonatomic, assign) CGFloat lastRestoredBrightness;
+@property (nonatomic, assign) CFTimeInterval lastBrightnessRestoreTime;
 @end
 
 @implementation L3DEngine {
@@ -649,13 +651,19 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         if (wantMax) {
             CGFloat before = L3DCurrentActiveScreenBrightness();
             if (!self.hasSavedBrightness) {
-                self.savedBrightness = before;
+                // iOS setBrightness: propagates asynchronously (~50-150ms); if re-enabling right after restore,
+                // keep the actual restored brightness instead of accidentally saving stale 1.00!
+                CFTimeInterval now = CACurrentMediaTime();
+                if (before >= 0.99 && self.lastBrightnessRestoreTime > 0.0 && (now - self.lastBrightnessRestoreTime) < 1.0) {
+                    self.savedBrightness = self.lastRestoredBrightness;
+                } else {
+                    self.savedBrightness = before;
+                }
                 self.hasSavedBrightness = YES;
             }
             if (before < 0.99) {
                 L3DApplyBrightnessToAllScreens(1.0);
-                CGFloat after = L3DCurrentActiveScreenBrightness();
-                L3DDiagLog(@"Brightness -> 1.00 (saved=%.2f before=%.2f after=%.2f)", self.savedBrightness, before, after);
+                L3DDiagLog(@"Brightness -> 1.00 (saved=%.2f before=%.2f)", self.savedBrightness, before);
             }
         } else {
             [self restoreBrightnessIfSaved];
@@ -668,8 +676,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         if (self.hasSavedBrightness) {
             CGFloat restoreVal = self.savedBrightness;
             self.hasSavedBrightness = NO;
+            self.lastRestoredBrightness = restoreVal;
+            self.lastBrightnessRestoreTime = CACurrentMediaTime();
             L3DApplyBrightnessToAllScreens(restoreVal);
-            L3DDiagLog(@"Brightness restored -> %.2f (actual=%.2f)", restoreVal, L3DCurrentActiveScreenBrightness());
+            L3DDiagLog(@"Brightness restored -> %.2f", restoreVal);
         }
     });
 }
