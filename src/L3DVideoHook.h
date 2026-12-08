@@ -19,4 +19,8 @@ BOOL L3DHasActivePlayingAVPlayer(void);
 // Returns YES if any tracked AVPlayerLayer / AVSampleBufferDisplayLayer / CAEAGLLayer is visibly on screen.
 BOOL L3DHasVisibleVideoSurface(void);
 
+// Marks/checks internal 1x1 keep-awake AVPlayerLayer so video hooks completely ignore it.
+void L3DMarkOwnKeepAwakeLayer(id _Nullable layerOrPlayer);
+BOOL L3DIsOwnKeepAwakeLayer(id _Nullable layerOrPlayer);
+
 NS_ASSUME_NONNULL_END

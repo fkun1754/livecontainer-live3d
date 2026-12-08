@@ -1,14 +1,20 @@
 #import "L3DEngine.h"
 #import "L3DDepthEngine.h"
+#import "L3DFloatingUI.h"
 #import "L3DMetalHook.h"
 #import "L3DPathAndHooks.h"
 #import "L3DVideoHook.h"
 #import "S3DApiBridge.h"
 #import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
 #import <QuartzCore/QuartzCore.h>
 #import <atomic>
+#import <cstring>
 #import <exception>
+#import <objc/message.h>
 #import <objc/runtime.h>
+#import <unistd.h>
 
 NSNotificationName const L3DEngineStateDidChangeNotification = @"L3DEngineStateDidChangeNotification";
 NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEyeStatusDidChangeNotification";
@@ -17,17 +23,28 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
 // -1 = unknown, 0 = portrait, 1 = landscape
 static std::atomic<int> gCachedIsLandscape{-1};
 
-// Track host UI's idleTimerDisabled so disabling 3D / exiting calibration restores host rule,
-// while active 3D synthesis ALWAYS keeps screen awake (常亮)!
+// Track host UI's idleTimerDisabled & brightness so disabling 3D / exiting calibration restores host rules,
+// while active 3D synthesis ALWAYS keeps screen awake (常亮) and enforces max brightness when enabled!
 static std::atomic<bool> gHostIdleTimerDisabled{false};
 static std::atomic<bool> gCalibIdleOverride{false};
+static std::atomic<bool> gAppInBackground{false};
 static __thread BOOL tlsInLive3DIdleTimerChange = NO;
+static __thread BOOL tlsInLive3DBrightnessChange = NO;
 static IMP orig_setIdleTimerDisabled = NULL;
-static CFTimeInterval gLastIdleBounceTime = 0.0;
+static IMP orig_setScreenBrightness = NULL;
 static int gLastLoggedIdleDesired = -1;
 
+// Forward declaration for kernel-level video-only keep-awake player (works in LiveContainer even when front camera blocks Attention Awareness!)
+static void L3DSyncKeepAwakeMediaAssertion(BOOL wantActive);
+
 static BOOL L3DWantKeepScreenAwake(void) {
-    return [L3DEngine shared].isActive || gCalibIdleOverride.load(std::memory_order_acquire);
+    return ([L3DEngine shared].isActive || gCalibIdleOverride.load(std::memory_order_acquire)) &&
+           !gAppInBackground.load(std::memory_order_acquire);
+}
+
+static BOOL L3DWantForceMaxBrightness(void) {
+    L3DEngine *e = [L3DEngine shared];
+    return (e.autoMaxBrightness && e.isActive && !gAppInBackground.load(std::memory_order_acquire));
 }
 
 static void L3DCallOrigSetIdleTimerDisabled(UIApplication *app, BOOL disabled) {
@@ -38,7 +55,263 @@ static void L3DCallOrigSetIdleTimerDisabled(UIApplication *app, BOOL disabled) {
     } else {
         app.idleTimerDisabled = disabled;
     }
+    // Also register a reason-based idle timer assertion on SpringBoard when available
+    SEL reasonSel = NSSelectorFromString(@"_setIdleTimerDisabled:forReason:");
+    if ([app respondsToSelector:reasonSel]) {
+        ((void (*)(id, SEL, BOOL, NSString *))objc_msgSend)(app, reasonSel, disabled, @"Live3DKeepAwake");
+    }
     tlsInLive3DIdleTimerChange = NO;
+}
+
+static void L3DCallOrigSetBrightnessOnScreen(UIScreen *scr, CGFloat val) {
+    if (!scr) return;
+    CGFloat clamped = MAX(0.0, MIN(1.0, val));
+    tlsInLive3DBrightnessChange = YES;
+    if (orig_setScreenBrightness) {
+        ((void (*)(id, SEL, CGFloat))orig_setScreenBrightness)(scr, @selector(setBrightness:), clamped);
+    } else {
+        scr.brightness = clamped;
+    }
+    tlsInLive3DBrightnessChange = NO;
+}
+
+static void L3DApplyBrightnessToAllScreens(CGFloat val) {
+    UIScreen *mainScr = [UIScreen mainScreen];
+    if (mainScr) {
+        L3DCallOrigSetBrightnessOnScreen(mainScr, val);
+    }
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]]) {
+                UIScreen *wsScr = ((UIWindowScene *)s).screen;
+                if (wsScr && wsScr != mainScr) {
+                    L3DCallOrigSetBrightnessOnScreen(wsScr, val);
+                }
+            }
+        }
+    }
+}
+
+static CGFloat L3DCurrentActiveScreenBrightness(void) {
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]]) {
+                UIWindowScene *ws = (UIWindowScene *)s;
+                if (ws.activationState == UISceneActivationStateForegroundActive && ws.screen) {
+                    return ws.screen.brightness;
+                }
+            }
+        }
+    }
+    return [UIScreen mainScreen].brightness;
+}
+
+// ============================================================================
+// Video-Only (Zero Audio Track!) 16x16 1fps Looping Keep-Awake Media Assertion
+// Uses iOS AVPlayer.preventsDisplaySleepDuringVideoPlayback to hold a real
+// mediaserverd PreventUserIdleDisplaySleep IOPMAssertion even inside
+// LiveContainer and even when front camera disables Face ID Attention Awareness.
+// ============================================================================
+@interface L3DKeepAwakePlayer : NSObject
+@property (nonatomic, strong, nullable) AVQueuePlayer *player;
+@property (nonatomic, strong, nullable) AVPlayerLooper *looper;
+@property (nonatomic, strong, nullable) AVPlayerLayer *playerLayer;
+@property (nonatomic, assign) BOOL generatingFile;
+@property (nonatomic, assign) BOOL wantPlaying;
+@property (nonatomic, assign) int lastLoggedState;
++ (instancetype)shared;
+- (void)setActive:(BOOL)active;
+@end
+
+@implementation L3DKeepAwakePlayer
+
++ (instancetype)shared {
+    static L3DKeepAwakePlayer *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[L3DKeepAwakePlayer alloc] init];
+        inst.lastLoggedState = -1;
+    });
+    return inst;
+}
+
+- (NSString *)videoFilePath {
+    return [L3DGetSharedConfigDir() stringByAppendingPathComponent:@"keepawake.mp4"];
+}
+
+- (BOOL)hasValidVideoFile {
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:[self videoFilePath] error:nil];
+    return ([attrs fileSize] > 512);
+}
+
+- (void)generateTinyVideoFileWithCompletion:(void (^)(BOOL ok))completion {
+    if (self.generatingFile) return;
+    self.generatingFile = YES;
+    NSString *path = [self videoFilePath];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        BOOL ok = NO;
+        @autoreleasepool {
+            [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+            NSURL *url = [NSURL fileURLWithPath:path];
+            NSError *err = nil;
+            AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:&err];
+            if (writer && !err) {
+                NSDictionary *videoSettings = @{
+                    AVVideoCodecKey: AVVideoCodecTypeH264,
+                    AVVideoWidthKey: @16,
+                    AVVideoHeightKey: @16,
+                };
+                AVAssetWriterInput *input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:videoSettings];
+                input.expectsMediaDataInRealTime = NO;
+                NSDictionary *pbAttrs = @{
+                    (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+                    (id)kCVPixelBufferWidthKey: @16,
+                    (id)kCVPixelBufferHeightKey: @16,
+                };
+                AVAssetWriterInputPixelBufferAdaptor *adaptor =
+                    [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:input
+                                                                                     sourcePixelBufferAttributes:pbAttrs];
+                if ([writer canAddInput:input]) {
+                    [writer addInput:input];
+                    if ([writer startWriting]) {
+                        [writer startSessionAtSourceTime:kCMTimeZero];
+                        CVPixelBufferRef pb = NULL;
+                        CVReturn cr = CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA,
+                                                          (__bridge CFDictionaryRef)pbAttrs, &pb);
+                        if (cr == kCVReturnSuccess && pb) {
+                            CVPixelBufferLockBaseAddress(pb, 0);
+                            void *base = CVPixelBufferGetBaseAddress(pb);
+                            size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+                            if (base) memset(base, 0, bpr * 16);
+                            CVPixelBufferUnlockBaseAddress(pb, 0);
+
+                            for (int i = 0; i < 3; i++) {
+                                while (!input.isReadyForMoreMediaData) {
+                                    usleep(1000);
+                                }
+                                [adaptor appendPixelBuffer:pb withPresentationTime:CMTimeMake(i, 1)];
+                            }
+                            CVPixelBufferRelease(pb);
+                        }
+                        [input markAsFinished];
+                        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                        [writer finishWritingWithCompletionHandler:^{
+                            dispatch_semaphore_signal(sem);
+                        }];
+                        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)));
+                        ok = (writer.status == AVAssetWriterStatusCompleted);
+                    }
+                }
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.generatingFile = NO;
+            if (completion) completion(ok);
+        });
+    });
+}
+
+- (void)ensurePlayerLayerMounted {
+    if (!self.playerLayer) return;
+    UIView *hostView = [[L3DFloatingUI shared] keepAwakeHostView];
+    if (!hostView) {
+        if (@available(iOS 13.0, *)) {
+            for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+                if ([s isKindOfClass:[UIWindowScene class]]) {
+                    UIWindowScene *ws = (UIWindowScene *)s;
+                    for (UIWindow *w in ws.windows) {
+                        if (!w.hidden && w.rootViewController.view) {
+                            hostView = w.rootViewController.view;
+                            break;
+                        }
+                    }
+                }
+                if (hostView) break;
+            }
+        }
+    }
+    if (hostView && self.playerLayer.superlayer != hostView.layer) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        self.playerLayer.frame = CGRectMake(0, 0, 1, 1);
+        self.playerLayer.opacity = 0.01f;
+        [hostView.layer insertSublayer:self.playerLayer atIndex:0];
+        [CATransaction commit];
+    }
+}
+
+- (void)ensurePlayerCreatedAndSync {
+    if (!self.wantPlaying) return;
+    if (![self hasValidVideoFile]) {
+        __weak L3DKeepAwakePlayer *weakSelf = self;
+        [self generateTinyVideoFileWithCompletion:^(BOOL ok) {
+            if (ok && weakSelf.wantPlaying) {
+                [weakSelf ensurePlayerCreatedAndSync];
+            }
+        }];
+        return;
+    }
+
+    if (!self.player) {
+        NSURL *url = [NSURL fileURLWithPath:[self videoFilePath]];
+        AVPlayerItem *tpl = [AVPlayerItem playerItemWithURL:url];
+        AVQueuePlayer *qp = [AVQueuePlayer queuePlayerWithItems:@[]];
+        qp.muted = YES;
+        qp.volume = 0.0f;
+        qp.allowsExternalPlayback = NO;
+        qp.preventsDisplaySleepDuringVideoPlayback = YES;
+        qp.actionAtItemEnd = AVPlayerActionAtItemEndNone;
+        L3DMarkOwnKeepAwakeLayer(qp);
+
+        AVPlayerLooper *looper = [AVPlayerLooper playerLooperWithPlayer:qp templateItem:tpl];
+        AVPlayerLayer *layer = [AVPlayerLayer playerLayerWithPlayer:qp];
+        L3DMarkOwnKeepAwakeLayer(layer);
+        layer.frame = CGRectMake(0, 0, 1, 1);
+        layer.opacity = 0.01f;
+
+        self.player = qp;
+        self.looper = looper;
+        self.playerLayer = layer;
+    }
+
+    [self ensurePlayerLayerMounted];
+    self.player.muted = YES;
+    self.player.preventsDisplaySleepDuringVideoPlayback = YES;
+    if (self.player.rate < 0.5f) {
+        [self.player play];
+    }
+    if (self.lastLoggedState != 1) {
+        self.lastLoggedState = 1;
+        L3DDiagLog(@"KeepAwake media assertion -> ACTIVE (preventsDisplaySleep=%d mounted=%d)",
+                   (int)self.player.preventsDisplaySleepDuringVideoPlayback,
+                   (int)(self.playerLayer.superlayer != nil));
+    }
+}
+
+- (void)setActive:(BOOL)active {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self setActive:active]; });
+        return;
+    }
+    self.wantPlaying = active;
+    if (active) {
+        [self ensurePlayerCreatedAndSync];
+    } else {
+        if (self.player && self.player.rate > 0.0f) {
+            [self.player pause];
+        }
+        if (self.lastLoggedState != 0) {
+            self.lastLoggedState = 0;
+            L3DDiagLog(@"KeepAwake media assertion -> PAUSED");
+        }
+    }
+}
+
+@end
+
+static void L3DSyncKeepAwakeMediaAssertion(BOOL wantActive) {
+    [[L3DKeepAwakePlayer shared] setActive:wantActive];
 }
 
 static void L3DApplyEffectiveIdleTimerDisabled(BOOL forceRefresh) {
@@ -55,20 +328,17 @@ static void L3DApplyEffectiveIdleTimerDisabled(BOOL forceRefresh) {
     BOOL current = app.idleTimerDisabled;
 
     if (desired) {
-        // On iOS, UIKit caches idleTimerDisabled and NO-OPs redundant YES writes even if SpringBoard/AVPlayer
-        // silently dropped the idle assertion; bouncing NO->YES forces a fresh SpringBoard idle-disable IPC!
         if (!current || forceRefresh) {
-            if (current) {
-                L3DCallOrigSetIdleTimerDisabled(app, NO);
-            }
             L3DCallOrigSetIdleTimerDisabled(app, YES);
-            gLastIdleBounceTime = CACurrentMediaTime();
         }
     } else {
-        if (current) {
+        if (current || forceRefresh) {
             L3DCallOrigSetIdleTimerDisabled(app, NO);
         }
     }
+
+    // Kernel/mediaserverd video-only PreventUserIdleDisplaySleep assertion (works in LiveContainer + front camera!)
+    L3DSyncKeepAwakeMediaAssertion(wantKeepAwake);
 
     if (gLastLoggedIdleDesired != (int)desired) {
         gLastLoggedIdleDesired = (int)desired;
@@ -89,6 +359,14 @@ static void swizzled_setIdleTimerDisabled(UIApplication *self, SEL _cmd, BOOL di
         }
     }
     ((void (*)(id, SEL, BOOL))orig_setIdleTimerDisabled)(self, _cmd, disabled);
+}
+
+static void swizzled_setScreenBrightness(UIScreen *self, SEL _cmd, CGFloat brightness) {
+    if (!tlsInLive3DBrightnessChange && L3DWantForceMaxBrightness()) {
+        // Prevent host video players (e.g. lilite) from dimming brightness while 3D autoMaxBrightness is ON!
+        brightness = 1.0;
+    }
+    ((void (*)(id, SEL, CGFloat))orig_setScreenBrightness)(self, _cmd, brightness);
 }
 
 void L3DSetCalibrationIdleTimerOverride(BOOL active, BOOL *outSavedHostState) {
@@ -181,6 +459,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 @implementation L3DEngine {
     std::atomic<bool> _atomicMixDirty;
     std::atomic<bool> _atomicPlusModeDirty;
+    std::atomic<float> _atomicAiDepthStrength;
     std::atomic<double> _lastSurfaceActivityTime;
     std::atomic<double> _activeStartTime;
     NSTimer *_surfaceWatchTimer;
@@ -225,6 +504,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _showEyeDistanceAlert = YES;
         _plusModeEnabled = NO;                // 官方默认: 关闭
         _aiDepthStrength = 2.0f;              // Depth Anything V2 立体深度强度 (0.5 ~ 5.0)
+        _atomicAiDepthStrength.store(2.0f, std::memory_order_relaxed);
         _isCalibrating = NO;
         _initReturnCode = -99;
         _lastRenderBackend = @"未检测到画面";
@@ -244,6 +524,11 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
             if (mIdle) {
                 orig_setIdleTimerDisabled = method_setImplementation(mIdle, (IMP)swizzled_setIdleTimerDisabled);
             }
+            Class scrCls = [UIScreen class];
+            Method mBri = class_getInstanceMethod(scrCls, @selector(setBrightness:));
+            if (mBri) {
+                orig_setScreenBrightness = method_setImplementation(mBri, (IMP)swizzled_setScreenBrightness);
+            }
         });
 
         [[NSNotificationCenter defaultCenter] addObserver:self
@@ -255,15 +540,11 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
                                                      name:UIApplicationDidBecomeActiveNotification
                                                    object:nil];
         [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(onAppWillResignOrBackground)
-                                                     name:UIApplicationWillResignActiveNotification
-                                                   object:nil];
-        [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(onAppWillResignOrBackground)
+                                                 selector:@selector(onAppDidEnterBackground)
                                                      name:UIApplicationDidEnterBackgroundNotification
                                                    object:nil];
         [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(onAppWillResignOrBackground)
+                                                 selector:@selector(onAppDidEnterBackground)
                                                      name:UIApplicationWillTerminateNotification
                                                    object:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -326,9 +607,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     }
     double now = CACurrentMediaTime();
     BOOL hasSurf = [self hasSynthesizableSurface];
-    // Periodically refresh SpringBoard's idle-timer disable assertion every 15s while 3D is active
-    BOOL needPeriodicBounce = (now - gLastIdleBounceTime) >= 15.0;
-    L3DApplyEffectiveIdleTimerDisabled(needPeriodicBounce);
+    // Keep both SpringBoard idle-timer & mediaserverd video assertion alive while 3D is active
+    L3DApplyEffectiveIdleTimerDisabled(NO);
+    // Re-assert max brightness if host app or Control Center lowered it while autoMaxBrightness is ON
+    if (L3DWantForceMaxBrightness() && L3DCurrentActiveScreenBrightness() < 0.99) {
+        L3DApplyBrightnessToAllScreens(1.0);
+    }
     if (!self.autoStopWhenNoSurface) {
         return; // Default: keep 3D synthesis enabled (保持合成)
     }
@@ -347,25 +631,31 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 - (void)onAppDidBecomeActive {
+    gAppInBackground.store(false, std::memory_order_release);
     L3DRefreshCachedScreenOrientation();
     [self syncBrightnessForCurrentState];
     L3DApplyEffectiveIdleTimerDisabled(YES);
 }
 
-- (void)onAppWillResignOrBackground {
+- (void)onAppDidEnterBackground {
+    gAppInBackground.store(true, std::memory_order_release);
     [self restoreBrightnessIfSaved];
+    L3DApplyEffectiveIdleTimerDisabled(YES);
 }
 
 - (void)syncBrightnessForCurrentState {
-    BOOL wantMax = (self.autoMaxBrightness && self.isActive);
     dispatch_async(dispatch_get_main_queue(), ^{
+        BOOL wantMax = L3DWantForceMaxBrightness();
         if (wantMax) {
+            CGFloat before = L3DCurrentActiveScreenBrightness();
             if (!self.hasSavedBrightness) {
-                self.savedBrightness = [UIScreen mainScreen].brightness;
+                self.savedBrightness = before;
                 self.hasSavedBrightness = YES;
             }
-            if ([UIScreen mainScreen].brightness < 0.99) {
-                [UIScreen mainScreen].brightness = 1.0;
+            if (before < 0.99) {
+                L3DApplyBrightnessToAllScreens(1.0);
+                CGFloat after = L3DCurrentActiveScreenBrightness();
+                L3DDiagLog(@"Brightness -> 1.00 (saved=%.2f before=%.2f after=%.2f)", self.savedBrightness, before, after);
             }
         } else {
             [self restoreBrightnessIfSaved];
@@ -376,8 +666,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 - (void)restoreBrightnessIfSaved {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.hasSavedBrightness) {
-            [UIScreen mainScreen].brightness = self.savedBrightness;
+            CGFloat restoreVal = self.savedBrightness;
             self.hasSavedBrightness = NO;
+            L3DApplyBrightnessToAllScreens(restoreVal);
+            L3DDiagLog(@"Brightness restored -> %.2f (actual=%.2f)", restoreVal, L3DCurrentActiveScreenBrightness());
         }
     });
 }
@@ -496,8 +788,9 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     if (dict[@"showEyeDistanceAlert"]) _showEyeDistanceAlert = [dict[@"showEyeDistanceAlert"] boolValue];
     if (dict[@"plusModeEnabled"]) _plusModeEnabled = [dict[@"plusModeEnabled"] boolValue];
     if (dict[@"aiDepthStrength"]) {
-        float s = [dict[@"aiDepthStrength"] floatValue];
-        _aiDepthStrength = MAX(0.5f, MIN(5.0f, s));
+        float s = MAX(0.5f, MIN(5.0f, [dict[@"aiDepthStrength"] floatValue]));
+        _aiDepthStrength = s;
+        _atomicAiDepthStrength.store(s, std::memory_order_relaxed);
     }
 }
 
@@ -779,7 +1072,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
                                                         device:dev
                                                       swapEyes:self.swapEyes
                                                       plusMode:self.plusModeEnabled
-                                                 depthStrength:self.aiDepthStrength];
+                                                 depthStrength:_atomicAiDepthStrength.load(std::memory_order_relaxed)];
         if (depthSBSTex) {
             inType = (int)L3DSourceFormatLR; // Feed pre-warped Full-SBS directly to S3dapi lenticular weaver!
         }
@@ -842,9 +1135,6 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
                           fmt != self.lastPixelFormat);
 
     if (needsReconfig) {
-        if (!forCalibMode && [self.api respondsToSelector:@selector(handAdjust:)]) {
-            [self.api handAdjust:0];
-        }
         [self.api setDrawable:nil renderPassDescriptor:nil];
 
         int mixRet = [self.api SetTextureMixParam:1
@@ -996,6 +1286,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     _scaleMode = scaleMode;
     _atomicMixDirty.store(true, std::memory_order_release);
     [self saveSharedPreferences];
+    L3DDiagLog(@"ScaleMode -> %ld", (long)scaleMode);
 }
 
 - (void)setSwapEyes:(BOOL)swapEyes {
@@ -1008,6 +1299,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     _autoMaxBrightness = autoMaxBrightness;
     [self syncBrightnessForCurrentState];
     [self saveSharedPreferences];
+    L3DDiagLog(@"AutoMaxBrightness -> %d", (int)autoMaxBrightness);
 }
 
 - (void)setAutoStopWhenNoSurface:(BOOL)autoStopWhenNoSurface {
@@ -1020,6 +1312,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     _atomicPlusModeDirty.store(true, std::memory_order_release);
     _atomicMixDirty.store(true, std::memory_order_release);
     [self saveSharedPreferences];
+    L3DDiagLog(@"PlusMode -> %d", (int)plusModeEnabled);
 }
 
 - (void)setAiDepthStrength:(float)aiDepthStrength {
@@ -1027,9 +1320,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 - (void)setAiDepthStrength:(float)aiDepthStrength persist:(BOOL)persist {
-    _aiDepthStrength = MAX(0.5f, MIN(5.0f, aiDepthStrength));
+    float clamped = MAX(0.5f, MIN(5.0f, aiDepthStrength));
+    _aiDepthStrength = clamped;
+    _atomicAiDepthStrength.store(clamped, std::memory_order_relaxed);
     if (persist) {
         [self saveSharedPreferences];
+        L3DDiagLog(@"AiDepthStrength -> %.1f", clamped);
     }
 }
 

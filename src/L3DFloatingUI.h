@@ -10,6 +10,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (instancetype)shared;
 - (void)install;
 - (void)showControlPanel;
+- (nullable UIView *)keepAwakeHostView;
 @end
 
 NS_ASSUME_NONNULL_END

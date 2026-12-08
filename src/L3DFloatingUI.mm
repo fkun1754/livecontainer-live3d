@@ -1219,6 +1219,11 @@
     [self showControlPanel];
 }
 
+- (nullable UIView *)keepAwakeHostView {
+    if (![NSThread isMainThread]) return nil;
+    return self.overlayRootVC.view;
+}
+
 - (void)showControlPanel {
     [self ensureOverlayWindow];
     UIViewController *root = self.overlayWindow.rootViewController;
