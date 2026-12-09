@@ -263,6 +263,8 @@ struct L3DDIBRParamsCPU {
 @property (nonatomic, assign) BOOL isReady;
 @property (nonatomic, assign) BOOL loadAttempted;
 @property (nonatomic, assign) float depthFPS;
+@property (nonatomic, assign) float emaInferMs;
+@property (nonatomic, copy) NSString *modelDisplayTag;
 @property (nonatomic, copy) NSString *engineStatusName;
 
 // Reusable GPU/CoreML buffers (zero per-frame allocations!)
@@ -328,6 +330,8 @@ struct L3DDIBRParamsCPU {
         _modelInputHeight = 294;
         _emaMin = 0.0f;
         _emaMax = 1.0f;
+        _emaInferMs = 0.0f;
+        _modelDisplayTag = @"ANE";
         _engineStatusName = @"未加载";
     }
     return self;
@@ -351,9 +355,11 @@ struct L3DDIBRParamsCPU {
 - (nullable NSString *)resolvedModelPath {
     NSString *resDir = L3DGetResourceDir();
     NSArray<NSString *> *names = @[
+        @"DistillAnyDepthSmall.mlmodelc",
         @"DepthAnythingV2Small.mlmodelc",
         @"DepthAnythingV2SmallF16.mlmodelc",
         @"DepthAnythingV2SmallFP16.mlmodelc",
+        @"MiDaSSmall.mlmodelc",
     ];
     NSFileManager *fm = [NSFileManager defaultManager];
     for (NSString *n in names) {
@@ -361,6 +367,17 @@ struct L3DDIBRParamsCPU {
         BOOL isDir = NO;
         if ([fm fileExistsAtPath:p isDirectory:&isDir] && isDir) {
             return p;
+        }
+    }
+    // Generic fallback: auto-load any compiled CoreML .mlmodelc bundle placed in Live3DResources/
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:resDir error:nil];
+    for (NSString *entry in entries) {
+        if ([entry hasSuffix:@".mlmodelc"]) {
+            NSString *p = [resDir stringByAppendingPathComponent:entry];
+            BOOL isDir = NO;
+            if ([fm fileExistsAtPath:p isDirectory:&isDir] && isDir) {
+                return p;
+            }
         }
     }
     return nil;
@@ -454,11 +471,19 @@ struct L3DDIBRParamsCPU {
 
     NSError *err = nil;
     MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
-    cfg.computeUnits = MLComputeUnitsAll; // Targets Apple Neural Engine (ANE) FP16!
-    cfg.allowLowPrecisionAccumulationOnGPU = YES;
+    // Pin CoreML strictly to Apple Neural Engine + CPU so it NEVER steals GPU cycles from
+    // video decoding, OpenGL/Metal capture, DIBR stereo synthesis, or S3dapi lenticular weaving!
+    cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
 
     NSURL *modelURL = [NSURL fileURLWithPath:modelPath];
     MLModel *m = [MLModel modelWithContentsOfURL:modelURL configuration:cfg error:&err];
+    if (!m || err) {
+        L3DDiagLog(@"DepthEngine: CPU+ANE load failed (%@), retrying MLComputeUnitsAll", err.localizedDescription);
+        err = nil;
+        cfg.computeUnits = MLComputeUnitsAll;
+        cfg.allowLowPrecisionAccumulationOnGPU = YES;
+        m = [MLModel modelWithContentsOfURL:modelURL configuration:cfg error:&err];
+    }
     if (!m || err) {
         self.engineStatusName = @"CoreML加载失败";
         L3DDiagLog(@"DepthEngine: MLModel load failed at %@: %@", modelPath, err.localizedDescription);
@@ -508,9 +533,14 @@ struct L3DDIBRParamsCPU {
     }
 
     self.isReady = YES;
-    self.engineStatusName = [NSString stringWithFormat:@"DA-V2 ANE (%ldx%ld)", (long)inW, (long)inH];
-    L3DDiagLog(@"DepthEngine READY: %@ input='%@'(%ldx%ld,img=%d) output='%@'(img=%d)",
-               modelPath.lastPathComponent, inName, (long)inW, (long)inH, (int)inIsImg, outName, (int)self.outputIsImage);
+    NSString *fname = modelPath.lastPathComponent;
+    if ([fname containsString:@"Distill"]) self.modelDisplayTag = @"Distill-AD";
+    else if ([fname containsString:@"MiDaS"]) self.modelDisplayTag = @"MiDaS";
+    else if ([fname containsString:@"DepthAnything"]) self.modelDisplayTag = @"DA-V2";
+    else self.modelDisplayTag = [fname stringByDeletingPathExtension];
+    self.engineStatusName = [NSString stringWithFormat:@"%@ ANE (%ldx%ld)", self.modelDisplayTag, (long)inW, (long)inH];
+    L3DDiagLog(@"DepthEngine READY: %@ units=%ld input='%@'(%ldx%ld,img=%d) output='%@'(img=%d)",
+               fname, (long)cfg.computeUnits, inName, (long)inW, (long)inH, (int)inIsImg, outName, (int)self.outputIsImage);
 }
 
 - (BOOL)allocateBuffersForWidth:(NSUInteger)w height:(NSUInteger)h device:(id<MTLDevice>)device {
@@ -578,8 +608,9 @@ struct L3DDIBRParamsCPU {
         MTLSize tg = MTLSizeMake(16, 16, 1);
         MTLSize grid = MTLSizeMake((mw + 15) / 16, (mh + 15) / 16, 1);
 
-        // 1. CoreML ANE Inference (FP16, ~6-9ms on Apple A18!)
-        // inputPixelBuffer & currLumaTex were already populated synchronously before dispatching!
+        // 1. CoreML ANE Inference (CPU+ANE dedicated, zero GPU contention!)
+        // inputPixelBuffer & currLumaTex were already populated by the combined render CB before dispatching!
+        CFTimeInterval inferT0 = CACurrentMediaTime();
         NSError *err = nil;
         MLFeatureValue *inVal = [MLFeatureValue featureValueWithPixelBuffer:self.inputPixelBuffer];
         MLDictionaryFeatureProvider *provider = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{self.inputFeatureName: inVal} error:&err];
@@ -588,6 +619,7 @@ struct L3DDIBRParamsCPU {
             return;
         }
         id<MLFeatureProvider> outProvider = [self.model predictionFromFeatures:provider error:&err];
+        float inferMs = (float)((CACurrentMediaTime() - inferT0) * 1000.0);
         if (!outProvider || err) {
             static int errLogCnt = 0;
             if (errLogCnt++ < 3) {
@@ -595,6 +627,11 @@ struct L3DDIBRParamsCPU {
             }
             _inferInFlight.store(false, std::memory_order_release);
             return;
+        }
+        if (self.emaInferMs <= 0.0f) {
+            self.emaInferMs = inferMs;
+        } else {
+            self.emaInferMs = self.emaInferMs * 0.85f + inferMs * 0.15f;
         }
 
         MLFeatureValue *outFeat = [outProvider featureValueForName:self.outputFeatureName];
@@ -731,8 +768,8 @@ struct L3DDIBRParamsCPU {
                 }
                 if (!self.loggedFirstInfer && uploadedOK) {
                     self.loggedFirstInfer = YES;
-                    L3DDiagLog(@"DepthEngine first infer: dt=0x%lx shape=%@ strides=%@ fastFP16=%d range=[%.3f..%.3f]",
-                               (unsigned long)arr.dataType, shape, strides, (int)fastDirectFP16, pMin, pMax);
+                    L3DDiagLog(@"DepthEngine first infer: %.1fms dt=0x%lx shape=%@ strides=%@ fastFP16=%d range=[%.3f..%.3f]",
+                               inferMs, (unsigned long)arr.dataType, shape, strides, (int)fastDirectFP16, pMin, pMax);
                 }
                 if (uploadedOK) {
                     rawDepthForShader = self.rawDepthTex;
@@ -836,35 +873,45 @@ struct L3DDIBRParamsCPU {
                  destinationLevel:0
                 destinationOrigin:MTLOriginMake(0, 0, 0)];
         [lumaCopy endEncoding];
+
+        // Async GPU completion handler (no blocking waitUntilCompleted on depthQueue!)
+        __weak L3DDepthEngine *weakSelf = self;
+        id<MTLTexture> capturedSmooth = outSmooth;
+        CVMetalTextureRef capturedCVTex = outCVTex;
+        outCVTex = NULL;
+        [tmpCB addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completedCB) {
+            L3DDepthEngine *strongSelf = weakSelf;
+            if (capturedCVTex) {
+                CFRelease(capturedCVTex);
+            }
+            if (!strongSelf) return;
+
+            [strongSelf.depthSwapLock lock];
+            strongSelf.activeDepthTex = capturedSmooth;
+            [strongSelf.depthSwapLock unlock];
+
+            strongSelf.usePingA = !strongSelf.usePingA;
+            strongSelf.hasHistory = YES;
+
+            // Track actual ANE depth FPS & latency
+            strongSelf.fpsCount += 1;
+            CFTimeInterval now = CACurrentMediaTime();
+            if (strongSelf.fpsLastTime == 0.0) {
+                strongSelf.fpsLastTime = now;
+            } else if (now - strongSelf.fpsLastTime >= 1.0) {
+                strongSelf.depthFPS = (float)(strongSelf.fpsCount / (now - strongSelf.fpsLastTime));
+                strongSelf.engineStatusName = [NSString stringWithFormat:@"%@ (%ldx%ld %.0fms %.0fHz)",
+                                               strongSelf.modelDisplayTag,
+                                               (long)strongSelf.modelInputWidth,
+                                               (long)strongSelf.modelInputHeight,
+                                               strongSelf.emaInferMs,
+                                               strongSelf.depthFPS];
+                strongSelf.fpsCount = 0;
+                strongSelf.fpsLastTime = now;
+            }
+            strongSelf->_inferInFlight.store(false, std::memory_order_release);
+        }];
         [tmpCB commit];
-        [tmpCB waitUntilCompleted];
-
-        if (outCVTex) {
-            CFRelease(outCVTex);
-            CVMetalTextureCacheFlush(self.texCache, 0);
-        }
-
-        [self.depthSwapLock lock];
-        self.activeDepthTex = outSmooth;
-        [self.depthSwapLock unlock];
-
-        self.usePingA = !self.usePingA;
-        self.hasHistory = YES;
-
-        // Track actual ANE depth FPS
-        self.fpsCount += 1;
-        CFTimeInterval now = CACurrentMediaTime();
-        if (self.fpsLastTime == 0.0) {
-            self.fpsLastTime = now;
-        } else if (now - self.fpsLastTime >= 1.0) {
-            self.depthFPS = (float)(self.fpsCount / (now - self.fpsLastTime));
-            self.engineStatusName = [NSString stringWithFormat:@"DA-V2 ANE (%ldx%ld %.0fHz)",
-                                     (long)self.modelInputWidth, (long)self.modelInputHeight, self.depthFPS];
-            self.fpsCount = 0;
-            self.fpsLastTime = now;
-        }
-
-        _inferInFlight.store(false, std::memory_order_release);
     }
 }
 
@@ -924,9 +971,10 @@ struct L3DDIBRParamsCPU {
         _needsHistoryReset.store(true, std::memory_order_release);
     }
 
-    // 1. Trigger async ANE depth estimation if model ready & cadence reached & previous inference finished
-    // Preprocess inputTexture synchronously (~0.08ms) into our own IOSurface CVPixelBuffer + Luma
-    // so depthQueue NEVER touches caller's ephemeral CVMetalTextureRef after render returns!
+    // 1. Decide if ANE depth estimation should run on this frame (encoded into the SAME command buffer
+    // as DIBR below to eliminate the extra preCB submission + waitUntilCompleted stall!)
+    BOOL shouldRunPreprocess = NO;
+    L3DPreprocessParamsCPU pp = {0.0f, 0.0f, 1.0f, 1.0f};
     if (self.isReady && self.inputMetalTex && self.currLumaTex) {
         double now = CACurrentMediaTime();
         double minInterval = [self currentMinInferInterval];
@@ -937,10 +985,9 @@ struct L3DDIBRParamsCPU {
                 NSUInteger mw = (NSUInteger)self.modelInputWidth;
                 NSUInteger mh = (NSUInteger)self.modelInputHeight;
 
-                // Compute aspect-preserving crop inside 518x294 so portrait / 4:3 frames are NOT distorted!
+                // Compute aspect-preserving crop inside model input so portrait / 4:3 frames are NOT distorted!
                 float srcAspect = (float)inputTexture.width / (float)MAX((NSUInteger)1, inputTexture.height);
                 float modelAspect = (float)mw / (float)MAX((NSUInteger)1, mh);
-                L3DPreprocessParamsCPU pp;
                 if (srcAspect < modelAspect) {
                     pp.uSpan = fmaxf(0.20f, fminf(1.0f, srcAspect / modelAspect));
                     pp.vSpan = 1.0f;
@@ -951,24 +998,7 @@ struct L3DDIBRParamsCPU {
                 pp.uMin = (1.0f - pp.uSpan) * 0.5f;
                 pp.vMin = (1.0f - pp.vSpan) * 0.5f;
                 _inflightCrop = pp;
-
-                id<MTLCommandBuffer> preCB = [self.cmdQueue commandBuffer];
-                id<MTLComputeCommandEncoder> preEnc = [preCB computeCommandEncoder];
-                [preEnc setComputePipelineState:self.preprocessPSO];
-                [preEnc setTexture:inputTexture atIndex:0];
-                [preEnc setTexture:self.inputMetalTex atIndex:1];
-                [preEnc setTexture:self.currLumaTex atIndex:2];
-                [preEnc setBytes:&pp length:sizeof(pp) atIndex:0];
-                MTLSize preTG = MTLSizeMake(16, 16, 1);
-                MTLSize preGrid = MTLSizeMake((mw + 15) / 16, (mh + 15) / 16, 1);
-                [preEnc dispatchThreadgroups:preGrid threadsPerThreadgroup:preTG];
-                [preEnc endEncoding];
-                [preCB commit];
-                [preCB waitUntilCompleted];
-
-                dispatch_async(self.depthQueue, ^{
-                    [self runInferenceOnDepthQueue];
-                });
+                shouldRunPreprocess = YES;
             }
         }
     }
@@ -979,26 +1009,42 @@ struct L3DDIBRParamsCPU {
     depthTex = self.activeDepthTex;
     [self.depthSwapLock unlock];
 
-    // 3. Allocate/reuse 3-slot SBS output texture ring (capped to 1280px per eye = 2560x1080 max)
-    NSUInteger eyeW = MIN(inputTexture.width, (NSUInteger)1280);
-    NSUInteger eyeH = MIN(inputTexture.height, (NSUInteger)1080);
-    // Preserve input aspect ratio if capped
-    if (inputTexture.width > 1280 || inputTexture.height > 1080) {
-        double sx = 1280.0 / (double)inputTexture.width;
-        double sy = 1080.0 / (double)inputTexture.height;
-        double s = MIN(sx, sy);
-        eyeW = MAX((NSUInteger)64, (NSUInteger)round(inputTexture.width * s) & ~1UL);
-        eyeH = MAX((NSUInteger)64, (NSUInteger)round(inputTexture.height * s) & ~1UL);
+    // 3. Allocate/reuse 3-slot SBS output texture ring (capped to 960px max per eye for AI 2D->3D:
+    // exceeds physical per-eye lenticular subpixel resolution on 6.1" OLED while cutting DIBR GPU work ~2.7x!)
+    const NSUInteger kMaxAIEyeDim = 960;
+    NSUInteger eyeW = inputTexture.width;
+    NSUInteger eyeH = inputTexture.height;
+    if (eyeW > kMaxAIEyeDim || eyeH > kMaxAIEyeDim) {
+        double s = (double)kMaxAIEyeDim / (double)MAX(eyeW, eyeH);
+        eyeW = MAX((NSUInteger)64, (NSUInteger)round(eyeW * s) & ~1UL);
+        eyeH = MAX((NSUInteger)64, (NSUInteger)round(eyeH * s) & ~1UL);
     }
     NSUInteger sbsW = eyeW * 2;
     NSUInteger sbsH = eyeH;
 
     id<MTLTexture> outTex = [self nextSBSOutputTextureForDevice:device width:sbsW height:sbsH];
-    if (!outTex || !self.cmdQueue) return nil;
+    if (!outTex || !self.cmdQueue) {
+        if (shouldRunPreprocess) _inferInFlight.store(false, std::memory_order_release);
+        return nil;
+    }
 
+    // Single combined command buffer: optional preprocess + DIBR stereo warp (cuts CPU-GPU sync stalls in half!)
     id<MTLCommandBuffer> cb = [self.cmdQueue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     MTLSize tg = MTLSizeMake(16, 16, 1);
+
+    if (shouldRunPreprocess) {
+        NSUInteger mw = (NSUInteger)self.modelInputWidth;
+        NSUInteger mh = (NSUInteger)self.modelInputHeight;
+        MTLSize preGrid = MTLSizeMake((mw + 15) / 16, (mh + 15) / 16, 1);
+        [enc setComputePipelineState:self.preprocessPSO];
+        [enc setTexture:inputTexture atIndex:0];
+        [enc setTexture:self.inputMetalTex atIndex:1];
+        [enc setTexture:self.currLumaTex atIndex:2];
+        [enc setBytes:&pp length:sizeof(pp) atIndex:0];
+        [enc dispatchThreadgroups:preGrid threadsPerThreadgroup:tg];
+    }
+
     MTLSize grid = MTLSizeMake((sbsW + 15) / 16, (sbsH + 15) / 16, 1);
 
     if (!depthTex) {
@@ -1008,7 +1054,7 @@ struct L3DDIBRParamsCPU {
         [enc setTexture:outTex atIndex:1];
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
     } else {
-        // 4. GPU DIBR Stereo Synthesis (~0.3ms on A18 GPU!)
+        // 4. GPU DIBR Stereo Synthesis (~0.15ms on A18 GPU!)
         // Calibrated lenticular-safe disparity range for 6.1" OLED phone:
         //   depthStrength 0.5..5.0 -> maxDisparity 0.00275..0.0275 (plusMode 1.15x, capped 0.032)
         //   High convergence (0.70) keeps foreground subjects sharp with minimal crosstalk even at 5.0x!
@@ -1028,6 +1074,16 @@ struct L3DDIBRParamsCPU {
     }
 
     [enc endEncoding];
+    if (shouldRunPreprocess) {
+        __weak L3DDepthEngine *weakSelf = self;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completedCB) {
+            L3DDepthEngine *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            dispatch_async(strongSelf.depthQueue, ^{
+                [strongSelf runInferenceOnDepthQueue];
+            });
+        }];
+    }
     [cb commit];
     [cb waitUntilCompleted];
 

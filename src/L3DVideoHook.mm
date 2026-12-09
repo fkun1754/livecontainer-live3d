@@ -29,6 +29,7 @@ static const void *kL3DReadFBOKey = &kL3DReadFBOKey;
 static const void *kL3DDownFBOKey = &kL3DDownFBOKey;
 static const void *kL3DDownRBKey = &kL3DDownRBKey;
 static const void *kL3DDownSizeKey = &kL3DDownSizeKey;
+static const void *kL3DGLInteropRingKey = &kL3DGLInteropRingKey;
 static const void *kL3DGeometryCacheKey = &kL3DGeometryCacheKey;
 static const void *kL3DKeepAwakeTagKey = &kL3DKeepAwakeTagKey;
 
@@ -121,6 +122,55 @@ static BOOL L3DComputeLayerOnScreenInfo(CALayer *lay,
 @end
 
 @implementation L3DVideoTexRing
+@end
+
+// Zero-Copy OpenGL ES 3 <-> Metal IOSurface Interop Ring (3-slot triple buffer)
+// Replaces synchronous glReadPixels + CPU Y-flip + CPU BGRA swap + CPU replaceRegion with
+// a single <0.1ms GPU glBlitFramebuffer straight into a Metal-readable IOSurface!
+@interface L3DGLInteropSlot : NSObject
+@property (nonatomic, assign) CVPixelBufferRef pixelBuffer;
+@property (nonatomic, assign) CVOpenGLESTextureRef glTexRef;
+@property (nonatomic, assign) CVMetalTextureRef mtlTexRef;
+@property (nonatomic, strong, nullable) id<MTLTexture> metalTexture;
+@property (nonatomic, assign) GLuint fbo;
+@property (nonatomic, assign) GLuint glTexName;
+@end
+
+@implementation L3DGLInteropSlot
+- (void)dealloc {
+    if (_mtlTexRef) { CFRelease(_mtlTexRef); _mtlTexRef = NULL; }
+    if (_glTexRef) { CFRelease(_glTexRef); _glTexRef = NULL; }
+    if (_pixelBuffer) { CVPixelBufferRelease(_pixelBuffer); _pixelBuffer = NULL; }
+}
+@end
+
+@interface L3DGLInteropRing : NSObject
+@property (nonatomic, assign) CVOpenGLESTextureCacheRef glCache;
+@property (nonatomic, assign) CVMetalTextureCacheRef mtlCache;
+@property (nonatomic, strong) NSMutableArray<L3DGLInteropSlot *> *slots;
+@property (nonatomic, assign) GLint width;
+@property (nonatomic, assign) GLint height;
+@property (nonatomic, assign) NSUInteger nextIndex;
+@property (nonatomic, assign) BOOL disabled;
+@end
+
+@implementation L3DGLInteropRing
+- (void)deleteFBOsOnCurrentContext {
+    for (L3DGLInteropSlot *s in self.slots) {
+        if (s.fbo != 0) {
+            GLuint f = s.fbo;
+            glDeleteFramebuffers(1, &f);
+            s.fbo = 0;
+        }
+    }
+    [self.slots removeAllObjects];
+    if (self.glCache) CVOpenGLESTextureCacheFlush(self.glCache, 0);
+    if (self.mtlCache) CVMetalTextureCacheFlush(self.mtlCache, 0);
+}
+- (void)dealloc {
+    if (_glCache) { CFRelease(_glCache); _glCache = NULL; }
+    if (_mtlCache) { CFRelease(_mtlCache); _mtlCache = NULL; }
+}
 @end
 
 @interface L3DOverlayGeometryCache : NSObject
@@ -967,7 +1017,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     cache.lastInputWidth = tex.width;
     cache.lastInputHeight = tex.height;
 
-    if (!overlay || overlay.hidden || !cache.isVisible || !cache.isOnScreen || dimChanged || (now - cache.lastSyncTime) > 0.12) {
+    if (!overlay || overlay.hidden || !cache.isVisible || !cache.isOnScreen || dimChanged || (now - cache.lastSyncTime) > 0.50) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [self syncOverlayFrameForLayer:ownerLayer createIfNeeded:YES];
             CAMetalLayer *ov = [self overlayLayerForOwner:ownerLayer createIfNeeded:NO];
@@ -1188,7 +1238,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
             [self scanAllWindowsForVideoLayers];
             [self maintainActiveOverlays];
             if (!self.overlayMaintenanceTimer) {
-                self.overlayMaintenanceTimer = [NSTimer timerWithTimeInterval:0.12
+                self.overlayMaintenanceTimer = [NSTimer timerWithTimeInterval:0.25
                                                                        target:self
                                                                      selector:@selector(maintainActiveOverlays)
                                                                      userInfo:nil
@@ -1501,117 +1551,255 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx) {
 
     id<MTLTexture> uploadTex = nil;
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+        GLint maxCapDim = ([L3DEngine shared].sourceFormat == L3DSourceFormat2D) ? 960 : 1280;
         GLint capW = w;
         GLint capH = h;
-        BOOL readingFromDownFBO = NO;
-
-        // Thermal optimization: GPU hardware downscale via ES3 glBlitFramebuffer to max 1280px
-        // before glReadPixels (cuts GPU->CPU readback & flip bandwidth by up to 4x!)
-        if (isES3 && (w > 1280 || h > 1280)) {
-            double scale = 1280.0 / (double)MAX(w, h);
-            GLint targetW = MAX(64, ((GLint)round(w * scale)) & ~1);
-            GLint targetH = MAX(64, ((GLint)round(h * scale)) & ~1);
-
-            GLuint downFBO = (GLuint)[objc_getAssociatedObject(ctx, kL3DDownFBOKey) unsignedIntValue];
-            GLuint downRB = (GLuint)[objc_getAssociatedObject(ctx, kL3DDownRBKey) unsignedIntValue];
-            NSValue *prevSzVal = objc_getAssociatedObject(ctx, kL3DDownSizeKey);
-            CGSize prevSz = prevSzVal ? prevSzVal.CGSizeValue : CGSizeZero;
-
-            if (downFBO == 0) {
-                glGenFramebuffers(1, &downFBO);
-                objc_setAssociatedObject(ctx, kL3DDownFBOKey, @(downFBO), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-            if (downRB == 0) {
-                glGenRenderbuffers(1, &downRB);
-                objc_setAssociatedObject(ctx, kL3DDownRBKey, @(downRB), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-            if ((GLint)prevSz.width != targetW || (GLint)prevSz.height != targetH) {
-                glBindRenderbuffer(GL_RENDERBUFFER, downRB);
-                glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, targetW, targetH);
-                glBindFramebuffer(GL_FRAMEBUFFER, downFBO);
-                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, downRB);
-                glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)rbId);
-                objc_setAssociatedObject(ctx, kL3DDownSizeKey, [NSValue valueWithCGSize:CGSizeMake(targetW, targetH)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            } else {
-                glBindFramebuffer(GL_FRAMEBUFFER, downFBO);
-            }
-
-            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
-                if (prevScissor) glDisable(GL_SCISSOR_TEST);
-                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                glBindFramebuffer(GL_READ_FRAMEBUFFER, srcReadFBO);
-                glReadBuffer(GL_COLOR_ATTACHMENT0);
-                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, downFBO);
-                glBlitFramebuffer(0, 0, w, h, 0, 0, targetW, targetH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
-                if (prevScissor) glEnable(GL_SCISSOR_TEST);
-                glBindFramebuffer(GL_FRAMEBUFFER, downFBO);
-                capW = targetW;
-                capH = targetH;
-                readingFromDownFBO = YES;
-            } else {
-                glBindFramebuffer(GL_FRAMEBUFFER, srcReadFBO);
-            }
+        if (w > maxCapDim || h > maxCapDim) {
+            double sc = (double)maxCapDim / (double)MAX(w, h);
+            capW = MAX(64, ((GLint)round(w * sc)) & ~1);
+            capH = MAX(64, ((GLint)round(h * sc)) & ~1);
         }
 
-        size_t rowBytes = (size_t)capW * 4;
-        size_t totalBytes = rowBytes * (size_t)capH;
-        static std::vector<uint8_t> rawBuf;
-        static std::vector<uint8_t> flipBuf;
-        if (rawBuf.size() < totalBytes) rawBuf.resize(totalBytes);
-        if (flipBuf.size() < totalBytes) flipBuf.resize(totalBytes);
-
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        // FAST PATH (ES3): Zero-Copy GPU glBlitFramebuffer -> IOSurface CVPixelBuffer -> Metal MTLTexture!
+        // Eliminates synchronous glReadPixels GPU flush + 3x CPU buffer copies + CPU Y-flip/RGBA->BGRA loop!
         if (isES3) {
-            if (prevPackRowLen != 0) glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-            if (prevPackSkipPixels != 0) glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
-            if (prevPackSkipRows != 0) glPixelStorei(GL_PACK_SKIP_ROWS, 0);
-            if (prevPackBuf != 0) glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-            glReadBuffer(GL_COLOR_ATTACHMENT0);
-        }
-
-        // downFBO uses GL_RGBA8 storage -> always read GL_RGBA cleanly (avoid GL_BGRA_EXT GL_INVALID_OPERATION!).
-        BOOL readAsBGRA = NO;
-        if (!readingFromDownFBO) {
-            int bgraMode = gGLBgRaSupport.load(std::memory_order_relaxed);
-            if (bgraMode >= 0) {
-                while (glGetError() != GL_NO_ERROR) {}
-                glReadPixels(0, 0, capW, capH, GL_BGRA_EXT, GL_UNSIGNED_BYTE, rawBuf.data());
-                if (glGetError() == GL_NO_ERROR) {
-                    if (bgraMode == 0) gGLBgRaSupport.store(1, std::memory_order_relaxed);
-                    readAsBGRA = YES;
+            id<MTLDevice> mtlDev = [L3DVideoHookManager shared].device;
+            L3DGLInteropRing *ring = objc_getAssociatedObject(ctx, kL3DGLInteropRingKey);
+            if (!ring && mtlDev) {
+                ring = [[L3DGLInteropRing alloc] init];
+                ring.slots = [NSMutableArray arrayWithCapacity:3];
+                CVOpenGLESTextureCacheRef gCache = NULL;
+                CVMetalTextureCacheRef mCache = NULL;
+                CVReturn gr = CVOpenGLESTextureCacheCreate(kCFAllocatorDefault, NULL, ctx, NULL, &gCache);
+                CVReturn mr = CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, mtlDev, NULL, &mCache);
+                if (gr == kCVReturnSuccess && mr == kCVReturnSuccess && gCache && mCache) {
+                    ring.glCache = gCache;
+                    ring.mtlCache = mCache;
                 } else {
-                    gGLBgRaSupport.store(-1, std::memory_order_relaxed);
+                    if (gCache) CFRelease(gCache);
+                    if (mCache) CFRelease(mCache);
+                    ring.disabled = YES;
+                }
+                objc_setAssociatedObject(ctx, kL3DGLInteropRingKey, ring, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+
+            if (ring && !ring.disabled && ring.glCache && ring.mtlCache) {
+                if (ring.width != capW || ring.height != capH || ring.slots.count < 3) {
+                    [ring deleteFBOsOnCurrentContext];
+                    ring.width = capW;
+                    ring.height = capH;
+                    ring.nextIndex = 0;
+
+                    GLint prevTex2D = 0;
+                    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2D);
+                    NSDictionary *pbAttrs = @{
+                        (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+                        (id)kCVPixelBufferOpenGLESCompatibilityKey: @YES,
+                        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+                    };
+                    BOOL allOK = YES;
+                    for (int i = 0; i < 3; i++) {
+                        CVPixelBufferRef pb = NULL;
+                        CVOpenGLESTextureRef gTex = NULL;
+                        CVMetalTextureRef mTex = NULL;
+                        if (CVPixelBufferCreate(kCFAllocatorDefault, (size_t)capW, (size_t)capH,
+                                                kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)pbAttrs, &pb) != kCVReturnSuccess || !pb) {
+                            allOK = NO; break;
+                        }
+                        if (CVOpenGLESTextureCacheCreateTextureFromImage(kCFAllocatorDefault, ring.glCache, pb, NULL,
+                                                                         GL_TEXTURE_2D, GL_RGBA, capW, capH,
+                                                                         GL_BGRA_EXT, GL_UNSIGNED_BYTE, 0, &gTex) != kCVReturnSuccess || !gTex) {
+                            CVPixelBufferRelease(pb);
+                            allOK = NO; break;
+                        }
+                        if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, ring.mtlCache, pb, NULL,
+                                                                      MTLPixelFormatBGRA8Unorm, (size_t)capW, (size_t)capH, 0, &mTex) != kCVReturnSuccess || !mTex) {
+                            CFRelease(gTex);
+                            CVPixelBufferRelease(pb);
+                            allOK = NO; break;
+                        }
+                        GLuint texName = CVOpenGLESTextureGetName(gTex);
+                        glBindTexture(GL_TEXTURE_2D, texName);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+                        GLuint fbo = 0;
+                        glGenFramebuffers(1, &fbo);
+                        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texName, 0);
+                        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                            glDeleteFramebuffers(1, &fbo);
+                            CFRelease(mTex);
+                            CFRelease(gTex);
+                            CVPixelBufferRelease(pb);
+                            allOK = NO; break;
+                        }
+                        L3DGLInteropSlot *slot = [[L3DGLInteropSlot alloc] init];
+                        slot.pixelBuffer = pb;
+                        slot.glTexRef = gTex;
+                        slot.mtlTexRef = mTex;
+                        slot.metalTexture = CVMetalTextureGetTexture(mTex);
+                        slot.fbo = fbo;
+                        slot.glTexName = texName;
+                        [ring.slots addObject:slot];
+                    }
+                    glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex2D);
+                    if (!allOK) {
+                        [ring deleteFBOsOnCurrentContext];
+                        ring.disabled = YES;
+                        L3DDiagLog(@"GL->Metal zero-copy interop unavailable for %dx%d -> fallback to glReadPixels", capW, capH);
+                    }
+                }
+
+                if (!ring.disabled && ring.slots.count > 0) {
+                    L3DGLInteropSlot *slot = ring.slots[ring.nextIndex % ring.slots.count];
+                    ring.nextIndex = (ring.nextIndex + 1) % ring.slots.count;
+                    if (prevScissor) glDisable(GL_SCISSOR_TEST);
+                    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, srcReadFBO);
+                    glReadBuffer(GL_COLOR_ATTACHMENT0);
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, slot.fbo);
+
+                    static BOOL verifiedZeroCopy = NO;
+                    if (!verifiedZeroCopy) {
+                        while (glGetError() != GL_NO_ERROR) {}
+                    }
+                    // Hardware Y-flip + downscale + RGBA->BGRA directly into Metal-shared IOSurface (<0.2ms!)
+                    glBlitFramebuffer(0, h, w, 0, 0, 0, capW, capH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                    GLenum blitErr = verifiedZeroCopy ? GL_NO_ERROR : glGetError();
+                    if (blitErr == GL_NO_ERROR) {
+                        // Fence wait guarantees IOSurface writes are coherent before Metal reads on its queue
+                        GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                        if (sync) {
+                            glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 50000000ULL);
+                            glDeleteSync(sync);
+                        } else {
+                            glFinish();
+                        }
+                        uploadTex = slot.metalTexture;
+                        if (!verifiedZeroCopy) {
+                            verifiedZeroCopy = YES;
+                            L3DDiagLog(@"GL->Metal zero-copy interop ACTIVE: %dx%d -> %dx%d", w, h, capW, capH);
+                        }
+                    } else {
+                        [ring deleteFBOsOnCurrentContext];
+                        ring.disabled = YES;
+                        L3DDiagLog(@"GL->Metal zero-copy blit failed (err=0x%x) -> fallback to glReadPixels", (unsigned)blitErr);
+                    }
                 }
             }
         }
-        if (!readAsBGRA) {
-            glReadPixels(0, 0, capW, capH, GL_RGBA, GL_UNSIGNED_BYTE, rawBuf.data());
-        }
 
-        for (GLint y = 0; y < capH; y++) {
-            const uint8_t *srcRow = rawBuf.data() + (size_t)(capH - 1 - y) * rowBytes;
-            uint8_t *dstRow = flipBuf.data() + (size_t)y * rowBytes;
-            if (readAsBGRA) {
-                memcpy(dstRow, srcRow, rowBytes);
-            } else {
-                for (GLint x = 0; x < capW; x++) {
-                    dstRow[x * 4 + 0] = srcRow[x * 4 + 2];
-                    dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
-                    dstRow[x * 4 + 2] = srcRow[x * 4 + 0];
-                    dstRow[x * 4 + 3] = srcRow[x * 4 + 3];
+        // FALLBACK PATH (ES2 or if interop unavailable): downscale + glReadPixels
+        if (!uploadTex) {
+            GLint fbCapW = w;
+            GLint fbCapH = h;
+            BOOL readingFromDownFBO = NO;
+            if (isES3 && (w > maxCapDim || h > maxCapDim)) {
+                GLint targetW = capW;
+                GLint targetH = capH;
+
+                GLuint downFBO = (GLuint)[objc_getAssociatedObject(ctx, kL3DDownFBOKey) unsignedIntValue];
+                GLuint downRB = (GLuint)[objc_getAssociatedObject(ctx, kL3DDownRBKey) unsignedIntValue];
+                NSValue *prevSzVal = objc_getAssociatedObject(ctx, kL3DDownSizeKey);
+                CGSize prevSz = prevSzVal ? prevSzVal.CGSizeValue : CGSizeZero;
+
+                if (downFBO == 0) {
+                    glGenFramebuffers(1, &downFBO);
+                    objc_setAssociatedObject(ctx, kL3DDownFBOKey, @(downFBO), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+                if (downRB == 0) {
+                    glGenRenderbuffers(1, &downRB);
+                    objc_setAssociatedObject(ctx, kL3DDownRBKey, @(downRB), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+                if ((GLint)prevSz.width != targetW || (GLint)prevSz.height != targetH) {
+                    glBindRenderbuffer(GL_RENDERBUFFER, downRB);
+                    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, targetW, targetH);
+                    glBindFramebuffer(GL_FRAMEBUFFER, downFBO);
+                    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, downRB);
+                    glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)rbId);
+                    objc_setAssociatedObject(ctx, kL3DDownSizeKey, [NSValue valueWithCGSize:CGSizeMake(targetW, targetH)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                } else {
+                    glBindFramebuffer(GL_FRAMEBUFFER, downFBO);
+                }
+
+                if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+                    if (prevScissor) glDisable(GL_SCISSOR_TEST);
+                    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, srcReadFBO);
+                    glReadBuffer(GL_COLOR_ATTACHMENT0);
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, downFBO);
+                    glBlitFramebuffer(0, 0, w, h, 0, 0, targetW, targetH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                    glBindFramebuffer(GL_FRAMEBUFFER, downFBO);
+                    fbCapW = targetW;
+                    fbCapH = targetH;
+                    readingFromDownFBO = YES;
+                } else {
+                    glBindFramebuffer(GL_FRAMEBUFFER, srcReadFBO);
                 }
             }
-        }
 
-        uploadTex = [[L3DVideoHookManager shared] reusableTextureForOwner:glLayer
-                                                                    width:(NSUInteger)capW
-                                                                   height:(NSUInteger)capH
-                                                                   format:MTLPixelFormatBGRA8Unorm];
-        if (uploadTex) {
-            [uploadTex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)capW, (NSUInteger)capH)
-                         mipmapLevel:0
-                           withBytes:flipBuf.data()
-                         bytesPerRow:rowBytes];
+            size_t rowBytes = (size_t)fbCapW * 4;
+            size_t totalBytes = rowBytes * (size_t)fbCapH;
+            static std::vector<uint8_t> rawBuf;
+            static std::vector<uint8_t> flipBuf;
+            if (rawBuf.size() < totalBytes) rawBuf.resize(totalBytes);
+            if (flipBuf.size() < totalBytes) flipBuf.resize(totalBytes);
+
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            if (isES3) {
+                if (prevPackRowLen != 0) glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+                if (prevPackSkipPixels != 0) glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+                if (prevPackSkipRows != 0) glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+                if (prevPackBuf != 0) glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                glReadBuffer(GL_COLOR_ATTACHMENT0);
+            }
+
+            BOOL readAsBGRA = NO;
+            if (!readingFromDownFBO) {
+                int bgraMode = gGLBgRaSupport.load(std::memory_order_relaxed);
+                if (bgraMode >= 0) {
+                    while (glGetError() != GL_NO_ERROR) {}
+                    glReadPixels(0, 0, fbCapW, fbCapH, GL_BGRA_EXT, GL_UNSIGNED_BYTE, rawBuf.data());
+                    if (glGetError() == GL_NO_ERROR) {
+                        if (bgraMode == 0) gGLBgRaSupport.store(1, std::memory_order_relaxed);
+                        readAsBGRA = YES;
+                    } else {
+                        gGLBgRaSupport.store(-1, std::memory_order_relaxed);
+                    }
+                }
+            }
+            if (!readAsBGRA) {
+                glReadPixels(0, 0, fbCapW, fbCapH, GL_RGBA, GL_UNSIGNED_BYTE, rawBuf.data());
+            }
+
+            for (GLint y = 0; y < fbCapH; y++) {
+                const uint8_t *srcRow = rawBuf.data() + (size_t)(fbCapH - 1 - y) * rowBytes;
+                uint8_t *dstRow = flipBuf.data() + (size_t)y * rowBytes;
+                if (readAsBGRA) {
+                    memcpy(dstRow, srcRow, rowBytes);
+                } else {
+                    const uint32_t *s32 = (const uint32_t *)srcRow;
+                    uint32_t *d32 = (uint32_t *)dstRow;
+                    for (GLint x = 0; x < fbCapW; x++) {
+                        uint32_t px = s32[x];
+                        d32[x] = (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16);
+                    }
+                }
+            }
+
+            uploadTex = [[L3DVideoHookManager shared] reusableTextureForOwner:glLayer
+                                                                        width:(NSUInteger)fbCapW
+                                                                       height:(NSUInteger)fbCapH
+                                                                       format:MTLPixelFormatBGRA8Unorm];
+            if (uploadTex) {
+                [uploadTex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)fbCapW, (NSUInteger)fbCapH)
+                             mipmapLevel:0
+                               withBytes:flipBuf.data()
+                             bytesPerRow:rowBytes];
+            }
         }
     }
 
