@@ -131,7 +131,7 @@ static BOOL swizzled_appOpenURL(id self, SEL _cmd, UIApplication *app, NSURL *ur
 static IMP orig_supportedOrientationsForWindow = NULL;
 static UIInterfaceOrientationMask swizzled_supportedOrientationsForWindow(id self, SEL _cmd, UIApplication *app, UIWindow *window) {
     if (gForceLandscapeForCalib) {
-        return UIInterfaceOrientationMaskLandscapeRight;
+        return UIInterfaceOrientationMaskLandscape;
     }
     if (orig_supportedOrientationsForWindow) {
         return ((UIInterfaceOrientationMask (*)(id, SEL, UIApplication *, UIWindow *))orig_supportedOrientationsForWindow)(self, _cmd, app, window);

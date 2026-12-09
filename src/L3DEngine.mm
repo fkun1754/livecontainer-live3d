@@ -757,8 +757,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     L3DSetSpoofBundleIDOnCurrentThread(NO);
 
     self.initReturnCode = ret;
-    L3DDiagLog(@"MS3DApi init ret=%d device=%@ uuid=%@ calibrated=%d",
-               ret, device.name, savedUUID ?: @"(none)", (int)self.isCalibrated);
+    double loadedMove = [api respondsToSelector:@selector(getUserMove)] ? [api getUserMove] : 0.0;
+    double loadedCot  = [api respondsToSelector:@selector(getLcdCotB)] ? [api getLcdCotB] : 0.0;
+    L3DDiagLog(@"MS3DApi init ret=%d device=%@ uuid=%@ calibrated=%d move=%.6f cot=%.6f",
+               ret, device.name, savedUUID ?: @"(none)", (int)self.isCalibrated, loadedMove, loadedCot);
 
     if (ret <= 0) {
         self.lastErrorMessage = [NSString stringWithFormat:@"MS3DApi 初始化失败 (码 %d)", ret];
@@ -805,14 +807,32 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 - (void)reloadAfterCalibrationSync {
     dispatch_async(self.eyeTrackQueue, ^{
         [self.renderLock lock];
-        if (self.api && [self.api respondsToSelector:@selector(initS3DParam:)]) {
-            L3DSetSpoofBundleIDOnCurrentThread(YES);
-            [self.api initS3DParam:NO];
-            L3DSetSpoofBundleIDOnCurrentThread(NO);
-        }
+        id<L3DMS3DApiProtocol> oldApi = self.api;
+        self.api = nil;
+        self.isS3DReady = NO;
         self.mixParamsValid = NO;
+        self.lastOrientation = -1;
+        self.lastInType = -1;
+        self.eyeTrackStatus = 0;
         self->_atomicMixDirty.store(true);
+        if (oldApi) {
+            if ([oldApi respondsToSelector:@selector(closeDetectEyes)]) {
+                [oldApi closeDetectEyes];
+            }
+            if ([oldApi respondsToSelector:@selector(shutDown)]) {
+                [oldApi shutDown];
+            }
+        }
+        id<MTLDevice> dev = self.device ?: MTLCreateSystemDefaultDevice();
         [self.renderLock unlock];
+
+        // Rebuild a fresh MS3DApi so ShowPhone::getPara() pulls the updated showpara.json
+        // and iOSMetal3D / iOSMetalDraw / VIDetectEyes bind to the NEW S3DParam* (initS3DParam: alone does NOT update iOSMetalDraw!).
+        if (dev) {
+            BOOL ok = [self ensureInitializedWithDevice:dev];
+            L3DDiagLog(@"reloadAfterCalibrationSync rebuilt MS3DApi ok=%d", (int)ok);
+        }
+
         dispatch_async(dispatch_get_main_queue(), ^{
             [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
         });

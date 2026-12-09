@@ -560,6 +560,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 @property (nonatomic, assign) int calibEyeStatus;
 @property (nonatomic, assign) CGFloat savedBrightness;
 @property (nonatomic, assign) BOOL didTeardown;
+@property (nonatomic, assign) BOOL didAdjustCotFix;
+@property (nonatomic, assign) BOOL isSaving;
+@property (nonatomic, assign) BOOL isFoldingCotFix;
 
 // Isolated SetTextureMixParam tracking (1:1 official V3DMTKView: outscaleType=0, orientation=0)
 @property (nonatomic, assign) int lastDrawW;
@@ -707,10 +710,39 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     L3DRequestLandscapeGeometryForVC(self);
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onCalibOrientationDidChange)
+                                                 name:UIDeviceOrientationDidChangeNotification
+                                               object:nil];
+    [self.view setNeedsLayout];
+}
+
+- (void)onCalibOrientationDidChange {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.view setNeedsLayout];
+        [self.view layoutIfNeeded];
+    });
+}
+
+- (void)viewSafeAreaInsetsDidChange {
+    [super viewSafeAreaInsetsDidChange];
+    [self.view setNeedsLayout];
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    __weak L3DManualCalibVC *weakSelf = self;
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext>  _Nonnull context) {
+        [weakSelf.view setNeedsLayout];
+        [weakSelf.view layoutIfNeeded];
+    } completion:^(id<UIViewControllerTransitionCoordinatorContext>  _Nonnull context) {
+        [weakSelf.view setNeedsLayout];
+    }];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:UIDeviceOrientationDidChangeNotification object:nil];
     if (self.didTeardown) return;
     self.didTeardown = YES;
 
@@ -748,7 +780,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 }
 
 - (BOOL)shouldAutorotate { return YES; }
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscapeRight; }
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
 - (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation { return UIInterfaceOrientationLandscapeRight; }
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (BOOL)sa_autoTrackPageIgnored { return YES; }
@@ -795,7 +827,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     [b setTitle:title forState:UIControlStateNormal];
     [b setTitleColor:cyan forState:UIControlStateNormal];
     b.titleLabel.font = [UIFont boldSystemFontOfSize:22];
-    b.layer.cornerRadius = 20;
+    b.layer.cornerRadius = 22;
     b.layer.borderWidth = 1.5;
     b.layer.borderColor = cyan.CGColor;
     b.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
@@ -933,11 +965,11 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
     UILabel *body = [[UILabel alloc] init];
     body.text =
-        @"1. 横握手机（前置镜头在左侧），双眼水平正视屏幕中央，观看距离约 350–450mm。\n"
-        @"2. 第 1 步（角度）：调节左侧滑杆，使红色水平线连续笔直并与绿线对齐。\n"
-        @"3. 第 2 步（节距）：调节左侧滑杆，使竖向明暗条纹与垂直绿线平行。\n"
-        @"4. 第 3 步（相位）：微调 3D 长颈鹿至立体清晰、无重影后点击保存。\n"
-        @"5. 可点击加减号按钮做正负 1 步精密微调。";
+        @"1. 横握手机（推荐前置镜头在左侧），双眼水平正视屏幕中央，观看距离约 350–450mm。\n"
+        @"2. 调节条固定在远离前置摄像头的一侧（避免遮挡人眼追踪镜头），反向横屏时自动切到对侧。\n"
+        @"3. 第 1 步（角度）：拖动滑杆，使红色水平线连续笔直并与绿线对齐。\n"
+        @"4. 第 2 步（节距）：微调滑杆，使竖向明暗条纹与垂直绿线平行。\n"
+        @"5. 第 3 步（相位）：微调 3D 长颈鹿至立体清晰、无重影后点击保存（加减按钮可做正负 1 步微调）。";
     body.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
     body.font = [UIFont systemFontOfSize:13];
     body.numberOfLines = 0;
@@ -991,44 +1023,94 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect vb = self.view.bounds;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
 
     BOOL isNativeLandscape = (vb.size.width > vb.size.height);
     CGFloat W, H;
+    CGFloat hudSafeLeft, hudSafeRight, hudSafeTop, hudSafeBottom;
     if (isNativeLandscape) {
         self.hudContainer.transform = CGAffineTransformIdentity;
         self.hudContainer.frame = vb;
         W = vb.size.width;
         H = vb.size.height;
+        hudSafeLeft   = MAX(24.0, safe.left + 10.0);
+        hudSafeRight  = MAX(24.0, safe.right + 10.0);
+        hudSafeTop    = MAX(12.0, safe.top + 8.0);
+        hudSafeBottom = MAX(14.0, safe.bottom + 8.0);
     } else {
+        // Host locked portrait -> rotate HUD +90 deg CW:
+        // physical top (front camera) -> HUD LEFT, physical bottom -> HUD RIGHT
         W = vb.size.height;
         H = vb.size.width;
         self.hudContainer.transform = CGAffineTransformIdentity;
         self.hudContainer.bounds = CGRectMake(0, 0, W, H);
         self.hudContainer.center = CGPointMake(CGRectGetMidX(vb), CGRectGetMidY(vb));
         self.hudContainer.transform = CGAffineTransformMakeRotation(M_PI_2);
+        hudSafeLeft   = MAX(24.0, safe.top + 10.0);
+        hudSafeRight  = MAX(24.0, safe.bottom + 10.0);
+        hudSafeTop    = MAX(12.0, safe.right + 8.0);
+        hudSafeBottom = MAX(14.0, safe.left + 8.0);
     }
+
+    UIInterfaceOrientation sceneOri = UIInterfaceOrientationLandscapeRight;
+    if (@available(iOS 13.0, *)) {
+        UIInterfaceOrientation cur = self.view.window.windowScene.interfaceOrientation;
+        if (cur != UIInterfaceOrientationUnknown) {
+            sceneOri = cur;
+        }
+    }
+    // Always place the vertical adjustment slider AWAY from the front camera:
+    // - Normal landscape (LandscapeRight, camera on LEFT) & portrait-rotated fallback -> slider on RIGHT
+    // - Reverse landscape (LandscapeLeft, camera on RIGHT) -> slider on LEFT
+    BOOL cameraOnRight = (isNativeLandscape && sceneOri == UIInterfaceOrientationLandscapeLeft);
+    BOOL sliderOnRight = !cameraOnRight;
 
     self.guideLineV1.frame = CGRectMake(round(W * 0.32), 0, 1.5, H);
     self.guideLineV2.frame = CGRectMake(round(W * 0.68), 0, 1.5, H);
     self.guideLineH.frame  = CGRectMake(0, round(H * 0.50), W, 1.5);
 
-    self.backBtn.frame = CGRectMake(28, 16, 68, 36);
-    self.eyeDistLabel.frame = CGRectMake(104, 16, 114, 36);
-    self.hintLabel.frame = CGRectMake(226, 16, MAX(180, W - 416), 36);
-    self.paramLabel.frame = CGRectMake(W - 182, 16, 154, 36);
+    CGFloat topY = hudSafeTop;
+    CGFloat topH = 36.0;
+    CGFloat backW = 68.0, eyeW = 112.0, paramW = 158.0;
+    self.backBtn.frame = CGRectMake(hudSafeLeft, topY, backW, topH);
+    self.eyeDistLabel.frame = CGRectMake(hudSafeLeft + backW + 8.0, topY, eyeW, topH);
+    self.paramLabel.frame = CGRectMake(W - hudSafeRight - paramW, topY, paramW, topH);
+    CGFloat hintX = hudSafeLeft + backW + eyeW + 16.0;
+    CGFloat hintMaxW = (W - hudSafeRight - paramW - 8.0) - hintX;
+    self.hintLabel.frame = CGRectMake(hintX, topY, MAX(140.0, hintMaxW), topH);
 
-    CGFloat leftX = 50.0;
-    self.minusBtn.frame = CGRectMake(leftX - 20, 68, 40, 40);
-    self.plusBtn.frame  = CGRectMake(leftX - 20, H - 60, 40, 40);
-    CGFloat sliderLen = MAX(120, H - 196);
-    self.verticalSlider.bounds = CGRectMake(0, 0, sliderLen, 36);
-    self.verticalSlider.center = CGPointMake(leftX, (68 + 40 + (H - 60)) * 0.5);
+    CGFloat ctrlSize = 44.0;
+    CGFloat sliderX = sliderOnRight
+        ? (W - MAX(44.0, hudSafeRight + ctrlSize * 0.5))
+        : MAX(44.0, hudSafeLeft + ctrlSize * 0.5);
+    CGFloat minusY = topY + topH + 12.0;
+    CGFloat plusY = H - hudSafeBottom - ctrlSize;
+    self.minusBtn.frame = CGRectMake(round(sliderX - ctrlSize * 0.5), minusY, ctrlSize, ctrlSize);
+    self.plusBtn.frame  = CGRectMake(round(sliderX - ctrlSize * 0.5), plusY, ctrlSize, ctrlSize);
 
-    CGFloat btnW = 76, btnH = 40, rightEdge = W - 28;
-    self.nextBtn.frame = CGRectMake(rightEdge - btnW, H - 60, btnW, btnH);
-    self.saveBtn.frame = CGRectMake(rightEdge - btnW, H - 60, btnW, btnH);
-    self.prevBtn.frame = CGRectMake(rightEdge - btnW * 2 - 10, H - 60, btnW, btnH);
-    self.resetStepBtn.frame = CGRectMake(rightEdge - btnW * 3 - 20, H - 60, 66, btnH);
+    CGFloat sliderGap = 10.0;
+    CGFloat sliderTop = minusY + ctrlSize + sliderGap;
+    CGFloat sliderBottom = plusY - sliderGap;
+    CGFloat sliderLen = MAX(100.0, sliderBottom - sliderTop);
+    self.verticalSlider.bounds = CGRectMake(0, 0, sliderLen, 36.0);
+    self.verticalSlider.center = CGPointMake(sliderX, (sliderTop + sliderBottom) * 0.5);
+
+    // Place bottom action buttons on the side opposite the slider so they never collide with +/- buttons
+    CGFloat btnW = 78.0, resetW = 68.0, btnH = 44.0, gap = 10.0;
+    CGFloat btnY = H - hudSafeBottom - btnH;
+    if (sliderOnRight) {
+        CGFloat x0 = hudSafeLeft;
+        self.resetStepBtn.frame = CGRectMake(x0, btnY, resetW, btnH);
+        self.prevBtn.frame      = CGRectMake(x0 + resetW + gap, btnY, btnW, btnH);
+        self.nextBtn.frame      = CGRectMake(x0 + resetW + gap + btnW + gap, btnY, btnW, btnH);
+        self.saveBtn.frame      = self.nextBtn.frame;
+    } else {
+        CGFloat rightEdge = W - hudSafeRight;
+        self.nextBtn.frame      = CGRectMake(rightEdge - btnW, btnY, btnW, btnH);
+        self.saveBtn.frame      = self.nextBtn.frame;
+        self.prevBtn.frame      = CGRectMake(rightEdge - btnW * 2 - gap, btnY, btnW, btnH);
+        self.resetStepBtn.frame = CGRectMake(rightEdge - btnW * 2 - resetW - gap * 2, btnY, resetW, btnH);
+    }
 }
 
 - (void)refreshEyeDistance {
@@ -1068,6 +1150,21 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         int mode = (step == 1) ? 1 : ((step == 2) ? 2 : 0);
         [self.calibApi handAdjust:mode];
     }
+    // Sync slider zero-baseline AFTER handAdjust: (handAdjust:1 resets rotate/move/wpFix/dFix to 0!)
+    if (self.calibApi) {
+        if (step == 1) {
+            self.didAdjustCotFix = NO;
+            self.initLcdRotate = [self.calibApi respondsToSelector:@selector(getUserRotate)] ? [self.calibApi getUserRotate] : 0.0;
+            double stepVal = [self.calibApi respondsToSelector:@selector(getUserRotateStep)] ? [self.calibApi getUserRotateStep] : 0.01;
+            self.userRotateStepVal = (stepVal > 0.0) ? stepVal : 0.01;
+        } else if (step == 2) {
+            self.didAdjustCotFix = NO;
+            double cotStep = [self.calibApi respondsToSelector:@selector(getHandADCotFix)] ? [self.calibApi getHandADCotFix] : 0.0001;
+            self.handADCotFixStepVal = (cotStep != 0.0) ? cotStep : 0.0001;
+        } else {
+            self.initLcdMove = [self.calibApi respondsToSelector:@selector(getUserMove)] ? [self.calibApi getUserMove] : 0.0;
+        }
+    }
     self.mixParamsValid = NO;
     [self.calibLock unlock];
 
@@ -1079,7 +1176,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         self.prevBtn.hidden = YES;
         self.nextBtn.hidden = NO;
         self.saveBtn.hidden = YES;
-        self.hintLabel.text = @"第 1/3 步：拖动左侧滑杆，使红色水平线连续对齐并与绿线平行";
+        self.hintLabel.text = @"第 1/3 步：拖动滑杆，使红色水平线连续对齐并与绿线平行";
     } else if (step == 2) {
         self.currentTexture = [self loadOfficialHandAdjustTexture];
         self.guideLineV1.hidden = NO;
@@ -1088,7 +1185,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         self.prevBtn.hidden = NO;
         self.nextBtn.hidden = NO;
         self.saveBtn.hidden = YES;
-        self.hintLabel.text = @"第 2/3 步：微调左侧滑杆，使竖向明暗条纹与垂直绿线平行";
+        self.hintLabel.text = @"第 2/3 步：微调滑杆，使竖向明暗条纹与垂直绿线平行";
     } else {
         self.currentTexture = self.giraffeTexture;
         self.guideLineV1.hidden = YES;
@@ -1113,6 +1210,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         } else if (self.step == 2) {
             if ([self.calibApi respondsToSelector:@selector(setHandADCotFix:)]) {
                 [self.calibApi setHandADCotFix:(rate * self.handADCotFixStepVal)];
+                self.didAdjustCotFix = (fabs(rate) > 0.001);
             }
         } else {
             if ([self.calibApi respondsToSelector:@selector(setUserMove:)]) {
@@ -1126,31 +1224,86 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 - (void)onSliderChanged { [self applySliderValue]; }
 - (void)onResetStep {
+    if (self.isSaving || self.isFoldingCotFix) return;
     self.verticalSlider.value = 0.0f;
     [self applySliderValue];
 }
 - (void)onSliderDec {
+    if (self.isSaving || self.isFoldingCotFix) return;
     self.verticalSlider.value = MAX(self.verticalSlider.minimumValue, self.verticalSlider.value - 1.0f);
     [self applySliderValue];
 }
 - (void)onSliderInc {
+    if (self.isSaving || self.isFoldingCotFix) return;
     self.verticalSlider.value = MIN(self.verticalSlider.maximumValue, self.verticalSlider.value + 1.0f);
     [self applySliderValue];
 }
-- (void)onPrev { if (self.step > 1) [self enterStep:self.step - 1]; }
-- (void)onNext { if (self.step < 3) [self enterStep:self.step + 1]; }
+- (void)onPrev {
+    if (self.isSaving || self.isFoldingCotFix) return;
+    if (self.step > 1) [self enterStep:self.step - 1];
+}
+- (void)onNext {
+    if (self.isSaving || self.isFoldingCotFix) return;
+    if (self.step == 2 && self.didAdjustCotFix) {
+        // Fold Step 2 cotFix into wpFix & rotate BEFORE Step 3 so Step 3 giraffe shows the exact final pitch/angle
+        // and final setSave() does NOT apply handADSave's +AtAdjustMvNew (+0.10) phase shift!
+        self.isFoldingCotFix = YES;
+        self.nextBtn.enabled = NO;
+        self.prevBtn.enabled = NO;
+        self.hintLabel.text = @"正在应用节距微调...";
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [self.calibLock lock];
+            if (self.calibApi && [self.calibApi respondsToSelector:@selector(handADSave)]) {
+                [self.calibApi handADSave];
+            }
+            [self.calibLock unlock];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.didAdjustCotFix = NO;
+                self.isFoldingCotFix = NO;
+                self.nextBtn.enabled = YES;
+                self.prevBtn.enabled = YES;
+                [self enterStep:3];
+            });
+        });
+        return;
+    }
+    if (self.step < 3) [self enterStep:self.step + 1];
+}
 - (void)onSave {
+    if (self.isSaving || self.isFoldingCotFix) return;
+    self.isSaving = YES;
+    self.saveBtn.enabled = NO;
+    self.prevBtn.enabled = NO;
+    self.resetStepBtn.enabled = NO;
+    self.backBtn.enabled = NO;
+    self.verticalSlider.enabled = NO;
+    self.hintLabel.text = @"正在保存并同步校准参数...";
+
+    double savedRot = 0.0, savedMov = 0.0;
     [self.calibLock lock];
     if (self.calibApi) {
-        if ([self.calibApi respondsToSelector:@selector(handADSave)]) [self.calibApi handADSave];
-        if ([self.calibApi respondsToSelector:@selector(setSave)]) [self.calibApi setSave];
+        if ([self.calibApi respondsToSelector:@selector(getUserRotate)]) savedRot = [self.calibApi getUserRotate];
+        if ([self.calibApi respondsToSelector:@selector(getUserMove)]) savedMov = [self.calibApi getUserMove];
         if ([self.calibApi respondsToSelector:@selector(handAdjust:)]) [self.calibApi handAdjust:0];
+        // Match official TDHandAdjustVCV2.didSaveAction: call ONLY setSave (never handADSave after Step 3,
+        // because handADSave adds AtAdjustMvNew=+0.10 which shifts phase by 36 degrees!).
+        // Keep calibApi alive while setSave's internal dispatch_async SaveUserPara HTTP call finishes!
+        if ([self.calibApi respondsToSelector:@selector(setSave)]) [self.calibApi setSave];
     }
     [self.calibLock unlock];
+    L3DDiagLog(@"ManualCalib onSave triggered setSave (rot=%.6f mov=%.6f eye=%dmm)",
+               savedRot, savedMov, self.calibEyeStatus);
     [[L3DEngine shared] saveSharedPreferences];
-    [self dismissViewControllerAnimated:YES completion:nil];
+
+    __weak L3DManualCalibVC *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        L3DManualCalibVC *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf dismissViewControllerAnimated:YES completion:nil];
+    });
 }
 - (void)onCancel {
+    if (self.isSaving) return;
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
