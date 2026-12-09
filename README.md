@@ -32,13 +32,14 @@
 
 ## 目录结构与安装
 
-1. 从本仓库 [Releases](https://github.com/fkun1754/livecontainer-live3d/releases) 直接下载完整模块包 `Live3D-v*-LiveContainer-Tweak.zip` 并解压，即可得到开箱即用的 `Live3D/` 文件夹。  
+1. 从本仓库 [Releases](https://github.com/fkun1754/livecontainer-live3d/releases) 直接下载完整模块包 `Live3D-v1.0.2-LiveContainer-Tweak.zip` 并解压，即可得到开箱即用的 `Live3D/` 文件夹与内置的《[使用说明](USAGE.md)》（包内为 `使用说明.txt`）。  
    （若仅需更新主程序或模型，也可单独下载 `Live3D.dylib` 与 `DepthAnythingV2Small.mlmodelc.zip`，或使用 `scripts/extract_resources.py` 从已解密的官方安装包中提取资源。）
 2. 完整 `Live3D/` 目录结构如下：
    ```text
    LiveContainer/Tweaks/Live3D/
    ├── Live3D.dylib
    ├── S3dapi.framework/
+   ├── 使用说明.txt                   # 手机端可直接打开查看的安装与操作说明
    ├── Live3DConfig/                  # 全局共享校准与偏好设置（自动生成）
    └── Live3DResources/
        ├── DepthAnythingV2Small.mlmodelc/
@@ -51,7 +52,7 @@
        ├── newredblue.png
        └── adjust00.jpg ~ adjust06.jpg
    ```
-4. 将整个 `Live3D` 文件夹放入 iOS「文件」App → `我的 iPhone` → `LiveContainer` → `Tweaks` 目录，在 LiveContainer 中为目标 App 启用 Tweak 并签名后启动即可。
+4. 将整个 `Live3D` 文件夹放入 iOS「文件」App → `我的 iPhone` → `LiveContainer` → `Tweaks` 目录，在 LiveContainer 中为目标 App 启用 Tweak 并签名后启动即可。详细操作步骤见 [USAGE.md](USAGE.md)。
 
 ## 自行编译
 

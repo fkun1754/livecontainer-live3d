@@ -1,5 +1,26 @@
 # 更新日志 / Changelog
 
+## v1.0.2 (2026-12-09)
+
+### 中文
+- **AI 2D→3D 渲染管线与能效深度优化**：
+  - CoreML 深度推理锁定 **CPU + 神经引擎（`MLComputeUnitsCPUAndNeuralEngine`）**，避免与视频解码、DIBR 合成及光栅交织争抢 GPU 资源。
+  - 新增 **OpenGL ES 3 → Metal 零拷贝直通管线**（三缓冲 `IOSurface` + 硬件 `glBlitFramebuffer` + `glFenceSync`），针对支持 ES3 的播放器消除每帧 `glReadPixels` 阻塞、多次 CPU 内存拷贝及颜色翻转耗时（不支持时自动回退兼容路径）。
+  - 合并 Metal 预处理与 DIBR 立体合成为单一 `MTLCommandBuffer`，并将后台深度时域滤波改为异步回调，减少一半每帧 GPU 同步等待。
+  - AI 2D→3D 单眼合成输出上限调整为 `960px`（保持宽高比并超过 6.1 寸光栅单眼物理分辨率），大幅降低 GPU 负载与机身发热。
+  - 支持通用 `.mlmodelc` 深度模型自动发现加载，并在控制面板实时显示单帧推理耗时与帧率（如 `DA-V2 (518x294 12ms 30Hz)`）。
+- **模块内附使用说明**：完整包内置 `使用说明.txt`，并在仓库新增 `USAGE.md`。
+
+### English
+- **AI 2D-to-3D Pipeline & Efficiency Optimization**:
+  - Pin CoreML inference strictly to **CPU + Neural Engine (`MLComputeUnitsCPUAndNeuralEngine`)** with automatic fallback so it does not contend for GPU cycles with video decode, DIBR synthesis, or lenticular weaving.
+  - Added **Zero-Copy OpenGL ES 3 → Metal Interop** (triple-buffered `IOSurface` + hardware `glBlitFramebuffer` + `glFenceSync`), eliminating `glReadPixels` CPU stalls and multi-pass CPU copies/swaps on ES3 players with seamless fallback.
+  - Merged Metal preprocessing and DIBR stereo warping into a single `MTLCommandBuffer`, switched temporal smoothing completion to async callbacks, and capped AI 2D-to-3D per-eye output to `960px` (aspect-preserving) to reduce GPU load and heat.
+  - Added generic `.mlmodelc` auto-discovery and live per-frame ANE inference latency/FPS telemetry in the control panel status line.
+- **Included Usage Guide**: Bundled `使用说明.txt` inside the full tweak archive and added `USAGE.md`.
+
+---
+
 ## v1.0.1 (2026-12-09)
 
 ### 中文
