@@ -32,14 +32,9 @@
 
 ## 目录结构与安装
 
-1. 从本仓库 [Releases](https://github.com/fkun1754/livecontainer-live3d/releases) 下载：
-   - `Live3D.dylib`
-   - `DepthAnythingV2Small.mlmodelc.zip`（解压得到 `DepthAnythingV2Small.mlmodelc` 目录）
-2. 使用仓库脚本从您本地已解密的官方安装包中提取光栅渲染资源：
-   ```bash
-   python3 scripts/extract_resources.py /path/to/decrypted_3dfan.ipa dist/Live3D
-   ```
-3. 将 `Live3D.dylib` 放到 `Live3D/` 根目录，将解压后的 `DepthAnythingV2Small.mlmodelc` 放到 `Live3D/Live3DResources/` 中，最终结构如下：
+1. 从本仓库 [Releases](https://github.com/fkun1754/livecontainer-live3d/releases) 直接下载完整模块包 `Live3D-v*-LiveContainer-Tweak.zip` 并解压，即可得到开箱即用的 `Live3D/` 文件夹。  
+   （若仅需更新主程序或模型，也可单独下载 `Live3D.dylib` 与 `DepthAnythingV2Small.mlmodelc.zip`，或使用 `scripts/extract_resources.py` 从已解密的官方安装包中提取资源。）
+2. 完整 `Live3D/` 目录结构如下：
    ```text
    LiveContainer/Tweaks/Live3D/
    ├── Live3D.dylib
