@@ -133,6 +133,8 @@ static BOOL L3DIsS3DResourceRequest(NSString *name, NSString *ext) {
     if (!name.length) return NO;
     NSString *base = [name lastPathComponent];
     if ([base isEqualToString:@"v3dstar"] && (!ext.length || [ext isEqualToString:@"metallib"])) return YES;
+    if ([base isEqualToString:@"default"] && (!ext.length || [ext isEqualToString:@"metallib"])) return YES;
+    if ([base isEqualToString:@"default.metallib"] && !ext.length) return YES;
     if ([base isEqualToString:@"fdsr"] && (!ext.length || [ext isEqualToString:@"tflite"])) return YES;
     if ([base isEqualToString:@"flwa"] && (!ext.length || [ext isEqualToString:@"tflite"])) return YES;
     if ([base isEqualToString:@"model"] && (!ext.length || [ext isEqualToString:@"bmd"])) return YES;

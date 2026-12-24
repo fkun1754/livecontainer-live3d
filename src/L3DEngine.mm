@@ -370,12 +370,15 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 @property (nonatomic, assign) BOOL isS3DReady;
 @property (nonatomic, assign) int initReturnCode;
 @property (nonatomic, assign) int eyeTrackStatus;
+@property (nonatomic, assign) int lastNotifiedEyeStatus;
 @property (nonatomic, assign) float renderFPS;
 @property (nonatomic, copy, nullable) NSString *lastErrorMessage;
 @property (nonatomic, copy) NSString *lastRenderBackend;
 @property (nonatomic, assign) NSUInteger renderedFrameCount;
 @property (nonatomic, assign) int lastInputWidth;
 @property (nonatomic, assign) int lastInputHeight;
+@property (nonatomic, strong, nullable) id<MTLTexture> lastRenderedTexture;
+@property (nonatomic, assign) MTLPixelFormat lastConfiguredPixelFormat;
 
 // Cached Depth32Float_Stencil8 attachment matching iOSMetalDraw::loadAssets (0x104 = 260)
 @property (nonatomic, strong, nullable) id<MTLTexture> depthStencilTex;
@@ -480,14 +483,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
                                                    object:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
             UIApplication *app = [UIApplication sharedApplication];
-            if (app && app.class != [UIApplication class]) {
-                Method mSub = class_getInstanceMethod(app.class, @selector(setIdleTimerDisabled:));
-                Method mBase = class_getInstanceMethod([UIApplication class], @selector(setIdleTimerDisabled:));
-                if (mSub && mSub != mBase && method_getImplementation(mSub) != (IMP)swizzled_setIdleTimerDisabled) {
-                    orig_setIdleTimerDisabled = method_setImplementation(mSub, (IMP)swizzled_setIdleTimerDisabled);
-                }
-            }
             gHostIdleTimerDisabled.store(app.idleTimerDisabled ? true : false, std::memory_order_release);
+            CGRect nb = [UIScreen mainScreen].nativeBounds;
+            if (nb.size.width >= 2.0 && nb.size.height >= 2.0) {
+                self.cachedLongSide  = (int)round(MAX(nb.size.width, nb.size.height));
+                self.cachedShortSide = (int)round(MIN(nb.size.width, nb.size.height));
+            }
             L3DRefreshCachedScreenOrientation();
         });
     }
@@ -679,6 +680,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     if (dict[@"eyeTrackingEnabled"]) _eyeTrackingEnabled = [dict[@"eyeTrackingEnabled"] boolValue];
     if (dict[@"showEyeDistance"]) _showEyeDistance = [dict[@"showEyeDistance"] boolValue];
     if (dict[@"showEyeDistanceAlert"]) _showEyeDistanceAlert = [dict[@"showEyeDistanceAlert"] boolValue];
+    if (dict[@"plusModeEnabled"] != nil) _plusModeEnabled = [dict[@"plusModeEnabled"] boolValue];
     if (dict[@"aiDepthStrength"]) {
         float s = MAX(0.5f, MIN(5.0f, [dict[@"aiDepthStrength"] floatValue]));
         _aiDepthStrength = s;
@@ -695,6 +697,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         @"eyeTrackingEnabled": @(self.eyeTrackingEnabled),
         @"showEyeDistance": @(self.showEyeDistance),
         @"showEyeDistanceAlert": @(self.showEyeDistanceAlert),
+        @"plusModeEnabled": @(self.plusModeEnabled),
         @"aiDepthStrength": @(self.aiDepthStrength),
     };
     [dict writeToFile:[self prefsFilePath] atomically:YES];
@@ -775,12 +778,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     self.mixParamsValid = NO;
     self.lastOrientation = -1;
     self.lastInType = -1;
+    self.lastConfiguredPixelFormat = MTLPixelFormatInvalid;
     self.lastErrorMessage = nil;
     _atomicMixDirty.store(true);
 
-    // Official 3D Plus Mode is always enabled by default
     if ([api respondsToSelector:@selector(setPlusMode:)]) {
-        [api setPlusMode:YES];
+        [api setPlusMode:self.plusModeEnabled];
     }
     if ([api respondsToSelector:@selector(handAdjust:)]) {
         [api handAdjust:0];
@@ -789,11 +792,16 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     __weak L3DEngine *weakSelf = self;
     if ([api respondsToSelector:@selector(SetEyesStatusCallback:)]) {
         [api SetEyesStatusCallback:^(int status) {
-            int prev = weakSelf.eyeTrackStatus;
-            weakSelf.eyeTrackStatus = status;
-            if ((prev <= 0) != (status <= 0) || abs(prev - status) >= 5) {
+            L3DEngine *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.eyeTrackStatus = status;
+            int prevNotified = strongSelf.lastNotifiedEyeStatus;
+            BOOL lockChanged = ((prevNotified <= 0) != (status <= 0));
+            BOOL alertCrossed = ((prevNotified > 0 && prevNotified < 300) != (status > 0 && status < 300));
+            if (lockChanged || alertCrossed || abs(prevNotified - status) >= 5) {
+                strongSelf.lastNotifiedEyeStatus = status;
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineEyeStatusDidChangeNotification object:weakSelf];
+                    [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineEyeStatusDidChangeNotification object:strongSelf];
                 });
             }
         }];
@@ -959,10 +967,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 
     int viewX = (int)floor(viewRectPx.origin.x + 0.5);
     int viewY = (int)floor(viewRectPx.origin.y + 0.5);
-    // Always render into the full drawable dimensions (drawW, drawH) so stale subrect sizes
-    // during window resize / rotation animations NEVER shrink or clip the output!
-    int viewW = drawW;
-    int viewH = drawH;
+    int rectW = (int)floor(viewRectPx.size.width + 0.5);
+    int rectH = (int)floor(viewRectPx.size.height + 0.5);
+    int viewW = (rectW >= 2 && rectW <= drawW) ? rectW : drawW;
+    int viewH = (rectH >= 2 && rectH <= drawH) ? rectH : drawH;
     if (viewX < 0) viewX = 0;
     if (viewY < 0) viewY = 0;
 
@@ -979,7 +987,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         depthSBSTex = [depthEngine synthesizeSBSTextureFromInput:inputTexture
                                                         device:dev
                                                       swapEyes:self.swapEyes
-                                                      plusMode:YES
+                                                      plusMode:self.plusModeEnabled
                                                  depthStrength:_atomicAiDepthStrength.load(std::memory_order_relaxed)];
         if (depthSBSTex) {
             inType = (int)L3DSourceFormatLR; // Feed pre-warped Full-SBS directly to S3dapi lenticular weaver!
@@ -1021,6 +1029,37 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         }
     }
 
+    BOOL pixelFormatChanged = (self.lastConfiguredPixelFormat != MTLPixelFormatInvalid &&
+                               fmt != self.lastConfiguredPixelFormat);
+    if (pixelFormatChanged) {
+        // S3dapi's SetTextureMixParam skips iOSMetal3D startWithParam:...colorPixelFormat: once _iOSMetal3D != nil!
+        // Rebuild MS3DApi cleanly when switching drawable pixel formats (e.g. BGRA8Unorm <-> RGBA16Float).
+        L3DDiagLog(@"PixelFormat changed %lu -> %lu; rebuilding MS3DApi instance",
+                   (unsigned long)self.lastConfiguredPixelFormat, (unsigned long)fmt);
+        id<L3DMS3DApiProtocol> oldApi = self.api;
+        self.api = nil;
+        self.isS3DReady = NO;
+        self.mixParamsValid = NO;
+        self.lastConfiguredPixelFormat = MTLPixelFormatInvalid;
+        [self.renderLock unlock];
+        if (oldApi) {
+            if ([oldApi respondsToSelector:@selector(closeDetectEyes)]) [oldApi closeDetectEyes];
+            if ([oldApi respondsToSelector:@selector(shutDown)]) [oldApi shutDown];
+        }
+        if (![self ensureInitializedWithDevice:dev]) {
+            return NO;
+        }
+        if (forCalibMode) {
+            [self.renderLock lock];
+        } else if (![self.renderLock tryLock]) {
+            return NO;
+        }
+        if (!self.api || (!forCalibMode && !self.isActive)) {
+            [self.renderLock unlock];
+            return NO;
+        }
+    }
+
     BOOL mixDirty = _atomicMixDirty.exchange(false, std::memory_order_acq_rel);
     BOOL orientationChanged = (self.lastOrientation >= 0 && orientation != self.lastOrientation);
     BOOL needsReconfig = (mixDirty ||
@@ -1053,6 +1092,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         self.lastOrientation = orientation;
         self.lastInType = inType;
         self.lastPixelFormat = fmt;
+        self.lastConfiguredPixelFormat = fmt;
         self.mixParamsValid = YES;
 
         // CRITICAL PORTRAIT/LANDSCAPE FIX (verified from S3dapi iOSMetalDraw::draw @ 0xcafbc..0xcaff8):
@@ -1090,6 +1130,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     [self.api setDrawable:nil renderPassDescriptor:nil];
 
     if (res >= 0) {
+        self.lastRenderedTexture = texToRender;
         if (!forCalibMode) {
             [self noteSynthesizableSurfaceActivity];
         }
@@ -1236,6 +1277,21 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     });
 }
 
+- (void)setPlusModeEnabled:(BOOL)plusModeEnabled {
+    if (_plusModeEnabled == plusModeEnabled) return;
+    _plusModeEnabled = plusModeEnabled;
+    [self saveSharedPreferences];
+    dispatch_async(self.eyeTrackQueue, ^{
+        id<L3DMS3DApiProtocol> api = self.api;
+        if (api && [api respondsToSelector:@selector(setPlusMode:)]) {
+            [api setPlusMode:plusModeEnabled];
+        }
+    });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
+    });
+}
+
 - (void)setIsCalibrating:(BOOL)isCalibrating {
     if (_isCalibrating == isCalibrating) return;
     _isCalibrating = isCalibrating;
@@ -1291,13 +1347,72 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 - (nullable UIImage *)capture3DScreenshot {
-    UIImage *shot = nil;
+    id<MTLTexture> srcTex = nil;
+    id<MTLDevice> dev = nil;
+    id<MTLCommandQueue> queue = nil;
     [self.renderLock lock];
-    if (self.api && [self.api respondsToSelector:@selector(getVideoShotImage)]) {
-        shot = [self.api getVideoShotImage];
-    }
+    srcTex = self.lastRenderedTexture;
+    dev = self.device;
+    queue = self.swapBlitQueue;
     [self.renderLock unlock];
-    return shot;
+
+    if (srcTex && dev && queue &&
+        (srcTex.pixelFormat == MTLPixelFormatBGRA8Unorm ||
+         srcTex.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
+         srcTex.pixelFormat == MTLPixelFormatRGBA8Unorm ||
+         srcTex.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB)) {
+        NSUInteger w = srcTex.width;
+        NSUInteger h = srcTex.height;
+        if (w >= 2 && h >= 2) {
+            id<MTLTexture> readableTex = srcTex;
+            if (srcTex.storageMode == MTLStorageModePrivate) {
+                MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:srcTex.pixelFormat
+                                                                                                width:w
+                                                                                               height:h
+                                                                                            mipmapped:NO];
+                desc.usage = MTLTextureUsageShaderRead;
+                desc.storageMode = MTLStorageModeShared;
+                id<MTLTexture> staging = [dev newTextureWithDescriptor:desc];
+                if (!staging) return nil;
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                if (!cb || !blit) return nil;
+                [blit copyFromTexture:srcTex
+                          sourceSlice:0
+                          sourceLevel:0
+                         sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(w, h, 1)
+                            toTexture:staging
+                     destinationSlice:0
+                     destinationLevel:0
+                    destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [blit endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                readableTex = staging;
+            }
+
+            size_t bpr = w * 4;
+            NSMutableData *buf = [NSMutableData dataWithLength:bpr * h];
+            if (!buf) return nil;
+            [readableTex getBytes:buf.mutableBytes bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+
+            BOOL isBGRA = (srcTex.pixelFormat == MTLPixelFormatBGRA8Unorm ||
+                           srcTex.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB);
+            CGBitmapInfo bitmapInfo = isBGRA
+                ? (kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst)
+                : (kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
+            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)buf);
+            CGImageRef cgImg = CGImageCreate(w, h, 8, 32, bpr, cs, bitmapInfo, provider, NULL, false, kCGRenderingIntentDefault);
+            UIImage *result = cgImg ? [UIImage imageWithCGImage:cgImg] : nil;
+            if (cgImg) CGImageRelease(cgImg);
+            if (provider) CGDataProviderRelease(provider);
+            if (cs) CGColorSpaceRelease(cs);
+            return result;
+        }
+    }
+    return nil;
 }
 
 - (NSString *)opticalParamsReport {
@@ -1411,7 +1526,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 - (void)saveCalibration {
     [self.renderLock lock];
     if (self.api) {
-        if ([self.api respondsToSelector:@selector(handADSave)]) [self.api handADSave];
+        // NOTE: Do NOT call handADSave here — SetHandADSaveandCotFix() adds +0.10 (~36 deg) phase shift!
         if ([self.api respondsToSelector:@selector(setSave)]) [self.api setSave];
         if ([self.api respondsToSelector:@selector(handAdjust:)]) [self.api handAdjust:0];
     }
@@ -1433,6 +1548,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     self.mixParamsValid = NO;
     _atomicMixDirty.store(true, std::memory_order_release);
     [self.renderLock unlock];
+    [self reloadAfterCalibrationSync];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
+    });
 }
 
 - (int)autoAdjustInitWithView:(UIView *)containerView {
@@ -1443,18 +1562,30 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         L3DSetSpoofBundleIDOnCurrentThread(YES);
         ret = [self.api AutoAdjustInit:containerView];
         L3DSetSpoofBundleIDOnCurrentThread(NO);
-        if (ret >= 0 && [self.api respondsToSelector:@selector(SetTextureMixParam:texturewidth:textureHeight:outTextureType:displaywidth:displayHeight:outscaleType:orientation:)]) {
+        if (ret >= 0) {
             CGRect nb = [UIScreen mainScreen].nativeBounds;
             int maxSide = (int)round(MAX(nb.size.width, nb.size.height));
             int minSide = (int)round(MIN(nb.size.width, nb.size.height));
-            [self.api SetTextureMixParam:1
-                            texturewidth:maxSide
-                           textureHeight:minSide
-                          outTextureType:0
-                            displaywidth:maxSide
-                           displayHeight:maxSide
-                            outscaleType:1
-                             orientation:0];
+            if ([self.api respondsToSelector:@selector(SetTextureMixParam:texturewidth:textureHeight:outTextureType:displaywidth:displayHeight:outscaleType:orientation:colorPixelFormat:)]) {
+                [self.api SetTextureMixParam:1
+                                texturewidth:maxSide
+                               textureHeight:minSide
+                              outTextureType:0
+                                displaywidth:maxSide
+                               displayHeight:minSide
+                                outscaleType:1
+                                 orientation:0
+                            colorPixelFormat:MTLPixelFormatBGRA8Unorm];
+            } else if ([self.api respondsToSelector:@selector(SetTextureMixParam:texturewidth:textureHeight:outTextureType:displaywidth:displayHeight:outscaleType:orientation:)]) {
+                [self.api SetTextureMixParam:1
+                                texturewidth:maxSide
+                               textureHeight:minSide
+                              outTextureType:0
+                                displaywidth:maxSide
+                               displayHeight:minSide
+                                outscaleType:1
+                                 orientation:0];
+            }
         }
     }
     [self.renderLock unlock];

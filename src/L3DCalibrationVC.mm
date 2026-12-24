@@ -270,18 +270,30 @@ static void L3DRequestLandscapeGeometryForVC(UIViewController *vc) {
                 L3DSetSpoofBundleIDOnCurrentThread(YES);
                 initRet = [api AutoAdjustInit:self.patternContainer];
                 L3DSetSpoofBundleIDOnCurrentThread(NO);
-                if (initRet >= 0 && [api respondsToSelector:@selector(SetTextureMixParam:texturewidth:textureHeight:outTextureType:displaywidth:displayHeight:outscaleType:orientation:)]) {
+                if (initRet >= 0) {
                     CGRect nb = [UIScreen mainScreen].nativeBounds;
                     int maxSide = (int)round(MAX(nb.size.width, nb.size.height));
                     int minSide = (int)round(MIN(nb.size.width, nb.size.height));
-                    [api SetTextureMixParam:1
-                               texturewidth:maxSide
-                              textureHeight:minSide
-                             outTextureType:0
-                               displaywidth:maxSide
-                              displayHeight:maxSide
-                               outscaleType:1
-                                orientation:0];
+                    if ([api respondsToSelector:@selector(SetTextureMixParam:texturewidth:textureHeight:outTextureType:displaywidth:displayHeight:outscaleType:orientation:colorPixelFormat:)]) {
+                        [api SetTextureMixParam:1
+                                   texturewidth:maxSide
+                                  textureHeight:minSide
+                                 outTextureType:0
+                                   displaywidth:maxSide
+                                  displayHeight:minSide
+                                   outscaleType:1
+                                    orientation:0
+                               colorPixelFormat:MTLPixelFormatBGRA8Unorm];
+                    } else if ([api respondsToSelector:@selector(SetTextureMixParam:texturewidth:textureHeight:outTextureType:displaywidth:displayHeight:outscaleType:orientation:)]) {
+                        [api SetTextureMixParam:1
+                                   texturewidth:maxSide
+                                  textureHeight:minSide
+                                 outTextureType:0
+                                   displaywidth:maxSide
+                                  displayHeight:minSide
+                                   outscaleType:1
+                                    orientation:0];
+                    }
                 }
                 if (initRet >= 0) {
                     self.calibApi = api;
@@ -759,6 +771,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     self.calibApi = nil;
     [self.calibLock unlock];
 
+    L3DSetForceLandscapeForCalibration(NO);
+
     if (api) {
         dispatch_async(self.eyeQueue, ^{
             if ([api respondsToSelector:@selector(closeDetectEyes)]) {
@@ -771,12 +785,15 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                 [api shutDown];
             }
             L3DDiagLog(@"ManualCalib isolated MS3DApi shutDown complete");
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [L3DEngine shared].isCalibrating = NO;
+                [[L3DEngine shared] reloadAfterCalibrationSync];
+            });
         });
+    } else {
+        [L3DEngine shared].isCalibrating = NO;
+        [[L3DEngine shared] reloadAfterCalibrationSync];
     }
-
-    L3DSetForceLandscapeForCalibration(NO);
-    [L3DEngine shared].isCalibrating = NO;
-    [[L3DEngine shared] reloadAfterCalibrationSync];
 }
 
 - (BOOL)shouldAutorotate { return YES; }

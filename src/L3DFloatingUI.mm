@@ -70,7 +70,7 @@
     if (cur) {
         return [cur supportedInterfaceOrientations];
     }
-    return UIInterfaceOrientationMaskAll;
+    return UIInterfaceOrientationMaskAllButUpsideDown;
 }
 
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
@@ -95,8 +95,16 @@
     }
 
     CGFloat topY = MAX(10.0, safe.top + 6.0);
-    self.eyeDistPill.frame = CGRectMake(b.size.width - MAX(14.0, safe.right + 10.0) - 82.0, topY, 82.0, 22.0);
-    self.eyeAlertBanner.frame = CGRectMake(round((b.size.width - 236.0) * 0.5), topY, 236.0, 26.0);
+    CGFloat leftInset = MAX(14.0, safe.left + 10.0);
+    CGFloat rightInset = MAX(14.0, safe.right + 10.0);
+    CGFloat pillW = 82.0;
+    self.eyeDistPill.frame = CGRectMake(MAX(leftInset, b.size.width - rightInset - pillW), topY, pillW, 22.0);
+
+    CGFloat maxBannerW = MAX(120.0, b.size.width - leftInset - rightInset);
+    CGFloat bannerW = MIN(236.0, maxBannerW);
+    CGFloat bannerY = (b.size.width < 520.0) ? (topY + 28.0) : topY;
+    CGFloat bannerX = round(leftInset + (maxBannerW - bannerW) * 0.5);
+    self.eyeAlertBanner.frame = CGRectMake(bannerX, bannerY, bannerW, 26.0);
 }
 
 @end
@@ -127,6 +135,10 @@
 // MARK: - Clean Official 3D Settings Drawer (Landscape Right-Drawer / Portrait Sheet)
 // ============================================================================
 
+static float sL3DVrRatioX = 0.0f;
+static float sL3DVrRatioY = 0.0f;
+static float sL3DVrFov = 80.0f;
+
 @interface L3DControlSheetVC : UIViewController
 @property (nonatomic, strong) UIView *backdropView;
 @property (nonatomic, strong) UIView *panelView;
@@ -134,13 +146,18 @@
 @property (nonatomic, strong) UIStackView *contentStack;
 @property (nonatomic, strong) NSArray<NSLayoutConstraint *> *landscapeConstraints;
 @property (nonatomic, strong) NSArray<NSLayoutConstraint *> *portraitConstraints;
+@property (nonatomic, assign) NSInteger lastLayoutOrientationState;
 
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UILabel *orientationWarnLabel;
 @property (nonatomic, strong) UISegmentedControl *displaySeg;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *sourceButtons;
+@property (nonatomic, strong) UIStackView *vrControlsStack;
+@property (nonatomic, strong) UILabel *vrStateLabel;
+@property (nonatomic, strong) UISlider *vrFovSlider;
 @property (nonatomic, strong) UISegmentedControl *scaleSeg;
 @property (nonatomic, strong) UISwitch *swapEyesSwitch;
+@property (nonatomic, strong) UISwitch *plusModeSwitch;
 @property (nonatomic, strong) UISwitch *autoStopSwitch;
 @property (nonatomic, strong) UILabel *depthStrengthLabel;
 @property (nonatomic, strong) UISlider *depthStrengthSlider;
@@ -149,6 +166,8 @@
 @property (nonatomic, strong) UISwitch *eyeAlertSwitch;
 @property (nonatomic, strong, nullable) NSTimer *statusTimer;
 @property (nonatomic, assign) BOOL isLaunchingCalib;
+@property (nonatomic, assign) BOOL didFireDismissBlock;
+@property (nonatomic, weak, nullable) UIWindow *prevHostKeyWindow;
 @property (nonatomic, copy, nullable) void (^onHidePillBlock)(void);
 @property (nonatomic, copy, nullable) void (^onDismissBlock)(void);
 @end
@@ -161,8 +180,14 @@
         self.modalPresentationStyle = UIModalPresentationOverFullScreen;
         self.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
         _sourceButtons = [NSMutableArray array];
+        _lastLayoutOrientationState = -1;
     }
     return self;
+}
+
+- (void)dealloc {
+    [_statusTimer invalidate];
+    _statusTimer = nil;
 }
 
 - (BOOL)prefersStatusBarHidden { return YES; }
@@ -271,20 +296,46 @@
     [self syncFromEngine];
     [self updateOrientationLayout];
     [self refreshStatus];
+}
 
-    self.statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.6
-                                                        target:self
-                                                      selector:@selector(refreshStatus)
-                                                      userInfo:nil
-                                                       repeats:YES];
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self syncFromEngine];
+    [self refreshStatus];
+    if (!self.statusTimer) {
+        __weak L3DControlSheetVC *weakSelf = self;
+        self.statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.6 repeats:YES block:^(NSTimer * _Nonnull timer) {
+            L3DControlSheetVC *strongSelf = weakSelf;
+            if (!strongSelf) {
+                [timer invalidate];
+                return;
+            }
+            [strongSelf refreshStatus];
+        }];
+    }
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (self.presentedViewController == nil && self.prevHostKeyWindow != nil) {
+        [self restorePrevHostKeyWindowIfNeeded];
+    }
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [self.statusTimer invalidate];
     self.statusTimer = nil;
-    if (self.isBeingDismissed && self.onDismissBlock) {
-        self.onDismissBlock();
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isBeingDismissed || self.presentingViewController == nil) {
+        [self restorePrevHostKeyWindowIfNeeded];
+        if (!self.didFireDismissBlock && self.onDismissBlock) {
+            self.didFireDismissBlock = YES;
+            self.onDismissBlock();
+        }
     }
 }
 
@@ -294,8 +345,11 @@
 }
 
 - (void)updateOrientationLayout {
-    BOOL isLandscape = (self.view.bounds.size.width > self.view.bounds.size.height);
-    if (isLandscape) {
+    if (self.view.bounds.size.width <= 0.0 || self.view.bounds.size.height <= 0.0) return;
+    NSInteger state = (self.view.bounds.size.width > self.view.bounds.size.height) ? 1 : 0;
+    if (state == self.lastLayoutOrientationState) return;
+    self.lastLayoutOrientationState = state;
+    if (state == 1) {
         [NSLayoutConstraint deactivateConstraints:self.portraitConstraints];
         [NSLayoutConstraint activateConstraints:self.landscapeConstraints];
     } else {
@@ -461,9 +515,66 @@
         [s1 addArrangedSubview:h];
     }
 
+    // Compact VR 180/360 view controls (shown only when a panorama format is active)
+    self.vrControlsStack = [[UIStackView alloc] init];
+    self.vrControlsStack.axis = UILayoutConstraintAxisVertical;
+    self.vrControlsStack.spacing = 8;
+    self.vrControlsStack.hidden = YES;
+
+    UIStackView *vrHeader = [[UIStackView alloc] init];
+    vrHeader.axis = UILayoutConstraintAxisHorizontal;
+    vrHeader.alignment = UIStackViewAlignmentCenter;
+    UILabel *vrTitle = [[UILabel alloc] init];
+    vrTitle.text = @"VR 视角控制";
+    vrTitle.textColor = [UIColor whiteColor];
+    vrTitle.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    self.vrStateLabel = [[UILabel alloc] init];
+    self.vrStateLabel.textColor = [UIColor colorWithRed:0.35 green:0.88 blue:1.0 alpha:1.0];
+    self.vrStateLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
+    self.vrStateLabel.textAlignment = NSTextAlignmentRight;
+    [vrHeader addArrangedSubview:vrTitle];
+    [vrHeader addArrangedSubview:self.vrStateLabel];
+    [self.vrControlsStack addArrangedSubview:vrHeader];
+
+    UIStackView *vrStepRow = [[UIStackView alloc] init];
+    vrStepRow.axis = UILayoutConstraintAxisHorizontal;
+    vrStepRow.spacing = 6;
+    vrStepRow.distribution = UIStackViewDistributionFillEqually;
+    UIColor *vrBtnCol = [UIColor colorWithWhite:1.0 alpha:0.14];
+    [vrStepRow addArrangedSubview:[self makePillButton:@"左转" color:vrBtnCol tag:1 action:@selector(onVRStepTap:)]];
+    [vrStepRow addArrangedSubview:[self makePillButton:@"右转" color:vrBtnCol tag:2 action:@selector(onVRStepTap:)]];
+    [vrStepRow addArrangedSubview:[self makePillButton:@"上仰" color:vrBtnCol tag:3 action:@selector(onVRStepTap:)]];
+    [vrStepRow addArrangedSubview:[self makePillButton:@"下俯" color:vrBtnCol tag:4 action:@selector(onVRStepTap:)]];
+    [self.vrControlsStack addArrangedSubview:vrStepRow];
+
+    UIStackView *vrFovRow = [[UIStackView alloc] init];
+    vrFovRow.axis = UILayoutConstraintAxisHorizontal;
+    vrFovRow.spacing = 8;
+    vrFovRow.alignment = UIStackViewAlignmentCenter;
+    UILabel *fovLbl = [[UILabel alloc] init];
+    fovLbl.text = @"FOV";
+    fovLbl.textColor = [UIColor colorWithWhite:0.85 alpha:1.0];
+    fovLbl.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    [fovLbl setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    self.vrFovSlider = [[UISlider alloc] init];
+    self.vrFovSlider.minimumValue = 40.0f;
+    self.vrFovSlider.maximumValue = 115.0f;
+    self.vrFovSlider.minimumTrackTintColor = [UIColor colorWithRed:0.14 green:0.72 blue:0.86 alpha:1.0];
+    [self.vrFovSlider addTarget:self action:@selector(onVRFovChanged:) forControlEvents:UIControlEventValueChanged];
+    UIButton *vrResetBtn = [self makePillButton:@"重置 VR 视角" color:[UIColor colorWithWhite:1.0 alpha:0.16] tag:0 action:@selector(onVRResetTap)];
+    [vrResetBtn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    vrResetBtn.contentEdgeInsets = UIEdgeInsetsMake(6, 10, 6, 10);
+    [vrFovRow addArrangedSubview:fovLbl];
+    [vrFovRow addArrangedSubview:self.vrFovSlider];
+    [vrFovRow addArrangedSubview:vrResetBtn];
+    [self.vrControlsStack addArrangedSubview:vrFovRow];
+
+    [s1 addArrangedSubview:self.vrControlsStack];
+
     // Exact official order: 0=满屏, 1=标准, 2=3D全宽
     self.scaleSeg = [self addSegmentedTo:s1 title:@"画面比例" items:@[@"满屏", @"标准", @"3D 全宽"] action:@selector(onScaleChanged:)];
     self.swapEyesSwitch = [self addSwitchTo:s1 title:@"左右眼交换" subtitle:@"立体景深反转或交叉眼片源时开启" action:@selector(onSwapEyesChanged:)];
+    self.plusModeSwitch = [self addSwitchTo:s1 title:@"3D 效果增强 (Plus)" subtitle:@"增强立体出屏层次与景深效果" action:@selector(onPlusModeChanged:)];
     self.autoStopSwitch = [self addSwitchTo:s1 title:@"无画面自动关闭 3D" subtitle:@"退出可合成画面后自动关闭合成（关闭则默认保持合成）" action:@selector(onAutoStopChanged:)];
 
     // AI 2D->3D Depth Strength slider (0.5 .. 5.0)
@@ -542,13 +653,33 @@
     self.displaySeg.selectedSegmentIndex = (NSInteger)e.displayFormat;
     self.scaleSeg.selectedSegmentIndex = MAX(0, MIN(2, (NSInteger)e.scaleMode));
     self.swapEyesSwitch.on = e.swapEyes;
+    self.plusModeSwitch.on = e.plusModeEnabled;
     self.autoStopSwitch.on = e.autoStopWhenNoSurface;
     self.depthStrengthSlider.value = MAX(0.5f, MIN(5.0f, e.aiDepthStrength));
     self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 5.0", self.depthStrengthSlider.value];
     self.eyeTrackSwitch.on = e.eyeTrackingEnabled;
     self.eyeDistSwitch.on = e.showEyeDistance;
     self.eyeAlertSwitch.on = e.showEyeDistanceAlert;
+    self.vrControlsStack.hidden = !e.isPanoramaFormat;
+    self.vrFovSlider.value = MAX(40.0f, MIN(115.0f, sL3DVrFov));
+    [self refreshVRReadout];
     [self refreshSourceButtonHighlights];
+}
+
+- (void)refreshVRReadout {
+    int yawDeg = (int)roundf(sL3DVrRatioY * (180.0f / (float)M_PI));
+    int pitchDeg = (int)roundf(sL3DVrRatioX * (180.0f / (float)M_PI));
+    int fovDeg = (int)roundf(sL3DVrFov);
+    self.vrStateLabel.text = [NSString stringWithFormat:@"FOV %d°  偏航 %d°  俯仰 %d°", fovDeg, yawDeg, pitchDeg];
+}
+
+- (void)applyPanoramaView {
+    sL3DVrRatioX = fmaxf(-(float)M_PI_2 * 0.95f, fminf((float)M_PI_2 * 0.95f, sL3DVrRatioX));
+    while (sL3DVrRatioY > (float)M_PI) sL3DVrRatioY -= 2.0f * (float)M_PI;
+    while (sL3DVrRatioY < -(float)M_PI) sL3DVrRatioY += 2.0f * (float)M_PI;
+    sL3DVrFov = fmaxf(40.0f, fminf(115.0f, sL3DVrFov));
+    [[L3DEngine shared] operatePanoramaRatioX:sL3DVrRatioX ratioY:sL3DVrRatioY fov:sL3DVrFov];
+    [self refreshVRReadout];
 }
 
 - (void)refreshSourceButtonHighlights {
@@ -567,6 +698,10 @@
     L3DEngine *e = [L3DEngine shared];
     if (self.displaySeg.selectedSegmentIndex != (NSInteger)e.displayFormat) {
         self.displaySeg.selectedSegmentIndex = (NSInteger)e.displayFormat;
+    }
+    BOOL isPano = e.isPanoramaFormat;
+    if (self.vrControlsStack.hidden == isPano) {
+        self.vrControlsStack.hidden = !isPano;
     }
     NSString *calibStr = e.isCalibrated ? @"已校准" : @"未校准";
     NSString *eyeStr = !e.eyeTrackingEnabled ? @"关" : (e.eyeTrackStatus > 0 ? [NSString stringWithFormat:@"%dmm", e.eyeTrackStatus] : @"搜索中");
@@ -614,8 +749,33 @@
             [self showAlert:@"未检测到可合成界面" message:@"已切换片源格式；请先进入视频或渲染画面后再开启 3D 合成。"];
         }
     }
+    self.vrControlsStack.hidden = !e.isPanoramaFormat;
     [self refreshSourceButtonHighlights];
     [self refreshStatus];
+}
+
+- (void)onVRStepTap:(UIButton *)btn {
+    switch (btn.tag) {
+        case 1: sL3DVrRatioY += 0.25f; break;
+        case 2: sL3DVrRatioY -= 0.25f; break;
+        case 3: sL3DVrRatioX -= 0.20f; break;
+        case 4: sL3DVrRatioX += 0.20f; break;
+        default: break;
+    }
+    [self applyPanoramaView];
+}
+
+- (void)onVRFovChanged:(UISlider *)slider {
+    sL3DVrFov = roundf(slider.value);
+    [self applyPanoramaView];
+}
+
+- (void)onVRResetTap {
+    sL3DVrRatioX = 0.0f;
+    sL3DVrRatioY = 0.0f;
+    sL3DVrFov = 80.0f;
+    self.vrFovSlider.value = sL3DVrFov;
+    [self applyPanoramaView];
 }
 
 - (void)onScaleChanged:(UISegmentedControl *)seg {
@@ -624,6 +784,11 @@
 
 - (void)onSwapEyesChanged:(UISwitch *)sw {
     [L3DEngine shared].swapEyes = sw.on;
+}
+
+- (void)onPlusModeChanged:(UISwitch *)sw {
+    [L3DEngine shared].plusModeEnabled = sw.on;
+    [self refreshStatus];
 }
 
 - (void)onAutoStopChanged:(UISwitch *)sw {
@@ -657,11 +822,35 @@
 
 - (void)onScreenshot {
     UIImage *img = [[L3DEngine shared] capture3DScreenshot];
-    if (img) {
-        UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil);
-        [self showAlert:@"截屏已保存" message:[NSString stringWithFormat:@"已保存 3D 截图 (%dx%d) 到系统相册。", (int)img.size.width, (int)img.size.height]];
-    } else {
+    if (!img) {
         [self showAlert:@"截屏失败" message:@"请先开启 3D 合成并等待视频画面渲染后再试。"];
+        return;
+    }
+    NSBundle *bundle = [NSBundle mainBundle];
+    id addDesc = [bundle objectForInfoDictionaryKey:@"NSPhotoLibraryAddUsageDescription"];
+    id libDesc = [bundle objectForInfoDictionaryKey:@"NSPhotoLibraryUsageDescription"];
+    BOOL hasPhotoPrivacyKey = ([addDesc isKindOfClass:[NSString class]] && ((NSString *)addDesc).length > 0) ||
+                              ([libDesc isKindOfClass:[NSString class]] && ((NSString *)libDesc).length > 0);
+    if (hasPhotoPrivacyKey) {
+        UIImageWriteToSavedPhotosAlbum(img, self, @selector(l3d_image:didFinishSavingWithError:contextInfo:), NULL);
+    } else {
+        UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:@[img]
+                                                                          applicationActivities:nil];
+        UIPopoverPresentationController *pop = avc.popoverPresentationController;
+        if (pop) {
+            pop.sourceView = self.panelView ?: self.view;
+            pop.sourceRect = CGRectMake(CGRectGetMidX(pop.sourceView.bounds), CGRectGetMidY(pop.sourceView.bounds), 1.0, 1.0);
+            pop.permittedArrowDirections = 0;
+        }
+        [self presentViewController:avc animated:YES completion:nil];
+    }
+}
+
+- (void)l3d_image:(UIImage *)image didFinishSavingWithError:(nullable NSError *)error contextInfo:(nullable void *)contextInfo {
+    if (error) {
+        [self showAlert:@"截屏保存失败" message:error.localizedDescription ?: @"无法保存到系统相册，请检查相册权限设置。"];
+    } else {
+        [self showAlert:@"截屏已保存" message:[NSString stringWithFormat:@"已保存 3D 截图 (%dx%d) 到系统相册。", (int)image.size.width, (int)image.size.height]];
     }
 }
 
@@ -708,26 +897,74 @@
                                                                 message:@"将恢复默认微调偏置并全局保存。"
                                                          preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak L3DControlSheetVC *weakSelf = self;
     [ac addAction:[UIAlertAction actionWithTitle:@"确认重置" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         [[L3DEngine shared] resetCalibration];
-        [self showAlert:@"已重置" message:@"用户校准偏置已恢复默认值。"];
+        L3DControlSheetVC *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf syncFromEngine];
+        [strongSelf refreshStatus];
+        [strongSelf showAlert:@"已重置" message:@"用户校准偏置已恢复默认值并保存。"];
     }]];
     [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (nullable UIWindow *)findActiveHostKeyWindow {
+    UIWindow *myWin = self.view.window;
+    UIWindowScene *scene = myWin.windowScene;
+    if (scene) {
+        for (UIWindow *w in scene.windows) {
+            if (w != myWin && !w.hidden && w.isKeyWindow) {
+                return w;
+            }
+        }
+        for (UIWindow *w in scene.windows) {
+            if (w != myWin && !w.hidden && w.rootViewController != nil) {
+                return w;
+            }
+        }
+    }
+    return nil;
+}
+
+- (void)restorePrevHostKeyWindowIfNeeded {
+    UIWindow *prev = self.prevHostKeyWindow;
+    if (prev && !prev.hidden && prev != self.view.window) {
+        [prev makeKeyWindow];
+    }
+    self.prevHostKeyWindow = nil;
 }
 
 - (void)launchCalibrationSafelyWithBuilder:(UIViewController *(^)(void))builder {
     if (self.isLaunchingCalib || !builder) return;
     self.isLaunchingCalib = YES;
+    self.view.userInteractionEnabled = NO;
     self.displaySeg.selectedSegmentIndex = L3DDisplayFormat2D;
 
     // Safely turn OFF 3D synthesis and drain all render/decode/ANE/camera queues BEFORE opening calibration!
     __weak L3DControlSheetVC *weakSelf = self;
     [[L3DEngine shared] stopSynthesisAndDrainWithCompletion:^{
         L3DControlSheetVC *strongSelf = weakSelf;
-        if (!strongSelf) return;
+        if (!strongSelf || !strongSelf.view.window || strongSelf.isBeingDismissed) {
+            if (strongSelf) {
+                strongSelf.isLaunchingCalib = NO;
+                strongSelf.view.userInteractionEnabled = YES;
+            }
+            [L3DEngine shared].isCalibrating = NO;
+            return;
+        }
         strongSelf.isLaunchingCalib = NO;
+        strongSelf.view.userInteractionEnabled = YES;
+        if (!strongSelf.prevHostKeyWindow) {
+            strongSelf.prevHostKeyWindow = [strongSelf findActiveHostKeyWindow];
+        }
         [strongSelf.view.window makeKeyAndVisible];
         UIViewController *vc = builder();
+        if (!vc) {
+            [strongSelf restorePrevHostKeyWindowIfNeeded];
+            [L3DEngine shared].isCalibrating = NO;
+            return;
+        }
         vc.modalPresentationStyle = UIModalPresentationFullScreen;
         [strongSelf presentViewController:vc animated:YES completion:nil];
     }];
@@ -772,12 +1009,15 @@
 @property (nonatomic, strong, nullable) UIView *handleContainer;
 @property (nonatomic, strong, nullable) UIButton *pillButton;
 @property (nonatomic, strong, nullable) UIView *edgeBarView;
+@property (nonatomic, strong, nullable) UITapGestureRecognizer *dockTapGesture;
 @property (nonatomic, strong, nullable) NSTimer *retryTimer;
 @property (nonatomic, strong, nullable) NSTimer *autoHideTimer;
 @property (nonatomic, assign) BOOL pillHiddenByUser;
 @property (nonatomic, assign) BOOL deferredInstallScheduled;
 @property (nonatomic, assign) BOOL isDockedToEdge;
 @property (nonatomic, assign) BOOL dockedRight;
+@property (nonatomic, assign) BOOL expandedDuringThisPan;
+@property (nonatomic, assign) BOOL isDraggingHandle;
 @property (nonatomic, assign) CGFloat handleCenterY;
 @property (nonatomic, assign) CGFloat savedCenterYRatio;
 @property (nonatomic, assign) CGFloat lastLayoutHeight;
@@ -880,10 +1120,21 @@
     });
 }
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    return YES;
+}
+
 - (void)attachShortcutToAppWindows:(UIWindowScene *)scene {
     if (!scene) return;
     for (UIWindow *w in scene.windows) {
         if (w == self.overlayWindow) continue;
+        NSString *clsName = NSStringFromClass([w class]);
+        if ([clsName containsString:@"RemoteKeyboard"] ||
+            [clsName containsString:@"TextEffects"] ||
+            [clsName containsString:@"Keyboard"]) {
+            continue;
+        }
         BOOL hasGesture = NO;
         for (UIGestureRecognizer *gr in w.gestureRecognizers) {
             if ([gr.name isEqualToString:@"Live3DShortcut"]) {
@@ -896,6 +1147,7 @@
             tap.numberOfTouchesRequired = 3;
             tap.numberOfTapsRequired = 2;
             tap.cancelsTouchesInView = NO;
+            tap.delegate = self;
             tap.name = @"Live3DShortcut";
             [w addGestureRecognizer:tap];
         }
@@ -981,7 +1233,9 @@
         [container addGestureRecognizer:pan];
 
         UITapGestureRecognizer *dockTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onDockedBarTap)];
+        dockTap.enabled = self.isDockedToEdge;
         [container addGestureRecognizer:dockTap];
+        self.dockTapGesture = dockTap;
 
         [rootVC.view addSubview:container];
         rootVC.pillView = container;
@@ -1006,6 +1260,7 @@
         [self scheduleAutoHideTimer];
     } else if (self.overlayWindow.windowScene != scene) {
         self.overlayWindow.windowScene = scene;
+        self.overlayWindow.frame = scene.coordinateSpace.bounds;
         self.overlayWindow.hidden = NO;
     }
 
@@ -1036,6 +1291,7 @@
 }
 
 - (void)relayoutFloatingHandleAnimated:(BOOL)animated {
+    if (self.isDraggingHandle) return;
     UIView *parent = self.overlayRootVC.view;
     if (!parent || !self.handleContainer) return;
     CGRect b = parent.bounds;
@@ -1049,6 +1305,7 @@
     CGFloat cy = [self clampedHandleCenterYInBounds:b];
     self.handleCenterY = cy;
 
+    UIEdgeInsets safe = parent.safeAreaInsets;
     CGRect targetFrame;
     CGRect barFrame;
     if (self.isDockedToEdge) {
@@ -1060,8 +1317,9 @@
         barFrame = CGRectMake(barX, round((touchH - 48.0) * 0.5), 5.0, 48.0);
     } else {
         CGFloat pillSz = 46.0;
-        CGFloat margin = 12.0;
-        CGFloat x = self.dockedRight ? (b.size.width - pillSz - margin) : margin;
+        CGFloat leftMargin = MAX(12.0, safe.left + 8.0);
+        CGFloat rightMargin = MAX(12.0, safe.right + 8.0);
+        CGFloat x = self.dockedRight ? (b.size.width - pillSz - rightMargin) : leftMargin;
         targetFrame = CGRectMake(x, round(cy - pillSz * 0.5), pillSz, pillSz);
         barFrame = CGRectMake(self.dockedRight ? (pillSz - 6.0) : 1.0, 0.0, 5.0, pillSz);
     }
@@ -1073,6 +1331,7 @@
         self.pillButton.alpha = self.isDockedToEdge ? 0.0 : 1.0;
         self.pillButton.userInteractionEnabled = !self.isDockedToEdge;
         self.edgeBarView.alpha = self.isDockedToEdge ? 1.0 : 0.0;
+        self.dockTapGesture.enabled = self.isDockedToEdge;
     };
 
     if (animated) {
@@ -1140,6 +1399,9 @@
         self.overlayRootVC.eyeDistPill.hidden = !showDist;
         if (showDist) {
             self.overlayRootVC.eyeDistPill.text = (dist > 0) ? [NSString stringWithFormat:@"%d mm", dist] : @"搜索人眼";
+            self.overlayRootVC.eyeDistPill.textColor = (dist > 0 && dist < 300)
+                ? [UIColor colorWithRed:1.0 green:0.35 blue:0.35 alpha:1.0]
+                : [UIColor colorWithRed:0.35 green:0.88 blue:1.0 alpha:1.0];
         }
         BOOL showAlert = active && e.eyeTrackingEnabled && e.showEyeDistanceAlert && (dist > 0 && dist < 300);
         self.overlayRootVC.eyeAlertBanner.hidden = !showAlert;
@@ -1153,39 +1415,72 @@
 
     CGPoint t = [pan translationInView:parent];
 
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        self.isDraggingHandle = YES;
+        self.expandedDuringThisPan = NO;
+        [self cancelAutoHideTimer];
+    }
+
+    if (self.expandedDuringThisPan) {
+        // Ignore remaining Changed events once an inward edge swipe expanded the pill
+        if (pan.state == UIGestureRecognizerStateEnded ||
+            pan.state == UIGestureRecognizerStateCancelled ||
+            pan.state == UIGestureRecognizerStateFailed) {
+            self.isDraggingHandle = NO;
+            self.expandedDuringThisPan = NO;
+            [self scheduleAutoHideTimer];
+        }
+        return;
+    }
+
     if (self.isDockedToEdge) {
-        // Inward horizontal swipe from edge white bar reveals the 3D floating button
-        BOOL inwardSwipe = (self.dockedRight && t.x <= -10.0) || (!self.dockedRight && t.x >= 10.0);
-        if (inwardSwipe) {
-            [self expandFromEdgeAnimated:YES];
-            [pan setTranslation:CGPointZero inView:parent];
-        } else if (fabs(t.y) >= 4.0) {
-            // Allow vertical sliding of the edge white bar along the screen edge
-            self.handleCenterY += t.y;
-            [self relayoutFloatingHandleAnimated:NO];
-            [pan setTranslation:CGPointZero inView:parent];
+        if (pan.state == UIGestureRecognizerStateChanged) {
+            // Inward horizontal swipe from edge white bar reveals the 3D floating button
+            BOOL inwardSwipe = (self.dockedRight && t.x <= -10.0) || (!self.dockedRight && t.x >= 10.0);
+            if (inwardSwipe) {
+                self.expandedDuringThisPan = YES;
+                self.isDraggingHandle = NO;
+                [self expandFromEdgeAnimated:YES];
+                [self cancelAutoHideTimer];
+                [pan setTranslation:CGPointZero inView:parent];
+                return;
+            } else if (fabs(t.y) >= 2.0) {
+                // Allow vertical sliding of the edge white bar along the screen edge
+                self.handleCenterY += t.y;
+                CGFloat cy = [self clampedHandleCenterYInBounds:parent.bounds];
+                self.handleCenterY = cy;
+                CGRect f = v.frame;
+                f.origin.y = round(cy - f.size.height * 0.5);
+                v.frame = f;
+                [pan setTranslation:CGPointZero inView:parent];
+            }
         }
         if (pan.state == UIGestureRecognizerStateEnded ||
             pan.state == UIGestureRecognizerStateCancelled ||
             pan.state == UIGestureRecognizerStateFailed) {
+            self.isDraggingHandle = NO;
             self.savedCenterYRatio = MAX(0.05, MIN(0.95, self.handleCenterY / MAX(1.0, parent.bounds.size.height)));
             [self saveHandlePosition];
         }
         return;
     }
 
-    if (pan.state == UIGestureRecognizerStateBegan) {
-        [self cancelAutoHideTimer];
-    } else if (pan.state == UIGestureRecognizerStateChanged) {
+    if (pan.state == UIGestureRecognizerStateChanged) {
+        UIEdgeInsets safe = parent.safeAreaInsets;
+        CGFloat minX = MAX(26.0, safe.left + 26.0);
+        CGFloat maxX = MAX(minX, parent.bounds.size.width - MAX(26.0, safe.right + 26.0));
+        CGFloat minY = MAX(52.0, safe.top + 36.0);
+        CGFloat maxY = MAX(minY, parent.bounds.size.height - MAX(52.0, safe.bottom + 36.0));
         CGPoint c = CGPointMake(v.center.x + t.x, v.center.y + t.y);
-        c.x = MAX(26, MIN(parent.bounds.size.width - 26, c.x));
-        c.y = MAX(52, MIN(parent.bounds.size.height - 52, c.y));
+        c.x = MAX(minX, MIN(maxX, c.x));
+        c.y = MAX(minY, MIN(maxY, c.y));
         v.center = c;
         self.handleCenterY = c.y;
         [pan setTranslation:CGPointZero inView:parent];
     } else if (pan.state == UIGestureRecognizerStateEnded ||
                pan.state == UIGestureRecognizerStateCancelled ||
                pan.state == UIGestureRecognizerStateFailed) {
+        self.isDraggingHandle = NO;
         self.dockedRight = (v.center.x >= parent.bounds.size.width * 0.5);
         self.handleCenterY = v.center.y;
         self.savedCenterYRatio = MAX(0.05, MIN(0.95, self.handleCenterY / MAX(1.0, parent.bounds.size.height)));

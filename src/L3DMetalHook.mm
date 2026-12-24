@@ -143,8 +143,9 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
 
     bool expected = false;
     if (!gMetalRenderInFlight.compare_exchange_strong(expected, true)) {
-        // Previous 3D frame is still rendering — NEVER hold onto realDrawable (3-drawable pool starvation causes freezes!)
-        [self blitFallbackAndPresent];
+        // Previous 3D frame is still rendering — NEVER flash raw 2D/SBS onto screen while 3D is active!
+        // Release realDrawable without presenting so CoreAnimation holds the previous clean 3D frame.
+        self.presented = YES;
         return;
     }
     gMetalRenderStartTime.store(now, std::memory_order_relaxed);
@@ -295,13 +296,25 @@ static id<CAMetalDrawable> swizzled_nextDrawable(CAMetalLayer *self, SEL _cmd) {
         return real;
     }
 
-    // Snapshot geometry here safely (avoiding cross-thread CALayer access later!)
-    CALayer *rootLayer = self;
-    while (rootLayer.superlayer) rootLayer = rootLayer.superlayer;
-    CGFloat scale = (self.contentsScale > 0.5) ? self.contentsScale : [UIScreen mainScreen].nativeScale;
-    CGRect rectInWin = rootLayer ? [self convertRect:self.bounds toLayer:rootLayer] : CGRectZero;
-    CGRect rectPx = CGRectMake(rectInWin.origin.x * scale, rectInWin.origin.y * scale,
-                               rectInWin.size.width * scale, rectInWin.size.height * scale);
+    // Snapshot geometry safely (avoid accessing [UIScreen mainScreen] off main thread!)
+    static CGFloat gCachedMetalNativeScale = 0.0;
+    if (gCachedMetalNativeScale < 1.0 && [NSThread isMainThread]) {
+        gCachedMetalNativeScale = [UIScreen mainScreen].nativeScale;
+    }
+    CGFloat scale = (self.contentsScale > 0.5) ? self.contentsScale : (gCachedMetalNativeScale >= 1.0 ? gCachedMetalNativeScale : 3.0);
+    CGRect rectPx = CGRectMake(0, 0, (CGFloat)realTex.width, (CGFloat)realTex.height);
+    if ([NSThread isMainThread]) {
+        CALayer *rootLayer = self;
+        while (rootLayer.superlayer) rootLayer = rootLayer.superlayer;
+        if (rootLayer) {
+            CGRect rectInWin = [self convertRect:self.bounds toLayer:rootLayer];
+            CGRect clipped = CGRectIntersection(rectInWin, rootLayer.bounds);
+            if (!CGRectIsNull(clipped) && !CGRectIsEmpty(clipped)) {
+                rectPx = CGRectMake(round(clipped.origin.x * scale), round(clipped.origin.y * scale),
+                                    MAX(2.0, round(clipped.size.width * scale)), MAX(2.0, round(clipped.size.height * scale)));
+            }
+        }
+    }
     BOOL isLandscape = L3DCurrentScreenIsLandscape(realTex.width, realTex.height);
 
     return [[L3DProxyDrawable alloc] initWithRealDrawable:real
@@ -310,34 +323,95 @@ static id<CAMetalDrawable> swizzled_nextDrawable(CAMetalLayer *self, SEL _cmd) {
                                               isLandscape:isLandscape];
 }
 
-static IMP orig_presentDrawable = NULL;
+static NSMutableDictionary<NSString *, NSValue *> *L3DMetalOrigIMPMap(void) {
+    static NSMutableDictionary<NSString *, NSValue *> *map = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        map = [NSMutableDictionary dictionary];
+    });
+    return map;
+}
+
+static NSLock *L3DMetalOrigIMPLock(void) {
+    static NSLock *lock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        lock = [[NSLock alloc] init];
+    });
+    return lock;
+}
+
+static IMP L3DMetalLookupOrigIMP(id obj, SEL sel) {
+    Class cur = object_getClass(obj);
+    NSString *selName = NSStringFromSelector(sel);
+    NSLock *lock = L3DMetalOrigIMPLock();
+    NSMutableDictionary<NSString *, NSValue *> *map = L3DMetalOrigIMPMap();
+    IMP found = NULL;
+    [lock lock];
+    while (cur && !found) {
+        NSString *key = [NSString stringWithFormat:@"%@::%@", NSStringFromClass(cur), selName];
+        NSValue *v = map[key];
+        if (v) {
+            found = (IMP)v.pointerValue;
+            break;
+        }
+        cur = class_getSuperclass(cur);
+    }
+    [lock unlock];
+    return found;
+}
+
+static void L3DMetalSwizzleMethodOnClass(Class cls, SEL sel, IMP swizzled) {
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    IMP current = method_getImplementation(m);
+    if (current == swizzled) return;
+    IMP orig = current;
+    if (!class_addMethod(cls, sel, swizzled, method_getTypeEncoding(m))) {
+        orig = method_setImplementation(m, swizzled);
+    }
+    if (orig && orig != swizzled) {
+        NSString *key = [NSString stringWithFormat:@"%@::%@", NSStringFromClass(cls), NSStringFromSelector(sel)];
+        NSLock *lock = L3DMetalOrigIMPLock();
+        [lock lock];
+        L3DMetalOrigIMPMap()[key] = [NSValue valueWithPointer:(void *)orig];
+        [lock unlock];
+    }
+}
+
 static void swizzled_presentDrawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
     if ([drawable isKindOfClass:[L3DProxyDrawable class]]) {
         objc_setAssociatedObject(self, kL3DPendingProxyKey, drawable, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
     }
-    ((void (*)(id, SEL, id<MTLDrawable>))orig_presentDrawable)(self, _cmd, drawable);
+    IMP orig = L3DMetalLookupOrigIMP(self, _cmd);
+    if (orig && orig != (IMP)swizzled_presentDrawable) {
+        ((void (*)(id, SEL, id<MTLDrawable>))orig)(self, _cmd, drawable);
+    }
 }
 
-static IMP orig_presentDrawableAtTime = NULL;
 static void swizzled_presentDrawableAtTime(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval time) {
     if ([drawable isKindOfClass:[L3DProxyDrawable class]]) {
         objc_setAssociatedObject(self, kL3DPendingProxyKey, drawable, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
     }
-    ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))orig_presentDrawableAtTime)(self, _cmd, drawable, time);
+    IMP orig = L3DMetalLookupOrigIMP(self, _cmd);
+    if (orig && orig != (IMP)swizzled_presentDrawableAtTime) {
+        ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))orig)(self, _cmd, drawable, time);
+    }
 }
 
-static IMP orig_presentDrawableAfterMin = NULL;
 static void swizzled_presentDrawableAfterMin(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval dur) {
     if ([drawable isKindOfClass:[L3DProxyDrawable class]]) {
         objc_setAssociatedObject(self, kL3DPendingProxyKey, drawable, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
     }
-    ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))orig_presentDrawableAfterMin)(self, _cmd, drawable, dur);
+    IMP orig = L3DMetalLookupOrigIMP(self, _cmd);
+    if (orig && orig != (IMP)swizzled_presentDrawableAfterMin) {
+        ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))orig)(self, _cmd, drawable, dur);
+    }
 }
 
-static IMP orig_commit = NULL;
 static void swizzled_commit(id<MTLCommandBuffer> self, SEL _cmd) {
     L3DProxyDrawable *proxy = objc_getAssociatedObject(self, kL3DPendingProxyKey);
     if (proxy) {
@@ -348,7 +422,10 @@ static void swizzled_commit(id<MTLCommandBuffer> self, SEL _cmd) {
         }];
     }
 
-    ((void (*)(id, SEL))orig_commit)(self, _cmd);
+    IMP orig = L3DMetalLookupOrigIMP(self, _cmd);
+    if (orig && orig != (IMP)swizzled_commit) {
+        ((void (*)(id, SEL))orig)(self, _cmd);
+    }
 }
 
 static void L3DHookCommandBufferClass(Class cbCls, NSMutableSet<NSString *> *hooked) {
@@ -357,22 +434,10 @@ static void L3DHookCommandBufferClass(Class cbCls, NSMutableSet<NSString *> *hoo
     if ([hooked containsObject:clsName]) return;
     [hooked addObject:clsName];
 
-    Method mPres1 = class_getInstanceMethod(cbCls, @selector(presentDrawable:));
-    if (mPres1 && orig_presentDrawable == NULL) {
-        orig_presentDrawable = method_setImplementation(mPres1, (IMP)swizzled_presentDrawable);
-    }
-    Method mPres2 = class_getInstanceMethod(cbCls, @selector(presentDrawable:atTime:));
-    if (mPres2 && orig_presentDrawableAtTime == NULL) {
-        orig_presentDrawableAtTime = method_setImplementation(mPres2, (IMP)swizzled_presentDrawableAtTime);
-    }
-    Method mPres3 = class_getInstanceMethod(cbCls, @selector(presentDrawable:afterMinimumDuration:));
-    if (mPres3 && orig_presentDrawableAfterMin == NULL) {
-        orig_presentDrawableAfterMin = method_setImplementation(mPres3, (IMP)swizzled_presentDrawableAfterMin);
-    }
-    Method mCommit = class_getInstanceMethod(cbCls, @selector(commit));
-    if (mCommit && orig_commit == NULL) {
-        orig_commit = method_setImplementation(mCommit, (IMP)swizzled_commit);
-    }
+    L3DMetalSwizzleMethodOnClass(cbCls, @selector(presentDrawable:), (IMP)swizzled_presentDrawable);
+    L3DMetalSwizzleMethodOnClass(cbCls, @selector(presentDrawable:atTime:), (IMP)swizzled_presentDrawableAtTime);
+    L3DMetalSwizzleMethodOnClass(cbCls, @selector(presentDrawable:afterMinimumDuration:), (IMP)swizzled_presentDrawableAfterMin);
+    L3DMetalSwizzleMethodOnClass(cbCls, @selector(commit), (IMP)swizzled_commit);
     L3DDiagLog(@"MetalHook hooked commandBuffer class %@", clsName);
 }
 

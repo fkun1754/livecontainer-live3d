@@ -53,7 +53,7 @@ void L3DRefreshCachedScreenOrientation(void);
 @property (nonatomic, assign) BOOL eyeTrackingEnabled;
 @property (nonatomic, assign) BOOL showEyeDistance;
 @property (nonatomic, assign) BOOL showEyeDistanceAlert;
-@property (nonatomic, readonly) BOOL plusModeEnabled;    // 官方3D效果增强模式默认开启
+@property (nonatomic, assign) BOOL plusModeEnabled;      // 官方3D效果增强模式 (可开关，默认开启)
 @property (nonatomic, assign) float aiDepthStrength;     // AI 2D->3D 深度强度调节 (0.5 ~ 5.0)
 
 // When YES, normal app video/game hooks pause S3dapi rendering so calibration has exclusive access

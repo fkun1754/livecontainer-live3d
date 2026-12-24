@@ -139,7 +139,15 @@ static UIInterfaceOrientationMask swizzled_supportedOrientationsForWindow(id sel
     return UIInterfaceOrientationMaskAllButUpsideDown;
 }
 
-static IMP orig_sceneOpenURLContexts = NULL;
+static NSMutableDictionary<NSString *, NSValue *> *L3DOrigSceneOpenURLMap(void) {
+    static NSMutableDictionary<NSString *, NSValue *> *map = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        map = [NSMutableDictionary dictionary];
+    });
+    return map;
+}
+
 static void swizzled_sceneOpenURLContexts(id self, SEL _cmd, UIScene *scene, NSSet<UIOpenURLContext *> *URLContexts) API_AVAILABLE(ios(13.0)) {
     BOOL handled = NO;
     for (UIOpenURLContext *ctx in URLContexts) {
@@ -147,8 +155,21 @@ static void swizzled_sceneOpenURLContexts(id self, SEL _cmd, UIScene *scene, NSS
             handled = YES;
         }
     }
-    if (!handled && orig_sceneOpenURLContexts) {
-        ((void (*)(id, SEL, UIScene *, NSSet<UIOpenURLContext *> *))orig_sceneOpenURLContexts)(self, _cmd, scene, URLContexts);
+    if (!handled) {
+        IMP orig = NULL;
+        Class cur = object_getClass(self);
+        NSMutableDictionary<NSString *, NSValue *> *map = L3DOrigSceneOpenURLMap();
+        while (cur && !orig) {
+            NSValue *v = map[NSStringFromClass(cur)];
+            if (v) {
+                orig = (IMP)v.pointerValue;
+                break;
+            }
+            cur = class_getSuperclass(cur);
+        }
+        if (orig && orig != (IMP)swizzled_sceneOpenURLContexts) {
+            ((void (*)(id, SEL, UIScene *, NSSet<UIOpenURLContext *> *))orig)(self, _cmd, scene, URLContexts);
+        }
     }
 }
 
@@ -168,7 +189,15 @@ static void L3DHookSceneDelegatesIfNeeded(void) {
             SEL sel = @selector(scene:openURLContexts:);
             Method m = class_getInstanceMethod(scls, sel);
             if (m) {
-                orig_sceneOpenURLContexts = method_setImplementation(m, (IMP)swizzled_sceneOpenURLContexts);
+                IMP prev = method_getImplementation(m);
+                if (prev != (IMP)swizzled_sceneOpenURLContexts) {
+                    if (!class_addMethod(scls, sel, (IMP)swizzled_sceneOpenURLContexts, method_getTypeEncoding(m))) {
+                        prev = method_setImplementation(m, (IMP)swizzled_sceneOpenURLContexts);
+                    }
+                    if (prev && prev != (IMP)swizzled_sceneOpenURLContexts) {
+                        L3DOrigSceneOpenURLMap()[cname] = [NSValue valueWithPointer:(void *)prev];
+                    }
+                }
             } else {
                 class_addMethod(scls, sel, (IMP)swizzled_sceneOpenURLContexts, "v32@0:8@16@24");
             }
@@ -271,25 +300,30 @@ void L3DRequest3DFanSync(UIViewController *presenter) {
     NSURL *url = [NSURL URLWithString:urlStr];
     L3DDiagLog(@"Opening 3DFan sync URL: %@", urlStr);
 
+    __weak UIViewController *weakPresenter = presenter;
     UIApplication *app = [UIApplication sharedApplication];
     [app openURL:url options:@{} completionHandler:^(BOOL success) {
         L3DDiagLog(@"openURL tdconnect:// result=%d", (int)success);
         if (!success) {
             dispatch_async(dispatch_get_main_queue(), ^{
+                UIViewController *p = weakPresenter;
+                if (!p || !p.view.window || p.isBeingDismissed) return;
                 UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"未能唤起 3D饭 App"
                                                                             message:@"请确认手机上已安装官方 3D饭 App 并完成校准；若仍无法跳转，可点击「从剪贴板导入」或直接使用内置的「自动/手动校准」（校准一次即容器内全局共享）。"
                                                                      preferredStyle:UIAlertControllerStyleAlert];
                 [ac addAction:[UIAlertAction actionWithTitle:@"从剪贴板导入参数" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
                     NSString *clip = [UIPasteboard generalPasteboard].string;
                     BOOL ok = [[L3DEngine shared] apply3DFanParamsString:clip];
+                    UIViewController *p2 = weakPresenter;
+                    if (!p2 || !p2.view.window || p2.isBeingDismissed) return;
                     UIAlertController *res = [UIAlertController alertControllerWithTitle:(ok ? @"导入成功" : @"导入失败")
                                                                                  message:(ok ? @"已全局保存校准参数！" : @"剪贴板中未找到有效的 3D饭 参数数据。")
                                                                           preferredStyle:UIAlertControllerStyleAlert];
                     [res addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
-                    [presenter presentViewController:res animated:YES completion:nil];
+                    [p2 presentViewController:res animated:YES completion:nil];
                 }]];
                 [ac addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleCancel handler:nil]];
-                [presenter presentViewController:ac animated:YES completion:nil];
+                [p presentViewController:ac animated:YES completion:nil];
             });
         }
     }];

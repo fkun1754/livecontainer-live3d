@@ -5,10 +5,19 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+typedef NS_ENUM(NSInteger, L3DDepthLoadState) {
+    L3DDepthLoadStateUnloaded = 0,
+    L3DDepthLoadStateLoading  = 1,
+    L3DDepthLoadStateReady    = 2,
+    L3DDepthLoadStateFailed   = 3,
+};
+
 @interface L3DDepthEngine : NSObject
 
 + (instancetype)shared;
 
+// Explicit tri-state (+ Unloaded) load status for ANE depth model
+@property (nonatomic, readonly) L3DDepthLoadState loadState;
 // Returns YES when DepthAnythingV2Small.mlmodelc is loaded and ready for ANE inference
 @property (nonatomic, readonly) BOOL isReady;
 // Returns YES if DepthAnythingV2Small.mlmodelc exists on disk (even before lazy load completes)
