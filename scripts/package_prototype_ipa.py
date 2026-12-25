@@ -3,7 +3,7 @@ import sys
 import struct
 import zipfile
 
-IPA_SOURCE = r"C:\Users\fkun1\Downloads\com.vstar3d.ddd-3.5.44-Decrypted.ipa"
+IPA_SOURCE = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("IPA_SOURCE", "")
 EXE_PATH = os.path.join("build", "Live3DPrototype")
 INFO_PLIST = os.path.join("prototype", "Info.plist")
 OUT_IPA = os.path.join("dist", "Live3DPrototype.ipa")
@@ -73,8 +73,8 @@ def main() -> None:
                     add_file_with_mode(out_zip, dst, src_zip.read(name), mode)
                     count += 1
 
-        # 3. Optional SeedConfig (pre-calibrated iPhone 16e para.json/showpara.json if pulled locally)
-        seed_dir = r"C:\Users\fkun1\.gemini\antigravity-cli\brain\cff0cd66-e998-46fc-8103-5f4cddc4f6dc\scratch\vstar3d_docs"
+        # 3. Optional SeedConfig (pre-calibrated iPhone 16e para.json/showpara.json if provided via SEED_CONFIG_DIR)
+        seed_dir = os.environ.get("SEED_CONFIG_DIR", "")
         if os.path.isdir(seed_dir):
             for fn in ("showpara.json", "para.json", "words.json"):
                 fp = os.path.join(seed_dir, fn)
