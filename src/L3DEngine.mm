@@ -32,6 +32,95 @@ static __thread BOOL tlsInLive3DIdleTimerChange = NO;
 static IMP orig_setIdleTimerDisabled = NULL;
 static int gLastLoggedIdleDesired = -1;
 
+// Thread-local guard for VIDetectEyes::init hardcoded 15fps (CMTimeMake(1, 15)) crash on iPhone 16e:
+// S3dapi calls setActiveVideoMinFrameDuration:/MaxFrameDuration: BEFORE setSessionPreset:640x480,
+// which throws NSInvalidArgumentException if the default activeFormat does not support 15fps.
+static __thread BOOL tlsInOpenDetectEyes = NO;
+static IMP orig_setActiveVideoMinFrameDuration = NULL;
+static IMP orig_setActiveVideoMaxFrameDuration = NULL;
+
+static CMTime L3DClampFrameDurationForDevice(AVCaptureDevice *dev, CMTime requested) {
+    if (!dev || !CMTIME_IS_NUMERIC(requested) || requested.value <= 0 || requested.timescale <= 0) {
+        return requested;
+    }
+    AVCaptureDeviceFormat *fmt = dev.activeFormat;
+    if (!fmt || fmt.videoSupportedFrameRateRanges.count == 0) return requested;
+
+    CMTime best = requested;
+    double bestDist = 1e9;
+    double reqSec = CMTimeGetSeconds(requested);
+    for (AVFrameRateRange *r in fmt.videoSupportedFrameRateRanges) {
+        CMTime minD = r.minFrameDuration;
+        CMTime maxD = r.maxFrameDuration;
+        if (CMTimeCompare(requested, minD) >= 0 && CMTimeCompare(requested, maxD) <= 0) {
+            return requested; // Supported directly
+        }
+        double minSec = CMTimeGetSeconds(minD);
+        double maxSec = CMTimeGetSeconds(maxD);
+        CMTime clamped = (reqSec < minSec) ? minD : maxD;
+        double dist = fabs(reqSec - CMTimeGetSeconds(clamped));
+        if (dist < bestDist) {
+            bestDist = dist;
+            best = clamped;
+        }
+    }
+    return best;
+}
+
+static void swizzled_setActiveVideoMinFrameDuration(AVCaptureDevice *self, SEL _cmd, CMTime dur) {
+    if (tlsInOpenDetectEyes) {
+        dur = L3DClampFrameDurationForDevice(self, dur);
+    }
+    ((void (*)(id, SEL, CMTime))orig_setActiveVideoMinFrameDuration)(self, _cmd, dur);
+}
+
+static void swizzled_setActiveVideoMaxFrameDuration(AVCaptureDevice *self, SEL _cmd, CMTime dur) {
+    if (tlsInOpenDetectEyes) {
+        dur = L3DClampFrameDurationForDevice(self, dur);
+    }
+    ((void (*)(id, SEL, CMTime))orig_setActiveVideoMaxFrameDuration)(self, _cmd, dur);
+}
+
+// Lightweight Metal compute shader for pre-3D soft-shoulder brightness boost & sRGB double-gamma fix
+static const char *const kL3DBrightnessBoostMSL = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+struct L3DBoostParams {
+    float boost;
+    uint isSRGBInput;
+};
+
+static inline float3 l3d_linear_to_srgb(float3 c) {
+    c = clamp(c, 0.0f, 1.0f);
+    float3 lo = c * 12.92f;
+    float3 hi = 1.055f * pow(max(c, float3(1e-6f)), float3(1.0f / 2.4f)) - 0.055f;
+    return select(hi, lo, c <= 0.0031308f);
+}
+
+kernel void l3d_boost_brightness(
+    texture2d<float, access::read>  inTex  [[texture(0)]],
+    texture2d<float, access::write> outTex [[texture(1)]],
+    constant L3DBoostParams&        p      [[buffer(0)]],
+    uint2                           gid    [[thread_position_in_grid]])
+{
+    if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+    float4 raw = inTex.read(gid);
+    float3 c = clamp(raw.rgb, 0.0f, 1.0f);
+    // If input was BGRA8Unorm_sRGB / RGBA8Unorm_sRGB, Metal read() auto-linearized it;
+    // re-encode to sRGB before writing to linear BGRA8Unorm so S3dapi avoids 2.2x double-gamma crush.
+    if (p.isSRGBInput != 0u) {
+        c = l3d_linear_to_srgb(c);
+    }
+    if (p.boost > 1.001f) {
+        float3 lifted = c * p.boost;
+        float3 shoulder = lifted / (1.0f + max(p.boost - 1.0f, 0.0f) * c);
+        c = clamp(mix(lifted, shoulder, 0.45f), 0.0f, 1.0f);
+    }
+    outTex.write(float4(c, raw.a), gid);
+}
+)";
+
 // Forward declaration for kernel-level video-only keep-awake player (works in LiveContainer even when front camera blocks Attention Awareness!)
 static void L3DSyncKeepAwakeMediaAssertion(BOOL wantActive);
 
@@ -365,6 +454,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 @property (nonatomic, strong, nullable) id<MTLDevice> device;
 @property (nonatomic, strong, nullable) id<MTLCommandQueue> swapBlitQueue;
 @property (nonatomic, strong, nullable) id<MTLTexture> swapTexture;
+@property (nonatomic, strong, nullable) id<MTLComputePipelineState> boostPipeline;
+@property (nonatomic, strong, nullable) id<MTLTexture> boostTexture;
 @property (nonatomic, strong) NSLock *renderLock;
 @property (nonatomic, strong) dispatch_queue_t eyeTrackQueue;
 @property (nonatomic, assign) BOOL isS3DReady;
@@ -401,9 +492,14 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 @implementation L3DEngine {
     std::atomic<bool> _atomicMixDirty;
     std::atomic<float> _atomicAiDepthStrength;
+    std::atomic<float> _atomicBrightnessBoost;
     std::atomic<double> _lastSurfaceActivityTime;
     std::atomic<double> _activeStartTime;
     NSTimer *_surfaceWatchTimer;
+    BOOL _hasSavedScreenBrightness;
+    CGFloat _savedScreenBrightness;
+    BOOL _loggedMissingCameraUsageDesc;
+    BOOL _loggedDepthWarmupSkip;
 }
 
 + (instancetype)shared {
@@ -442,9 +538,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _eyeTrackingEnabled = YES;
         _showEyeDistance = YES;
         _showEyeDistanceAlert = YES;
-        _plusModeEnabled = YES;               // 官方3D效果增强默认开启
+        _plusModeEnabled = NO;                // 与官方 ProtoV3DMTKView 默认一致，避免 passv=4..15 导致明显变暗
         _aiDepthStrength = 2.0f;              // Depth Anything V2 立体深度强度 (0.5 ~ 5.0)
         _atomicAiDepthStrength.store(2.0f, std::memory_order_relaxed);
+        _brightnessBoost = 1.15f;             // 3D亮度补偿 (1.0 ~ 1.5)
+        _atomicBrightnessBoost.store(1.15f, std::memory_order_relaxed);
+        _autoBrightnessEnabled = YES;         // 3D开启时自动提亮背光，关闭时恢复
         _isCalibrating = NO;
         _initReturnCode = -99;
         _lastRenderBackend = @"未检测到画面";
@@ -462,6 +561,15 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
             Method mIdle = class_getInstanceMethod(appCls, @selector(setIdleTimerDisabled:));
             if (mIdle) {
                 orig_setIdleTimerDisabled = method_setImplementation(mIdle, (IMP)swizzled_setIdleTimerDisabled);
+            }
+            Class devCls = [AVCaptureDevice class];
+            Method mMinDur = class_getInstanceMethod(devCls, @selector(setActiveVideoMinFrameDuration:));
+            if (mMinDur) {
+                orig_setActiveVideoMinFrameDuration = method_setImplementation(mMinDur, (IMP)swizzled_setActiveVideoMinFrameDuration);
+            }
+            Method mMaxDur = class_getInstanceMethod(devCls, @selector(setActiveVideoMaxFrameDuration:));
+            if (mMaxDur) {
+                orig_setActiveVideoMaxFrameDuration = method_setImplementation(mMaxDur, (IMP)swizzled_setActiveVideoMaxFrameDuration);
             }
         });
 
@@ -554,6 +662,32 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     }
 }
 
+- (void)syncAutoScreenBrightness {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self syncAutoScreenBrightness]; });
+        return;
+    }
+    BOOL wantBoost = self.isActive && self.autoBrightnessEnabled && !gAppInBackground.load(std::memory_order_acquire);
+    UIScreen *scr = [UIScreen mainScreen];
+    if (!scr) return;
+    if (wantBoost) {
+        if (!_hasSavedScreenBrightness) {
+            _savedScreenBrightness = scr.brightness;
+            _hasSavedScreenBrightness = YES;
+        }
+        // Matches official S3dapi PlusOfflight=0.6 / PlusOnlight=0.7 design, slightly bumped for XDR OLED
+        CGFloat target = self.plusModeEnabled ? 0.80 : 0.65;
+        if (scr.brightness < target) {
+            scr.brightness = target;
+            L3DDiagLog(@"AutoBrightness lifted %.2f -> %.2f (plusMode=%d)", (double)_savedScreenBrightness, (double)target, (int)self.plusModeEnabled);
+        }
+    } else if (_hasSavedScreenBrightness) {
+        scr.brightness = _savedScreenBrightness;
+        L3DDiagLog(@"AutoBrightness restored -> %.2f", (double)_savedScreenBrightness);
+        _hasSavedScreenBrightness = NO;
+    }
+}
+
 - (void)onDeviceOrientationOrAppActive {
     L3DRefreshCachedScreenOrientation();
 }
@@ -562,11 +696,13 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     gAppInBackground.store(false, std::memory_order_release);
     L3DRefreshCachedScreenOrientation();
     L3DApplyEffectiveIdleTimerDisabled(YES);
+    [self syncAutoScreenBrightness];
 }
 
 - (void)onAppDidEnterBackground {
     gAppInBackground.store(true, std::memory_order_release);
     L3DApplyEffectiveIdleTimerDisabled(YES);
+    [self syncAutoScreenBrightness];
 }
 
 - (BOOL)isActive {
@@ -686,6 +822,14 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _aiDepthStrength = s;
         _atomicAiDepthStrength.store(s, std::memory_order_relaxed);
     }
+    if (dict[@"brightnessBoost"]) {
+        float b = MAX(1.0f, MIN(1.5f, [dict[@"brightnessBoost"] floatValue]));
+        _brightnessBoost = b;
+        _atomicBrightnessBoost.store(b, std::memory_order_relaxed);
+    }
+    if (dict[@"autoBrightnessEnabled"] != nil) {
+        _autoBrightnessEnabled = [dict[@"autoBrightnessEnabled"] boolValue];
+    }
 }
 
 - (void)saveSharedPreferences {
@@ -699,6 +843,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         @"showEyeDistanceAlert": @(self.showEyeDistanceAlert),
         @"plusModeEnabled": @(self.plusModeEnabled),
         @"aiDepthStrength": @(self.aiDepthStrength),
+        @"brightnessBoost": @(self.brightnessBoost),
+        @"autoBrightnessEnabled": @(self.autoBrightnessEnabled),
     };
     [dict writeToFile:[self prefsFilePath] atomically:YES];
 }
@@ -925,6 +1071,89 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     return self.swapTexture;
 }
 
+// Pre-3D GPU brightness soft-shoulder boost & sRGB double-gamma fix for non-DepthEngine inputs (SBS/TB/VR)
+- (id<MTLTexture>)preprocessTextureForBrightnessAndSRGB:(id<MTLTexture>)srcTex
+                                                 device:(id<MTLDevice>)device
+                                                  boost:(float)boost {
+    if (!srcTex || !device) return srcTex;
+    MTLPixelFormat pfmt = srcTex.pixelFormat;
+    BOOL isSRGB = (pfmt == MTLPixelFormatBGRA8Unorm_sRGB || pfmt == MTLPixelFormatRGBA8Unorm_sRGB);
+    BOOL needBoost = (boost > 1.005f);
+    if (!isSRGB && !needBoost) return srcTex;
+
+    // Zero-copy fast path when only fixing sRGB double-gamma (no boost requested) and texture supports PixelFormatView
+    if (isSRGB && !needBoost && (srcTex.usage & MTLTextureUsagePixelFormatView)) {
+        MTLPixelFormat linearFmt = (pfmt == MTLPixelFormatBGRA8Unorm_sRGB) ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm;
+        id<MTLTexture> viewTex = [srcTex newTextureViewWithPixelFormat:linearFmt];
+        if (viewTex) return viewTex;
+    }
+
+    // Ensure readable by compute shader
+    if (!(srcTex.usage & MTLTextureUsageShaderRead)) {
+        return srcTex;
+    }
+
+    NSUInteger w = srcTex.width;
+    NSUInteger h = srcTex.height;
+    if (w < 2 || h < 2) return srcTex;
+
+    if (!self.swapBlitQueue || self.swapBlitQueue.device != device) {
+        self.swapBlitQueue = [device newCommandQueue];
+    }
+    if (!self.swapBlitQueue) return srcTex;
+
+    if (!self.boostPipeline || self.boostPipeline.device != device) {
+        NSError *err = nil;
+        NSString *srcStr = [NSString stringWithUTF8String:kL3DBrightnessBoostMSL];
+        id<MTLLibrary> lib = [device newLibraryWithSource:srcStr options:nil error:&err];
+        if (!lib) {
+            L3DDiagLog(@"Failed to compile brightness boost MSL: %@", err.localizedDescription);
+            return srcTex;
+        }
+        id<MTLFunction> fn = [lib newFunctionWithName:@"l3d_boost_brightness"];
+        if (!fn) return srcTex;
+        self.boostPipeline = [device newComputePipelineStateWithFunction:fn error:&err];
+        if (!self.boostPipeline) {
+            L3DDiagLog(@"Failed to build brightness boost pipeline: %@", err.localizedDescription);
+            return srcTex;
+        }
+    }
+
+    if (!self.boostTexture ||
+        self.boostTexture.width != w ||
+        self.boostTexture.height != h ||
+        self.boostTexture.device != device) {
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                        width:w
+                                                                                       height:h
+                                                                                    mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        desc.storageMode = MTLStorageModePrivate;
+        self.boostTexture = [device newTextureWithDescriptor:desc];
+    }
+    if (!self.boostTexture) return srcTex;
+
+    struct { float boost; uint32_t isSRGBInput; } params = { needBoost ? boost : 1.0f, isSRGB ? 1u : 0u };
+    id<MTLCommandBuffer> cb = [self.swapBlitQueue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!cb || !enc) return srcTex;
+
+    [enc setComputePipelineState:self.boostPipeline];
+    [enc setTexture:srcTex atIndex:0];
+    [enc setTexture:self.boostTexture atIndex:1];
+    [enc setBytes:&params length:sizeof(params) atIndex:0];
+
+    NSUInteger tw = MIN((NSUInteger)16, MAX((NSUInteger)1, self.boostPipeline.threadExecutionWidth));
+    NSUInteger th = MIN((NSUInteger)16, MAX((NSUInteger)1, self.boostPipeline.maxTotalThreadsPerThreadgroup / tw));
+    MTLSize tg = MTLSizeMake(tw, th, 1);
+    MTLSize grid = MTLSizeMake((w + tw - 1) / tw, (h + th - 1) / th, 1);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    return self.boostTexture;
+}
+
 - (BOOL)renderTexture:(id<MTLTexture>)inputTexture
            toDrawable:(id<CAMetalDrawable>)drawable
  renderPassDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor
@@ -975,8 +1204,15 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     if (viewY < 0) viewY = 0;
 
     int scaleType = (int)self.scaleMode;
-    MTLPixelFormat fmt = drawable.texture.pixelFormat;
+    MTLPixelFormat rawDrawableFmt = drawable.texture.pixelFormat;
+    MTLPixelFormat fmt = rawDrawableFmt;
+    BOOL drawableIsSRGB = (rawDrawableFmt == MTLPixelFormatBGRA8Unorm_sRGB || rawDrawableFmt == MTLPixelFormatRGBA8Unorm_sRGB);
+    if (drawableIsSRGB) {
+        // S3dapi's Draw3DTemplate sets MTLTextureUsageShaderWrite on _colorPixelFormat, which crashes Metal on _sRGB!
+        fmt = (rawDrawableFmt == MTLPixelFormatBGRA8Unorm_sRGB) ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm;
+    }
     int inType = (int)sourceFmt;
+    float boost = _atomicBrightnessBoost.load(std::memory_order_relaxed);
 
     // 2D -> 3D Upgrade: Use CoreML Depth Anything V2-Small on ANE (518x294 + temporal smoothing + GPU DIBR)
     // Generates an SBS stereo texture and feeds S3dapi with inType=1, bypassing S3dapi's heavy 66MB TFLite!
@@ -985,12 +1221,22 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         L3DDepthEngine *depthEngine = [L3DDepthEngine shared];
         [depthEngine prepareWithDevice:dev];
         depthSBSTex = [depthEngine synthesizeSBSTextureFromInput:inputTexture
-                                                        device:dev
-                                                      swapEyes:self.swapEyes
-                                                      plusMode:self.plusModeEnabled
-                                                 depthStrength:_atomicAiDepthStrength.load(std::memory_order_relaxed)];
+                                                         device:dev
+                                                       swapEyes:self.swapEyes
+                                                       plusMode:self.plusModeEnabled
+                                                  depthStrength:_atomicAiDepthStrength.load(std::memory_order_relaxed)
+                                                brightnessBoost:boost];
         if (depthSBSTex) {
+            _loggedDepthWarmupSkip = NO;
             inType = (int)L3DSourceFormatLR; // Feed pre-warped Full-SBS directly to S3dapi lenticular weaver!
+        } else {
+            // CRITICAL CRASH-C1 FIX: NEVER fall back to S3dapi inType=0 (loads 66MB TFLite model.bmd + GPU delegate
+            // concurrently with CoreML DepthAnythingV2Small -> Jetsam OOM kill!). Pass through 2D safely while warming up.
+            if (!_loggedDepthWarmupSkip) {
+                _loggedDepthWarmupSkip = YES;
+                L3DDiagLog(@"2D->3D DepthEngine warming up or unavailable; skipping S3dapi inType=0 fallback to prevent OOM");
+            }
+            return NO;
         }
     }
 
@@ -1015,18 +1261,55 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         return NO;
     }
 
-    // Ensure Depth32Float_Stencil8 (0x104) is attached for S3dapi's render pipeline
-    if (renderPassDescriptor.depthAttachment.texture == nil) {
-        id<MTLTexture> dsTex = [self depthStencilTextureForDevice:dev width:(NSUInteger)drawW height:(NSUInteger)drawH];
-        if (dsTex) {
-            renderPassDescriptor.depthAttachment.texture = dsTex;
-            renderPassDescriptor.depthAttachment.loadAction = MTLLoadActionClear;
-            renderPassDescriptor.depthAttachment.storeAction = MTLStoreActionDontCare;
-            renderPassDescriptor.depthAttachment.clearDepth = 1.0;
-            renderPassDescriptor.stencilAttachment.texture = dsTex;
-            renderPassDescriptor.stencilAttachment.loadAction = MTLLoadActionClear;
-            renderPassDescriptor.stencilAttachment.storeAction = MTLStoreActionDontCare;
+    // Copy renderPassDescriptor so we never mutate caller's descriptor
+    MTLRenderPassDescriptor *rpd = [renderPassDescriptor copy];
+    if (!rpd) {
+        [self.renderLock unlock];
+        return NO;
+    }
+
+    // If drawable is _sRGB, bind a non-sRGB texture view as colorAttachments[0] to match linear pipeline fmt
+    if (drawableIsSRGB) {
+        if (drawable.texture.usage & MTLTextureUsagePixelFormatView) {
+            id<MTLTexture> nonSRGBTarget = [drawable.texture newTextureViewWithPixelFormat:fmt];
+            if (nonSRGBTarget) {
+                rpd.colorAttachments[0].texture = nonSRGBTarget;
+            } else {
+                [self.renderLock unlock];
+                return NO;
+            }
+        } else {
+            // Cannot safely render S3dapi's ShaderWrite pipeline onto an _sRGB drawable without PixelFormatView
+            [self.renderLock unlock];
+            return NO;
         }
+    }
+
+    // CRITICAL CRASH-C4 FIX: Ensure BOTH depthAttachment and stencilAttachment are Depth32Float_Stencil8 (0x104)
+    // AND match exact drawable dimensions (drawW x drawH) for S3dapi's hardcoded render pipeline!
+    id<MTLTexture> curDepth = rpd.depthAttachment.texture;
+    id<MTLTexture> curStencil = rpd.stencilAttachment.texture;
+    BOOL depthValid = (curDepth &&
+                       curDepth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
+                       (int)curDepth.width == drawW &&
+                       (int)curDepth.height == drawH);
+    BOOL stencilValid = (curStencil &&
+                         curStencil.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
+                         (int)curStencil.width == drawW &&
+                         (int)curStencil.height == drawH);
+    if (!depthValid || !stencilValid) {
+        id<MTLTexture> dsTex = [self depthStencilTextureForDevice:dev width:(NSUInteger)drawW height:(NSUInteger)drawH];
+        if (!dsTex) {
+            [self.renderLock unlock];
+            return NO;
+        }
+        rpd.depthAttachment.texture = dsTex;
+        rpd.depthAttachment.loadAction = MTLLoadActionClear;
+        rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+        rpd.depthAttachment.clearDepth = 1.0;
+        rpd.stencilAttachment.texture = dsTex;
+        rpd.stencilAttachment.loadAction = MTLLoadActionClear;
+        rpd.stencilAttachment.storeAction = MTLStoreActionDontCare;
     }
 
     BOOL pixelFormatChanged = (self.lastConfiguredPixelFormat != MTLPixelFormatInvalid &&
@@ -1034,7 +1317,9 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     if (pixelFormatChanged) {
         // S3dapi's SetTextureMixParam skips iOSMetal3D startWithParam:...colorPixelFormat: once _iOSMetal3D != nil!
         // Rebuild MS3DApi cleanly when switching drawable pixel formats (e.g. BGRA8Unorm <-> RGBA16Float).
-        L3DDiagLog(@"PixelFormat changed %lu -> %lu; rebuilding MS3DApi instance",
+        // CRITICAL CRASH-C3 FIX: Never call shutDown synchronously while eyeTrackQueue / VIDetectEyes may be active!
+        // Retire oldApi asynchronously on serial eyeTrackQueue after draining camera & in-flight GPU work.
+        L3DDiagLog(@"PixelFormat changed %lu -> %lu; rebuilding MS3DApi instance safely",
                    (unsigned long)self.lastConfiguredPixelFormat, (unsigned long)fmt);
         id<L3DMS3DApiProtocol> oldApi = self.api;
         self.api = nil;
@@ -1043,8 +1328,15 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         self.lastConfiguredPixelFormat = MTLPixelFormatInvalid;
         [self.renderLock unlock];
         if (oldApi) {
-            if ([oldApi respondsToSelector:@selector(closeDetectEyes)]) [oldApi closeDetectEyes];
-            if ([oldApi respondsToSelector:@selector(shutDown)]) [oldApi shutDown];
+            dispatch_async(self.eyeTrackQueue, ^{
+                @try {
+                    if ([oldApi respondsToSelector:@selector(closeDetectEyes)]) [oldApi closeDetectEyes];
+                    usleep(150000); // Allow VIDetectEyes async stopRunning & in-flight Metal CB to drain
+                    if ([oldApi respondsToSelector:@selector(shutDown)]) [oldApi shutDown];
+                } @catch (NSException *ex) {
+                    L3DDiagLog(@"Safe oldApi retire exception: %@", ex.reason);
+                }
+            });
         }
         if (![self ensureInitializedWithDevice:dev]) {
             return NO;
@@ -1083,9 +1375,9 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
                                      outscaleType:mixScaleType
                                       orientation:orientation
                                  colorPixelFormat:fmt];
-        L3DDiagLog(@"SetTextureMixParam ret=%d backend=%@ in=%dx%d drw=%dx%d scr=%dx%d view=(%d,%d,%dx%d) fmt=%lu ori=%d sc=%d inType=%d swap=%d",
+        L3DDiagLog(@"SetTextureMixParam ret=%d backend=%@ in=%dx%d drw=%dx%d scr=%dx%d view=(%d,%d,%dx%d) fmt=%lu ori=%d sc=%d inType=%d swap=%d boost=%.2f",
                    mixRet, backendName, inW, inH, drawW, drawH, screenW, screenH,
-                   viewX, viewY, viewW, viewH, (unsigned long)fmt, orientation, mixScaleType, inType, (int)self.swapEyes);
+                   viewX, viewY, viewW, viewH, (unsigned long)fmt, orientation, mixScaleType, inType, (int)self.swapEyes, boost);
         self.lastDrawW = drawW;
         self.lastDrawH = drawH;
         self.lastScaleType = mixScaleType;
@@ -1114,20 +1406,27 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 
     id<MTLTexture> texToRender = inputTexture;
     if (depthSBSTex) {
-        // Depth Anything V2 DIBR shader already applied swapEyes with zero extra blit cost
+        // Depth Anything V2 DIBR shader already applied swapEyes + brightnessBoost + sRGB fix
         texToRender = depthSBSTex;
     } else if (!forCalibMode) {
         texToRender = [self swapEyesTextureIfNeeded:inputTexture device:dev sourceFmt:sourceFmt];
+        texToRender = [self preprocessTextureForBrightnessAndSRGB:texToRender device:dev boost:boost];
     }
 
-    [self.api setDrawable:drawable renderPassDescriptor:renderPassDescriptor];
-    int res = [self.api RenderByTextureId:texToRender
-                            inTextureType:inType
-                                    viewX:viewX
-                                    viewY:viewY
-                                    viewW:renderViewW
-                                    viewH:viewH];
-    [self.api setDrawable:nil renderPassDescriptor:nil];
+    int res = -1;
+    @try {
+        [self.api setDrawable:drawable renderPassDescriptor:rpd];
+        res = [self.api RenderByTextureId:texToRender
+                              inTextureType:inType
+                                      viewX:viewX
+                                      viewY:viewY
+                                      viewW:renderViewW
+                                      viewH:viewH];
+        [self.api setDrawable:nil renderPassDescriptor:nil];
+    } @catch (NSException *ex) {
+        L3DDiagLog(@"RenderByTextureId exception: %@ (%@)", ex.name, ex.reason);
+        res = -1;
+    }
 
     if (res >= 0) {
         self.lastRenderedTexture = texToRender;
@@ -1195,6 +1494,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     }
     [self refreshSurfaceWatchTimer];
     L3DApplyEffectiveIdleTimerDisabled(displayFormat == L3DDisplayFormat3D);
+    [self syncAutoScreenBrightness];
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
     });
@@ -1252,6 +1552,28 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     }
 }
 
+- (void)setBrightnessBoost:(float)brightnessBoost {
+    [self setBrightnessBoost:brightnessBoost persist:YES];
+}
+
+- (void)setBrightnessBoost:(float)brightnessBoost persist:(BOOL)persist {
+    float clamped = MAX(1.0f, MIN(1.5f, brightnessBoost));
+    _brightnessBoost = clamped;
+    _atomicBrightnessBoost.store(clamped, std::memory_order_relaxed);
+    if (persist) {
+        [self saveSharedPreferences];
+        L3DDiagLog(@"BrightnessBoost -> %.2f", clamped);
+    }
+}
+
+- (void)setAutoBrightnessEnabled:(BOOL)autoBrightnessEnabled {
+    if (_autoBrightnessEnabled == autoBrightnessEnabled) return;
+    _autoBrightnessEnabled = autoBrightnessEnabled;
+    [self saveSharedPreferences];
+    [self syncAutoScreenBrightness];
+    L3DDiagLog(@"AutoBrightnessEnabled -> %d", (int)autoBrightnessEnabled);
+}
+
 - (void)setEyeTrackingEnabled:(BOOL)eyeTrackingEnabled {
     _eyeTrackingEnabled = eyeTrackingEnabled;
     [self updateEyeTrackingState];
@@ -1281,11 +1603,14 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     if (_plusModeEnabled == plusModeEnabled) return;
     _plusModeEnabled = plusModeEnabled;
     [self saveSharedPreferences];
+    [self syncAutoScreenBrightness];
     dispatch_async(self.eyeTrackQueue, ^{
+        [self.renderLock lock];
         id<L3DMS3DApiProtocol> api = self.api;
         if (api && [api respondsToSelector:@selector(setPlusMode:)]) {
             [api setPlusMode:plusModeEnabled];
         }
+        [self.renderLock unlock];
     });
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
@@ -1302,6 +1627,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     [self updateEyeTrackingState];
     [self refreshSurfaceWatchTimer];
     L3DApplyEffectiveIdleTimerDisabled(self.isActive);
+    [self syncAutoScreenBrightness];
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
     });
@@ -1313,6 +1639,16 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
                       !self.isCalibrating);
     dispatch_async(self.eyeTrackQueue, ^{
         if (shouldRun) {
+            // CRITICAL CRASH-C2 FIX: Never call AVCaptureDevice camera APIs if host Info.plist lacks NSCameraUsageDescription (TCC SIGABRT!)
+            NSString *camDesc = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSCameraUsageDescription"];
+            if (![camDesc isKindOfClass:[NSString class]] || camDesc.length == 0) {
+                if (!self->_loggedMissingCameraUsageDesc) {
+                    self->_loggedMissingCameraUsageDesc = YES;
+                    L3DDiagLog(@"Host bundle lacks NSCameraUsageDescription; skipping eye tracking to avoid iOS TCC crash");
+                }
+                self.eyeTrackStatus = 0;
+                return;
+            }
             AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
             if (auth == AVAuthorizationStatusNotDetermined) {
                 [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
@@ -1327,9 +1663,33 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         id<L3DMS3DApiProtocol> api = self.api;
         if (!api) return;
         if (shouldRun) {
-            if ([api respondsToSelector:@selector(openDetectEyes)]) [api openDetectEyes];
+            if ([api respondsToSelector:@selector(openDetectEyes)]) {
+                tlsInOpenDetectEyes = YES;
+                @try {
+                    try {
+                        [api openDetectEyes];
+                    } catch (const std::exception &e) {
+                        L3DDiagLog(@"openDetectEyes C++ exception: %s", e.what());
+                    } catch (...) {
+                        L3DDiagLog(@"openDetectEyes unknown C++ exception");
+                    }
+                } @catch (NSException *ex) {
+                    L3DDiagLog(@"openDetectEyes NSException: %@ (%@)", ex.name, ex.reason);
+                }
+                tlsInOpenDetectEyes = NO;
+            }
         } else {
-            if ([api respondsToSelector:@selector(closeDetectEyes)]) [api closeDetectEyes];
+            if ([api respondsToSelector:@selector(closeDetectEyes)]) {
+                @try {
+                    try {
+                        [api closeDetectEyes];
+                    } catch (...) {
+                        L3DDiagLog(@"closeDetectEyes C++ exception");
+                    }
+                } @catch (NSException *ex) {
+                    L3DDiagLog(@"closeDetectEyes NSException: %@ (%@)", ex.name, ex.reason);
+                }
+            }
             self.eyeTrackStatus = 0;
         }
     });
@@ -1339,10 +1699,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 
 - (void)operatePanoramaRatioX:(float)rx ratioY:(float)ry fov:(float)fov {
     dispatch_async(self.eyeTrackQueue, ^{
+        [self.renderLock lock];
         id<L3DMS3DApiProtocol> api = self.api;
         if (api && [api respondsToSelector:@selector(swipeGesture:ratioY:fov:)]) {
             [api swipeGesture:rx ratioY:ry fov:fov];
         }
+        [self.renderLock unlock];
     });
 }
 

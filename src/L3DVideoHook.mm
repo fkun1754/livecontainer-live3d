@@ -312,6 +312,8 @@ struct L3DOverlayGeomSnapshot {
     CGFloat onScreenArea = 0.0;
     CGFloat contentsScale = 0.0;
     L3DSourceFormat lastSourceFormat = L3DSourceFormat2D;
+    CGFloat ownerAngle = 0.0;
+    BOOL isOwnerRotated90 = NO;
     BOOL isLandscape = NO;
     BOOL isVisible = NO;
     BOOL isOnScreen = NO;
@@ -375,6 +377,7 @@ struct L3DOverlayGeomSnapshot {
 @property (nonatomic, strong, nullable) CIContext *ciContext;
 @property (nonatomic, assign) CVMetalTextureCacheRef textureCache;
 @property (nonatomic, assign) CGColorSpaceRef srgbSpace;
+@property (nonatomic, assign) CGColorSpaceRef displayP3Space;
 
 // Hardware VideoToolbox session for compressed CMSampleBuffer streams (Moonlight H.264/HEVC/AV1!)
 @property (nonatomic, assign) VTDecompressionSessionRef vtSession;
@@ -412,7 +415,10 @@ struct L3DOverlayGeomSnapshot {
                             ownerLayer:(CALayer *)ownerLayer
                                backend:(NSString *)backend;
 - (void)enqueueCompressedSampleBuffer:(CMSampleBufferRef)sampleBuffer ontoOwnerLayer:(CALayer *)ownerLayer backend:(NSString *)backend;
-- (void)submitGLTexture:(id<MTLTexture>)tex ontoOwnerLayer:(CALayer *)ownerLayer token:(uint64_t)token;
+- (void)submitGLTexture:(id<MTLTexture>)tex
+          keepAliveSlot:(nullable L3DGLInteropSlot *)keepAliveSlot
+         ontoOwnerLayer:(CALayer *)ownerLayer
+                  token:(uint64_t)token;
 - (nullable id<MTLTexture>)reusableTextureForOwner:(CALayer *)owner width:(NSUInteger)w height:(NSUInteger)h format:(MTLPixelFormat)fmt;
 - (void)scanAllWindowsForVideoLayers;
 - (void)maintainActiveOverlays;
@@ -420,6 +426,23 @@ struct L3DOverlayGeomSnapshot {
 - (void)hideAllOverlaysNow;
 - (void)teardownVTSessionLocked;
 @end
+
+static constexpr OSType L3DFourCC(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+    return ((OSType)a << 24) | ((OSType)b << 16) | ((OSType)c << 8) | (OSType)d;
+}
+
+static BOOL L3DIsHDR10BitPixelFormat(OSType pixFmt) {
+    return (pixFmt == L3DFourCC('p', '0', '1', '0') ||
+            pixFmt == L3DFourCC('x', '4', '2', '0') ||
+            pixFmt == L3DFourCC('x', 'f', '2', '0') ||
+            pixFmt == L3DFourCC('x', '4', '2', '2') ||
+            pixFmt == L3DFourCC('x', 'f', '2', '2') ||
+            pixFmt == L3DFourCC('x', '4', '4', '4') ||
+            pixFmt == L3DFourCC('x', 'f', '4', '4') ||
+            pixFmt == L3DFourCC('L', '1', '0', 'r') ||
+            pixFmt == L3DFourCC('l', '1', '0', 'r') ||
+            pixFmt == L3DFourCC('R', 'G', 'h', 'A'));
+}
 
 static BOOL L3DIsSyncSampleBuffer(CMSampleBufferRef sb) {
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sb, false);
@@ -572,6 +595,10 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
         if (!_srgbSpace) {
             _srgbSpace = CGColorSpaceCreateDeviceRGB();
         }
+        _displayP3Space = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+        if (!_displayP3Space && _srgbSpace) {
+            _displayP3Space = CGColorSpaceRetain(_srgbSpace);
+        }
         if (_device) {
             _convQueue = [_device newCommandQueue];
             // Keep default linear working color space so HDR/P010/BT.2020 tone-maps cleanly into sRGB.
@@ -589,6 +616,10 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     if (_textureCache) {
         CFRelease(_textureCache);
         _textureCache = NULL;
+    }
+    if (_displayP3Space) {
+        CGColorSpaceRelease(_displayP3Space);
+        _displayP3Space = NULL;
     }
     if (_srgbSpace) {
         CGColorSpaceRelease(_srgbSpace);
@@ -1117,6 +1148,9 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
         overlay = [CAMetalLayer layer];
         overlay.device = self.device;
         overlay.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        if (self.displayP3Space) {
+            overlay.colorspace = self.displayP3Space;
+        }
         overlay.framebufferOnly = NO;
         overlay.opaque = YES;
         overlay.allowsNextDrawableTimeout = YES;
@@ -1340,30 +1374,65 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
         snappedOverlayFrame = targetFrame;
     }
 
-    // Detect 90°/270° rotated ownerLayer relative to rootLayer so targetDrawableSize matches overlay's local axes.
+    // Detect ±90° rotated ownerLayer relative to rootLayer:
+    // NEVER swap targetDrawableSize to (pxH, pxW) while leaving overlay rotated 90° relative to physical ridges!
+    // Instead counter-rotate overlay.transform so overlay's local axes remain parallel to rootLayer physical axes,
+    // and keep targetDrawableSize = (pxW, pxH) matching finalRectPx 1:1.
     CGPoint p0 = [ownerLayer convertPoint:CGPointZero toLayer:rootLayer];
     CGPoint pX = [ownerLayer convertPoint:CGPointMake(1.0, 0.0) toLayer:rootLayer];
     CGPoint pY = [ownerLayer convertPoint:CGPointMake(0.0, 1.0) toLayer:rootLayer];
     CGPoint vx = CGPointMake(pX.x - p0.x, pX.y - p0.y);
     CGPoint vy = CGPointMake(pY.x - p0.x, pY.y - p0.y);
     BOOL isOwnerRotated90 = (fabs(vx.y) > fabs(vx.x) && fabs(vy.x) > fabs(vy.y));
-    CGSize targetDrawableSize = isOwnerRotated90 ? CGSizeMake(pxH, pxW) : CGSizeMake(pxW, pxH);
+    CGSize targetDrawableSize = CGSizeMake(pxW, pxH);
 
-    // Only update CoreAnimation frame/hidden on main thread; serialize drawableSize updates
+    CGFloat ownerAngle = atan2(vx.y, vx.x);
+    CATransform3D desiredTransform = isOwnerRotated90
+                                         ? CATransform3DMakeRotation(-ownerAngle, 0.0, 0.0, 1.0)
+                                         : CATransform3DIdentity;
+    CATransform3D curT = overlay.transform;
+    BOOL transformDiff = (fabs(curT.m11 - desiredTransform.m11) > 1e-4 ||
+                          fabs(curT.m12 - desiredTransform.m12) > 1e-4 ||
+                          fabs(curT.m21 - desiredTransform.m21) > 1e-4 ||
+                          fabs(curT.m22 - desiredTransform.m22) > 1e-4);
+
+    CGRect desiredBounds = CGRectMake(0.0, 0.0, pxW / scale, pxH / scale);
+    CGPoint desiredPos = CGPointMake(CGRectGetMidX(snappedOverlayFrame), CGRectGetMidY(snappedOverlayFrame));
+    BOOL geomDiff = NO;
+    if (isOwnerRotated90) {
+        geomDiff = (fabs(overlay.bounds.origin.x - desiredBounds.origin.x) > 0.05 ||
+                    fabs(overlay.bounds.origin.y - desiredBounds.origin.y) > 0.05 ||
+                    fabs(overlay.bounds.size.width - desiredBounds.size.width) > 0.05 ||
+                    fabs(overlay.bounds.size.height - desiredBounds.size.height) > 0.05 ||
+                    fabs(overlay.position.x - desiredPos.x) > 0.05 ||
+                    fabs(overlay.position.y - desiredPos.y) > 0.05);
+    } else {
+        geomDiff = (fabs(overlay.frame.origin.x - snappedOverlayFrame.origin.x) > 0.05 ||
+                    fabs(overlay.frame.origin.y - snappedOverlayFrame.origin.y) > 0.05 ||
+                    fabs(overlay.frame.size.width - snappedOverlayFrame.size.width) > 0.05 ||
+                    fabs(overlay.frame.size.height - snappedOverlayFrame.size.height) > 0.05);
+    }
+
+    // Only update CoreAnimation geometry/hidden on main thread; serialize drawableSize updates
     // on renderQueue right before nextDrawable so resize/rotation NEVER races with Metal!
-    BOOL frameDiff = (fabs(overlay.frame.origin.x - snappedOverlayFrame.origin.x) > 0.05 ||
-                      fabs(overlay.frame.origin.y - snappedOverlayFrame.origin.y) > 0.05 ||
-                      fabs(overlay.frame.size.width - snappedOverlayFrame.size.width) > 0.05 ||
-                      fabs(overlay.frame.size.height - snappedOverlayFrame.size.height) > 0.05);
-    BOOL needsLayerUpdate = (overlay.hidden || frameDiff || overlay.contentsScale != scale);
+    BOOL needsLayerUpdate = (overlay.hidden || transformDiff || geomDiff || overlay.contentsScale != scale);
     if (needsLayerUpdate) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         overlay.hidden = NO;
-        overlay.frame = snappedOverlayFrame;
+        if (isOwnerRotated90) {
+            overlay.transform = desiredTransform;
+            overlay.bounds = desiredBounds;
+            overlay.position = desiredPos;
+        } else {
+            overlay.transform = CATransform3DIdentity;
+            overlay.frame = snappedOverlayFrame;
+        }
         overlay.contentsScale = scale;
         [CATransaction commit];
     }
+
+    CGRect syncedOverlayFrame = isOwnerRotated90 ? overlay.frame : snappedOverlayFrame;
 
     L3DRefreshCachedScreenOrientation();
     BOOL isLand = L3DCurrentScreenIsLandscape(rootLayer.bounds.size.width, rootLayer.bounds.size.height);
@@ -1375,9 +1444,11 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
         s->onScreenArea = visArea;
         s->targetDrawableSize = targetDrawableSize;
         s->rectPx = finalRectPx;
-        s->lastOverlayFrame = snappedOverlayFrame;
+        s->lastOverlayFrame = syncedOverlayFrame;
         s->lastVideoRect = videoRect;
         s->lastSourceFormat = srcFmt;
+        s->ownerAngle = ownerAngle;
+        s->isOwnerRotated90 = isOwnerRotated90;
         s->isLandscape = isLand;
         s->isOnScreen = onScreen;
         s->isVisible = YES;
@@ -1387,7 +1458,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
 }
 
 - (nullable id<MTLTexture>)reusableTextureForOwner:(CALayer *)owner width:(NSUInteger)w height:(NSUInteger)h format:(MTLPixelFormat)fmt {
-    if (!owner || !self.device || w < 2 || h < 2) return nil;
+    if (!owner || !self.device || w < 2 || h < 2 || w > 8192 || h > 8192) return nil;
     // 3-slot ring buffer prevents overwrites from racing with S3dapi's async GPU texture read!
     [self.convTexLock lock];
     L3DVideoTexRing *ring = objc_getAssociatedObject(owner, kL3DConvTextureKey);
@@ -1443,13 +1514,23 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     @autoreleasepool {
         // Serialize drawableSize updates strictly on renderQueue right before nextDrawable!
         // Exact 0.5px tolerance ensures 1:1 physical pixel mapping (never stretches lenticular mask!)
-        CGFloat szW = (targetDrawableSize.width >= 2.0) ? targetDrawableSize.width : rectPx.size.width;
-        CGFloat szH = (targetDrawableSize.height >= 2.0) ? targetDrawableSize.height : rectPx.size.height;
-        CGSize targetSz = CGSizeMake(MAX(2.0, round(szW)), MAX(2.0, round(szH)));
-        if (targetSz.width >= 2.0 && targetSz.height >= 2.0 &&
-            (fabs(overlay.drawableSize.width - targetSz.width) >= 0.5 ||
-             fabs(overlay.drawableSize.height - targetSz.height) >= 0.5)) {
+        CGFloat szW = (isfinite(targetDrawableSize.width) && targetDrawableSize.width >= 2.0)
+                          ? targetDrawableSize.width
+                          : rectPx.size.width;
+        CGFloat szH = (isfinite(targetDrawableSize.height) && targetDrawableSize.height >= 2.0)
+                          ? targetDrawableSize.height
+                          : rectPx.size.height;
+        if (!isfinite(szW) || !isfinite(szH) || szW < 2.0 || szH < 2.0) {
+            return;
+        }
+        CGSize targetSz = CGSizeMake(MIN(8192.0, MAX(2.0, round(szW))),
+                                     MIN(8192.0, MAX(2.0, round(szH))));
+        if (fabs(overlay.drawableSize.width - targetSz.width) >= 0.5 ||
+            fabs(overlay.drawableSize.height - targetSz.height) >= 0.5) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
             overlay.drawableSize = targetSz;
+            [CATransaction commit];
         }
 
         id<CAMetalDrawable> drawable = [overlay nextDrawable];
@@ -1559,27 +1640,39 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
                                                        height:outH
                                                        format:MTLPixelFormatBGRA8Unorm];
         if (dstTex) {
-            CIImage *ci = [CIImage imageWithCVPixelBuffer:pixelBuffer];
-            if (orientation != kCGImagePropertyOrientationUp) {
-                ci = [ci imageByApplyingOrientation:(int)orientation];
+            NSDictionary<CIImageOption, id> *ciOpts = nil;
+            if (L3DIsHDR10BitPixelFormat(pixFmt)) {
+                if (@available(iOS 14.1, *)) {
+                    ciOpts = @{ kCIImageToneMapHDRtoSDR: @YES };
+                }
             }
-            CGRect ext = ci.extent;
-            if (ext.origin.x != 0.0 || ext.origin.y != 0.0) {
-                ci = [ci imageByApplyingTransform:CGAffineTransformMakeTranslation(-ext.origin.x, -ext.origin.y)];
-            }
-            CGAffineTransform flip = CGAffineTransformMakeScale(1.0, -1.0);
-            flip = CGAffineTransformTranslate(flip, 0.0, -(CGFloat)outH);
-            ci = [ci imageByApplyingTransform:flip];
+            CIImage *ci = ciOpts
+                              ? [CIImage imageWithCVPixelBuffer:pixelBuffer options:ciOpts]
+                              : [CIImage imageWithCVPixelBuffer:pixelBuffer];
+            if (ci) {
+                if (orientation != kCGImagePropertyOrientationUp) {
+                    ci = [ci imageByApplyingOrientation:(int)orientation];
+                }
+                CGRect ext = ci.extent;
+                if (ext.origin.x != 0.0 || ext.origin.y != 0.0) {
+                    ci = [ci imageByApplyingTransform:CGAffineTransformMakeTranslation(-ext.origin.x, -ext.origin.y)];
+                }
+                CGAffineTransform flip = CGAffineTransformMakeScale(1.0, -1.0);
+                flip = CGAffineTransformTranslate(flip, 0.0, -(CGFloat)outH);
+                ci = [ci imageByApplyingTransform:flip];
 
-            id<MTLCommandBuffer> cb = [self.convQueue commandBuffer];
-            [self.ciContext render:ci
-                      toMTLTexture:dstTex
-                     commandBuffer:cb
-                            bounds:CGRectMake(0, 0, (CGFloat)outW, (CGFloat)outH)
-                        colorSpace:self.srgbSpace];
-            [cb commit];
-            [cb waitUntilCompleted];
-            inputTex = dstTex;
+                id<MTLCommandBuffer> cb = [self.convQueue commandBuffer];
+                if (cb) {
+                    [self.ciContext render:ci
+                              toMTLTexture:dstTex
+                             commandBuffer:cb
+                                    bounds:CGRectMake(0, 0, (CGFloat)outW, (CGFloat)outH)
+                                colorSpace:self.srgbSpace];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    inputTex = dstTex;
+                }
+            }
         }
     }
 
@@ -1594,7 +1687,10 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     }
 }
 
-- (void)submitGLTexture:(id<MTLTexture>)tex ontoOwnerLayer:(CALayer *)ownerLayer token:(uint64_t)token {
+- (void)submitGLTexture:(id<MTLTexture>)tex
+          keepAliveSlot:(nullable L3DGLInteropSlot *)keepAliveSlot
+         ontoOwnerLayer:(CALayer *)ownerLayer
+                  token:(uint64_t)token {
     if (!tex || !ownerLayer || ![L3DEngine shared].isActive) {
         gGLInFlightGate.release(token);
         return;
@@ -1638,6 +1734,9 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
                                           isLandscape:isLand
                                            ownerLayer:ownerLayer
                                               backend:@"OpenGL"];
+                if (keepAliveSlot) {
+                    (void)keepAliveSlot.metalTexture;
+                }
                 gGLInFlightGate.release(token);
             });
         });
@@ -1655,6 +1754,9 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
                                   isLandscape:isLand
                                    ownerLayer:ownerLayer
                                       backend:@"OpenGL"];
+        if (keepAliveSlot) {
+            (void)keepAliveSlot.metalTexture;
+        }
         gGLInFlightGate.release(token);
     });
 }
@@ -1870,24 +1972,35 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
                 } else if (curSrcFmt == L3DSourceFormat2D) {
                     CGRect vr = ((AVPlayerLayer *)owner).videoRect;
                     if (!CGRectIsEmpty(vr) && vr.size.width >= 20 && vr.size.height >= 20) {
-                        if (fabs(vr.origin.x - snap.lastVideoRect.origin.x) > 0.5 ||
-                            fabs(vr.origin.y - snap.lastVideoRect.origin.y) > 0.5 ||
-                            fabs(vr.size.width - snap.lastVideoRect.size.width) > 0.5 ||
-                            fabs(vr.size.height - snap.lastVideoRect.size.height) > 0.5) {
+                        if (fabs(vr.origin.x - snap.lastVideoRect.origin.x) > 0.15 ||
+                            fabs(vr.origin.y - snap.lastVideoRect.origin.y) > 0.15 ||
+                            fabs(vr.size.width - snap.lastVideoRect.size.width) > 0.15 ||
+                            fabs(vr.size.height - snap.lastVideoRect.size.height) > 0.15) {
                             targetChanged = YES;
                         }
                     }
                 }
             }
+            CGPoint mp0 = [owner convertPoint:CGPointZero toLayer:rootLay];
+            CGPoint mpX = [owner convertPoint:CGPointMake(1.0, 0.0) toLayer:rootLay];
+            CGPoint mpY = [owner convertPoint:CGPointMake(0.0, 1.0) toLayer:rootLay];
+            CGPoint mvx = CGPointMake(mpX.x - mp0.x, mpX.y - mp0.y);
+            CGPoint mvy = CGPointMake(mpY.x - mp0.x, mpY.y - mp0.y);
+            BOOL curRot90 = (fabs(mvx.y) > fabs(mvx.x) && fabs(mvy.x) > fabs(mvy.y));
+            CGFloat curAngle = atan2(mvx.y, mvx.x);
+            BOOL rotChanged = (curRot90 != snap.isOwnerRotated90 ||
+                               (curRot90 && (fabs(cos(curAngle) - cos(snap.ownerAngle)) > 0.01 ||
+                                             fabs(sin(curAngle) - sin(snap.ownerAngle)) > 0.01)));
             BOOL geomChanged = (targetChanged ||
+                                rotChanged ||
                                 fabs(rInWin.origin.x - snap.rectInWindow.origin.x) > 0.10 ||
                                 fabs(rInWin.origin.y - snap.rectInWindow.origin.y) > 0.10 ||
                                 fabs(owner.bounds.size.width - snap.ownerBounds.size.width) > 0.10 ||
                                 fabs(owner.bounds.size.height - snap.ownerBounds.size.height) > 0.10 ||
-                                fabs(ov.frame.origin.x - snap.lastOverlayFrame.origin.x) > 0.40 ||
-                                fabs(ov.frame.origin.y - snap.lastOverlayFrame.origin.y) > 0.40 ||
-                                fabs(ov.frame.size.width - snap.lastOverlayFrame.size.width) > 0.40 ||
-                                fabs(ov.frame.size.height - snap.lastOverlayFrame.size.height) > 0.40 ||
+                                fabs(ov.frame.origin.x - snap.lastOverlayFrame.origin.x) > 0.15 ||
+                                fabs(ov.frame.origin.y - snap.lastOverlayFrame.origin.y) > 0.15 ||
+                                fabs(ov.frame.size.width - snap.lastOverlayFrame.size.width) > 0.15 ||
+                                fabs(ov.frame.size.height - snap.lastOverlayFrame.size.height) > 0.15 ||
                                 snap.isLandscape != curLand);
             if (geomChanged) {
                 [self syncOverlayFrameForLayer:owner createIfNeeded:NO];
@@ -2088,13 +2201,25 @@ static void swizzled_replaceCurrentItem(AVPlayer *self, SEL _cmd, AVPlayerItem *
 
 // MARK: - 2. AVSampleBufferDisplayLayer Hook (Moonlight H.264/HEVC/AV1 + KSPlayer + VideoToolbox!)
 
+static BOOL L3DIsMoonlightHostApp(void) {
+    if (NSClassFromString(@"VideoDecoderRenderer") != nil) {
+        return YES;
+    }
+    NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+    return (bid != nil && [bid localizedCaseInsensitiveContainsString:@"moonlight"]);
+}
+
 static IMP orig_sbdlStatus = NULL;
 static AVQueuedSampleBufferRenderingStatus swizzled_sbdlStatus(AVSampleBufferDisplayLayer *self, SEL _cmd) {
     if ([L3DEngine shared].isActive) {
         L3DLayerIDRState *idrState = objc_getAssociatedObject(self, kL3DLayerIDRStateKey);
-        if (idrState && idrState->pendingIDR.exchange(false, std::memory_order_acq_rel)) {
-            L3DDiagLog(@"One-shot IDR request triggered via AVSampleBufferDisplayLayer.status (%p)", self);
-            return AVQueuedSampleBufferRenderingStatusFailed;
+        if (idrState &&
+            idrState->pendingIDR.load(std::memory_order_acquire) &&
+            idrState->pendingIDR.exchange(false, std::memory_order_acq_rel)) {
+            if (L3DIsMoonlightHostApp()) {
+                L3DDiagLog(@"One-shot IDR request triggered via AVSampleBufferDisplayLayer.status (%p)", self);
+                return AVQueuedSampleBufferRenderingStatusFailed;
+            }
         }
     }
     return ((AVQueuedSampleBufferRenderingStatus (*)(id, SEL))orig_sbdlStatus)(self, _cmd);
@@ -2291,6 +2416,7 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx, NSUInteger target) {
     }
 
     id<MTLTexture> uploadTex = nil;
+    L3DGLInteropSlot *uploadSlot = nil;
     BOOL zeroCopyWaitFailed = NO;
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
         // Allow up to 2560 zero-copy GL capture for native 3D SBS/TB/VR; cap at 1280 (960 in AI 2D->3D).
@@ -2426,6 +2552,7 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx, NSUInteger target) {
                         }
                         if (syncOK) {
                             uploadTex = slot.metalTexture;
+                            uploadSlot = slot;
                             if (!ring.verifiedZeroCopy) {
                                 ring.verifiedZeroCopy = YES;
                                 L3DDiagLog(@"GL->Metal zero-copy interop ACTIVE: %dx%d -> %dx%d", w, h, capW, capH);
@@ -2595,7 +2722,10 @@ static void L3DCaptureCurrentRenderbuffer(EAGLContext *ctx, NSUInteger target) {
     while (glGetError() != GL_NO_ERROR) {}
 
     if (uploadTex) {
-        [[L3DVideoHookManager shared] submitGLTexture:uploadTex ontoOwnerLayer:glLayer token:token];
+        [[L3DVideoHookManager shared] submitGLTexture:uploadTex
+                                        keepAliveSlot:uploadSlot
+                                       ontoOwnerLayer:glLayer
+                                                token:token];
     } else {
         gGLInFlightGate.release(token);
     }

@@ -45,7 +45,8 @@ typedef NS_ENUM(NSInteger, L3DDepthLoadState) {
                                                   device:(id<MTLDevice>)device
                                                 swapEyes:(BOOL)swapEyes
                                                 plusMode:(BOOL)plusMode
-                                           depthStrength:(float)depthStrength;
+                                           depthStrength:(float)depthStrength
+                                         brightnessBoost:(float)brightnessBoost;
 
 @end
 

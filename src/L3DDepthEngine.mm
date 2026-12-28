@@ -23,6 +23,7 @@ struct PreprocessParams {
     float vMin;
     float uSpan;
     float vSpan;
+    float encodeSRGB;
 };
 
 struct TemporalParams {
@@ -37,12 +38,32 @@ struct TemporalParams {
     float vSpan;
 };
 
-struct DIBRParams {
-    float maxDisparity;  // Normalized horizontal shift (e.g. 0.022)
-    float convergence;   // Zero-parallax depth plane (0.0=far .. 1.0=near, default 0.45)
-    float swapSign;      // +1.0 normal L/R, -1.0 swapped R/L
-    float edgeMargin;    // Slight zoom margin to hide border disocclusion
+struct FlatSBSParams {
+    float brightnessBoost;
+    float encodeSRGB;
 };
+
+struct DIBRParams {
+    float maxDisparity;    // Normalized horizontal shift (e.g. 0.022)
+    float convergence;     // Zero-parallax depth plane (0.0=far .. 1.0=near, default 0.45)
+    float swapSign;        // +1.0 normal L/R, -1.0 swapped R/L
+    float edgeMargin;      // Slight zoom margin to hide border disocclusion
+    float brightnessBoost; // Clamped 1.0..1.5 soft perceptual lift
+    float encodeSRGB;      // 1.0 when input is sRGB without PixelFormatView
+};
+
+inline half3 l3d_apply_brightness(half3 rgb, float boost, float encodeSRGB) {
+    float3 c = clamp(float3(rgb), 0.0f, 1.0f);
+    if (encodeSRGB > 0.5f) {
+        c = select(float3(0.0f), pow(max(c, float3(1e-6f)), float3(1.0f / 2.2f)), c > float3(0.0f));
+    }
+    if (boost > 1.005f) {
+        float gammaExp = 1.0f / (1.0f + (boost - 1.0f) * 0.45f);
+        c = select(float3(0.0f), pow(max(c, float3(1e-6f)), float3(gammaExp)), c > float3(0.0f));
+        c = (c * boost) / (1.0f + (boost - 1.0f) * c);
+    }
+    return half3(clamp(c, 0.0f, 1.0f));
+}
 
 kernel void l3d_preprocess_resize(
     texture2d<half, access::sample> inTex [[texture(0)]],
@@ -61,11 +82,13 @@ kernel void l3d_preprocess_resize(
     // Aspect-preserving mapping into 518x294 model input with clean edge-clamp padding
     float2 modelSrcUV = clamp((uv - float2(p.uMin, p.vMin)) / float2(p.uSpan, p.vSpan), 0.0f, 1.0f);
     half4 mc = inTex.sample(s, modelSrcUV);
-    outBGRA.write(half4(mc.rgb, half(1.0)), gid);
+    half3 mcRGB = (p.encodeSRGB > 0.5f) ? l3d_apply_brightness(mc.rgb, 1.0f, 1.0f) : mc.rgb;
+    outBGRA.write(half4(mcRGB, half(1.0)), gid);
 
     // Luma buffer always covers full [0..1] of inputTexture to guide full-frame temporal filter
     half4 lc = inTex.sample(s, uv);
-    half luma = dot(lc.rgb, half3(0.299h, 0.587h, 0.114h));
+    half3 lcRGB = (p.encodeSRGB > 0.5f) ? l3d_apply_brightness(lc.rgb, 1.0f, 1.0f) : lc.rgb;
+    half luma = dot(lcRGB, half3(0.299h, 0.587h, 0.114h));
     outLuma.write(half4(luma, 0.0h, 0.0h, 1.0h), gid);
 }
 
@@ -141,6 +164,7 @@ kernel void l3d_temporal_smooth(
 kernel void l3d_flat_sbs(
     texture2d<half, access::sample> inColor [[texture(0)]],
     texture2d<half, access::write> outSBS [[texture(1)]],
+    constant FlatSBSParams &p [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]])
 {
     uint sbsW = outSBS.get_width();
@@ -152,7 +176,8 @@ kernel void l3d_flat_sbs(
     float2 uv = (float2(float(localX), float(gid.y)) + 0.5f) / float2(float(halfW), float(sbsH));
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
     half4 col = inColor.sample(s, uv);
-    outSBS.write(half4(col.rgb, half(1.0)), gid);
+    half3 rgb = l3d_apply_brightness(col.rgb, p.brightnessBoost, p.encodeSRGB);
+    outSBS.write(half4(rgb, half(1.0)), gid);
 }
 
 inline float l3d_shaped_rel(float d, float convergence) {
@@ -269,7 +294,8 @@ kernel void l3d_dibr_sbs(
     }
 
     half4 col = inColor.sample(s, sampleUV);
-    outSBS.write(half4(col.rgb, half(1.0)), gid);
+    half3 rgb = l3d_apply_brightness(col.rgb, p.brightnessBoost, p.encodeSRGB);
+    outSBS.write(half4(rgb, half(1.0)), gid);
 }
 )MSL";
 
@@ -278,6 +304,7 @@ struct L3DPreprocessParamsCPU {
     float vMin;
     float uSpan;
     float vSpan;
+    float encodeSRGB;
 };
 
 struct L3DTemporalParamsCPU {
@@ -292,11 +319,18 @@ struct L3DTemporalParamsCPU {
     float vSpan;
 };
 
+struct L3DFlatSBSParamsCPU {
+    float brightnessBoost;
+    float encodeSRGB;
+};
+
 struct L3DDIBRParamsCPU {
     float maxDisparity;
     float convergence;
     float swapSign;
     float edgeMargin;
+    float brightnessBoost;
+    float encodeSRGB;
 };
 
 @interface L3DDepthEngine ()
@@ -370,6 +404,25 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
     if (v > 65504.0f) v = 65504.0f;
     else if (v < -65504.0f) v = -65504.0f;
     return (__fp16)v;
+}
+
+static inline MTLSize L3DMakeThreadgroupSize(id<MTLComputePipelineState> pso) {
+    NSUInteger maxThreads = pso ? pso.maxTotalThreadsPerThreadgroup : 256;
+    if (maxThreads == 0) maxThreads = 1;
+    NSUInteger execW = pso ? pso.threadExecutionWidth : 16;
+    if (execW == 0) execW = 1;
+    NSUInteger w = MIN(execW, (NSUInteger)16);
+    if (w > maxThreads) w = maxThreads;
+    if (w == 0) w = 1;
+    NSUInteger h = MIN(maxThreads / w, (NSUInteger)16);
+    if (h == 0) h = 1;
+    return MTLSizeMake(w, h, 1);
+}
+
+static inline MTLSize L3DMakeThreadgroupGrid(NSUInteger width, NSUInteger height, MTLSize tg) {
+    NSUInteger gx = (width + tg.width - 1) / tg.width;
+    NSUInteger gy = (height + tg.height - 1) / tg.height;
+    return MTLSizeMake(MAX((NSUInteger)1, gx), MAX((NSUInteger)1, gy), 1);
 }
 } // namespace
 
@@ -742,10 +795,22 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
                                       (__bridge CFDictionaryRef)pbAttrs, &_inputPixelBuffer);
     if (cr != kCVReturnSuccess || !_inputPixelBuffer) return NO;
 
-    cr = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _texCache, _inputPixelBuffer, NULL,
+    NSDictionary *texAttrs = @{
+        (id)kCVMetalTextureUsage: @(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite),
+    };
+    cr = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _texCache, _inputPixelBuffer,
+                                                   (__bridge CFDictionaryRef)texAttrs,
                                                    MTLPixelFormatBGRA8Unorm, w, h, 0, &_inputCVMetalTex);
     if (cr != kCVReturnSuccess || !_inputCVMetalTex) return NO;
     self.inputMetalTex = CVMetalTextureGetTexture(_inputCVMetalTex);
+    if (!self.inputMetalTex || (self.inputMetalTex.usage & MTLTextureUsageShaderWrite) == 0) {
+        L3DDiagLog(@"DepthEngine: inputMetalTex missing MTLTextureUsageShaderWrite (usage=0x%lx)",
+                   (unsigned long)self.inputMetalTex.usage);
+        self.inputMetalTex = nil;
+        CFRelease(_inputCVMetalTex);
+        _inputCVMetalTex = NULL;
+        return NO;
+    }
 
     auto makeTex = ^id<MTLTexture>(MTLPixelFormat fmt, MTLTextureUsage usage, MTLStorageMode mode) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
@@ -780,6 +845,7 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
 - (void)runInferenceOnDepthQueueWithGroup:(dispatch_group_t)grp generation:(uint64_t)gen {
     @autoreleasepool {
         __block CVMetalTextureRef outCVTex = NULL;
+        __block CVPixelBufferRef outPB = NULL;
         void (^finishEarly)(void) = ^{
             if (outCVTex) {
                 CFRelease(outCVTex);
@@ -787,6 +853,10 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
                 if (self.texCache) {
                     CVMetalTextureCacheFlush(self.texCache, 0);
                 }
+            }
+            if (outPB) {
+                CVPixelBufferRelease(outPB);
+                outPB = NULL;
             }
             self->_inferInFlight.store(false, std::memory_order_release);
             dispatch_group_leave(grp);
@@ -799,20 +869,41 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
 
         NSUInteger mw = (NSUInteger)self.modelInputWidth;
         NSUInteger mh = (NSUInteger)self.modelInputHeight;
-        MTLSize tg = MTLSizeMake(16, 16, 1);
-        MTLSize grid = MTLSizeMake((mw + 15) / 16, (mh + 15) / 16, 1);
+        MTLSize tg = L3DMakeThreadgroupSize(self.temporalPSO);
+        MTLSize grid = L3DMakeThreadgroupGrid(mw, mh, tg);
 
         // 1. CoreML ANE Inference (CPU+ANE dedicated, zero GPU contention!)
         // inputPixelBuffer & currLumaTex were already populated by the combined render CB before dispatching!
         CFTimeInterval inferT0 = CACurrentMediaTime();
         NSError *err = nil;
-        MLFeatureValue *inVal = [MLFeatureValue featureValueWithPixelBuffer:self.inputPixelBuffer];
-        MLDictionaryFeatureProvider *provider = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{self.inputFeatureName: inVal} error:&err];
-        if (!provider || err) {
+        id<MLFeatureProvider> outProvider = nil;
+        BOOL caughtException = NO;
+        NSException *caughtEx = nil;
+        @try {
+            MLFeatureValue *inVal = [MLFeatureValue featureValueWithPixelBuffer:self.inputPixelBuffer];
+            if (inVal && self.inputFeatureName) {
+                MLDictionaryFeatureProvider *provider = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{self.inputFeatureName: inVal} error:&err];
+                if (provider && !err) {
+                    outProvider = [self.model predictionFromFeatures:provider error:&err];
+                }
+            }
+        } @catch (NSException *ex) {
+            caughtException = YES;
+            caughtEx = ex;
+        }
+        if (caughtException) {
+            self.consecutiveInferFailures += 1;
+            if (self.consecutiveInferFailures <= 3) {
+                L3DDiagLog(@"DepthEngine prediction exception (%lu): %@ - %@",
+                           (unsigned long)self.consecutiveInferFailures, caughtEx.name, caughtEx.reason);
+            }
+            if (self.consecutiveInferFailures >= 5) {
+                [self setEngineStatusNameSafe:@"ANE推理异常(回退官方)"];
+                _loadState.store((int)L3DDepthLoadStateFailed, std::memory_order_release);
+            }
             finishEarly();
             return;
         }
-        id<MLFeatureProvider> outProvider = [self.model predictionFromFeatures:provider error:&err];
         float inferMs = (float)((CACurrentMediaTime() - inferT0) * 1000.0);
         if (!outProvider || err) {
             self.consecutiveInferFailures += 1;
@@ -885,9 +976,19 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
 
                 __block BOOL uploadedOK = NO;
                 auto processRawPtr = ^(const void *rawBytes, NSInteger byteSize) {
-                    if (!rawBytes || !self.rawDepthTex) return;
-                    NSUInteger neededFP16Bytes = ((outH - 1) * rowStride + outW) * sizeof(__fp16);
-                    BOOL canDirect = (fastDirectFP16 && (byteSize <= 0 || (NSUInteger)byteSize >= neededFP16Bytes));
+                    if (!rawBytes || !self.rawDepthTex || byteSize < 0) return;
+                    if ((outH > 1 && rowStride > (NSUIntegerMax / (outH - 1))) ||
+                        (outW > 1 && colStride > (NSUIntegerMax / (outW - 1)))) {
+                        return;
+                    }
+                    uint64_t maxRowOff = (uint64_t)(outH - 1) * (uint64_t)rowStride;
+                    uint64_t maxColOff = (uint64_t)(outW - 1) * (uint64_t)colStride;
+                    if (maxRowOff > (UINT64_MAX - maxColOff - 1)) return;
+                    uint64_t neededElems = maxRowOff + maxColOff + 1;
+                    if (neededElems > (UINT64_MAX / sizeof(float))) return;
+                    uint64_t neededFP16Bytes = neededElems * sizeof(__fp16);
+                    uint64_t neededFP32Bytes = neededElems * sizeof(float);
+                    BOOL canDirect = (fastDirectFP16 && (byteSize == 0 || (uint64_t)byteSize >= neededFP16Bytes));
                     if (canDirect) {
                         // ZERO-LOOP direct FP16 upload to R16Float Metal texture (half bandwidth, saves ~3ms CPU!)
                         const __fp16 *src = (const __fp16 *)rawBytes;
@@ -907,6 +1008,11 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
                         size_t total = outW * outH;
                         self->_uploadHalfBuf.resize(total);
                         if (isFP16) {
+                            if (byteSize > 0 && (uint64_t)byteSize < neededFP16Bytes) {
+                                L3DDiagLog(@"DepthEngine: FP16 MLMultiArray byteSize=%ld < needed=%llu -> skipping frame",
+                                           (long)byteSize, (unsigned long long)neededFP16Bytes);
+                                return;
+                            }
                             const __fp16 *src = (const __fp16 *)rawBytes;
                             for (NSUInteger y = 0; y < outH; y++) {
                                 const __fp16 *sRow = src + y * rowStride;
@@ -916,6 +1022,11 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
                                 }
                             }
                         } else if (arr.dataType == MLMultiArrayDataTypeFloat32) {
+                            if (byteSize > 0 && (uint64_t)byteSize < neededFP32Bytes) {
+                                L3DDiagLog(@"DepthEngine: FP32 MLMultiArray byteSize=%ld < needed=%llu -> skipping frame",
+                                           (long)byteSize, (unsigned long long)neededFP32Bytes);
+                                return;
+                            }
                             const float *src = (const float *)rawBytes;
                             for (NSUInteger y = 0; y < outH; y++) {
                                 const float *sRow = src + y * rowStride;
@@ -925,6 +1036,9 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
                                 }
                             }
                         } else {
+                            if ((size_t)arr.count < total) {
+                                return;
+                            }
                             for (size_t i = 0; i < total; i++) {
                                 self->_uploadHalfBuf[i] = l3dFloatToClampedFP16([arr[i] floatValue]);
                             }
@@ -1023,6 +1137,12 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
                         if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, self.texCache, pb, NULL,
                                                                       MTLPixelFormatR16Float, outW, outH, 0, &outCVTex) == kCVReturnSuccess && outCVTex) {
                             rawDepthForShader = CVMetalTextureGetTexture(outCVTex);
+                            if (rawDepthForShader) {
+                                outPB = CVPixelBufferRetain(pb);
+                            } else {
+                                CFRelease(outCVTex);
+                                outCVTex = NULL;
+                            }
                         }
                         for (NSUInteger y = yStart; y < yEnd; y += stepY) {
                             const __fp16 *rowPtr = (const __fp16 *)((const uint8_t *)base + y * bpr);
@@ -1035,6 +1155,12 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
                         if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, self.texCache, pb, NULL,
                                                                       MTLPixelFormatR8Unorm, outW, outH, 0, &outCVTex) == kCVReturnSuccess && outCVTex) {
                             rawDepthForShader = CVMetalTextureGetTexture(outCVTex);
+                            if (rawDepthForShader) {
+                                outPB = CVPixelBufferRetain(pb);
+                            } else {
+                                CFRelease(outCVTex);
+                                outCVTex = NULL;
+                            }
                         }
                         for (NSUInteger y = yStart; y < yEnd; y += stepY) {
                             const uint8_t *rowPtr = (const uint8_t *)base + y * bpr;
@@ -1161,6 +1287,8 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
         id<MTLTexture> capturedSmooth = outSmooth;
         CVMetalTextureRef capturedCVTex = outCVTex;
         outCVTex = NULL;
+        CVPixelBufferRef capturedPB = outPB;
+        outPB = NULL;
         [tmpCB addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completedCB) {
             L3DDepthEngine *strongSelf = weakSelf;
             if (capturedCVTex) {
@@ -1168,6 +1296,9 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
                 if (strongSelf && strongSelf.texCache) {
                     CVMetalTextureCacheFlush(strongSelf.texCache, 0);
                 }
+            }
+            if (capturedPB) {
+                CVPixelBufferRelease(capturedPB);
             }
             if (strongSelf) {
                 if (completedCB.status != MTLCommandBufferStatusError) {
@@ -1241,7 +1372,8 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
                                                   device:(id<MTLDevice>)device
                                                 swapEyes:(BOOL)swapEyes
                                                 plusMode:(BOOL)plusMode
-                                           depthStrength:(float)depthStrength {
+                                           depthStrength:(float)depthStrength
+                                         brightnessBoost:(float)brightnessBoost {
     if (!inputTexture || !device) return nil;
 
     L3DScopedNSLock synthGuard(self.synthLock);
@@ -1258,10 +1390,10 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
         state = self.loadState;
     }
     if (state == L3DDepthLoadStateLoading) {
-        // ONLY emit warm-up l3d_flat_sbs while Loading and within 2.5s of load start
+        // ONLY emit warm-up l3d_flat_sbs while Loading and within 15.0s of load start
         double startT = _loadStartTime.load(std::memory_order_acquire);
         double elapsed = (startT > 0.0) ? (CACurrentMediaTime() - startT) : 0.0;
-        if (elapsed > 2.5) {
+        if (elapsed > 15.0) {
             return nil;
         }
         if (![self ensureShadersReadyForDevice:device]) {
@@ -1278,11 +1410,34 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
         [self resetTemporalHistory];
     }
 
+    // Fix sRGB 2.2x double-gamma crush: sample raw sRGB bits via non-sRGB view when supported,
+    // otherwise encode linear -> sRGB in shader before writing to non-sRGB BGRA8Unorm outputs.
+    id<MTLTexture> sampleTexture = inputTexture;
+    float encodeSRGB = 0.0f;
+    MTLPixelFormat inFmt = inputTexture.pixelFormat;
+    if (inFmt == MTLPixelFormatBGRA8Unorm_sRGB || inFmt == MTLPixelFormatRGBA8Unorm_sRGB) {
+        MTLPixelFormat nonSRGBFmt = (inFmt == MTLPixelFormatBGRA8Unorm_sRGB)
+            ? MTLPixelFormatBGRA8Unorm
+            : MTLPixelFormatRGBA8Unorm;
+        if ((inputTexture.usage & MTLTextureUsagePixelFormatView) != 0) {
+            id<MTLTexture> viewTex = [inputTexture newTextureViewWithPixelFormat:nonSRGBFmt];
+            if (viewTex) {
+                sampleTexture = viewTex;
+            } else {
+                encodeSRGB = 1.0f;
+            }
+        } else {
+            encodeSRGB = 1.0f;
+        }
+    }
+
+    float clampedBoost = std::isfinite(brightnessBoost) ? fmaxf(1.0f, fminf(1.5f, brightnessBoost)) : 1.0f;
+
     // 1. Decide if ANE depth estimation should run on this frame (encoded into the SAME command buffer
     // as DIBR below to eliminate the extra preCB submission + waitUntilCompleted stall!)
     BOOL shouldRunPreprocess = NO;
     uint64_t inferGen = 0;
-    L3DPreprocessParamsCPU pp = {0.0f, 0.0f, 1.0f, 1.0f};
+    L3DPreprocessParamsCPU pp = {0.0f, 0.0f, 1.0f, 1.0f, encodeSRGB};
     if (state == L3DDepthLoadStateReady && self.inputMetalTex && self.currLumaTex) {
         double now = CACurrentMediaTime();
         double minInterval = [self currentMinInferInterval];
@@ -1306,6 +1461,7 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
                 }
                 pp.uMin = (1.0f - pp.uSpan) * 0.5f;
                 pp.vMin = (1.0f - pp.vSpan) * 0.5f;
+                pp.encodeSRGB = encodeSRGB;
                 _inflightCrop = pp;
                 shouldRunPreprocess = YES;
             }
@@ -1343,43 +1499,51 @@ static inline __fp16 l3dFloatToClampedFP16(float v) {
         if (shouldRunPreprocess) _inferInFlight.store(false, std::memory_order_release);
         return nil;
     }
-    MTLSize tg = MTLSizeMake(16, 16, 1);
 
     if (shouldRunPreprocess) {
         NSUInteger mw = (NSUInteger)self.modelInputWidth;
         NSUInteger mh = (NSUInteger)self.modelInputHeight;
-        MTLSize preGrid = MTLSizeMake((mw + 15) / 16, (mh + 15) / 16, 1);
+        MTLSize preTG = L3DMakeThreadgroupSize(self.preprocessPSO);
+        MTLSize preGrid = L3DMakeThreadgroupGrid(mw, mh, preTG);
         [enc setComputePipelineState:self.preprocessPSO];
-        [enc setTexture:inputTexture atIndex:0];
+        [enc setTexture:sampleTexture atIndex:0];
         [enc setTexture:self.inputMetalTex atIndex:1];
         [enc setTexture:self.currLumaTex atIndex:2];
         [enc setBytes:&pp length:sizeof(pp) atIndex:0];
-        [enc dispatchThreadgroups:preGrid threadsPerThreadgroup:tg];
+        [enc dispatchThreadgroups:preGrid threadsPerThreadgroup:preTG];
     }
 
-    MTLSize grid = MTLSizeMake((sbsW + 15) / 16, (sbsH + 15) / 16, 1);
-
     if (!depthTex) {
-        // Warm-up pass (during Loading <=2.5s or first Ready frame awaiting ANE depth): clean flat Full-SBS
+        // Warm-up pass (during Loading <=15.0s or first Ready frame awaiting ANE depth): clean flat Full-SBS
+        L3DFlatSBSParamsCPU fp;
+        fp.brightnessBoost = clampedBoost;
+        fp.encodeSRGB = encodeSRGB;
+        MTLSize flatTG = L3DMakeThreadgroupSize(self.flatSbsPSO);
+        MTLSize flatGrid = L3DMakeThreadgroupGrid(sbsW, sbsH, flatTG);
         [enc setComputePipelineState:self.flatSbsPSO];
-        [enc setTexture:inputTexture atIndex:0];
+        [enc setTexture:sampleTexture atIndex:0];
         [enc setTexture:outTex atIndex:1];
-        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:0];
+        [enc dispatchThreadgroups:flatGrid threadsPerThreadgroup:flatTG];
     } else {
         // 4. GPU DIBR Stereo Synthesis (~0.15ms on A18 GPU!)
         float clampedStrength = fmaxf(0.5f, fminf(5.0f, depthStrength));
         L3DDIBRParamsCPU dp;
-        dp.maxDisparity = fminf(0.032f, 0.0055f * clampedStrength * (plusMode ? 1.15f : 1.0f));
-        dp.convergence  = 0.70f;
-        dp.swapSign     = swapEyes ? -1.0f : 1.0f;
-        dp.edgeMargin   = fminf(0.015f, dp.maxDisparity * 0.42f);
+        dp.maxDisparity    = fminf(0.032f, 0.0055f * clampedStrength * (plusMode ? 1.15f : 1.0f));
+        dp.convergence     = 0.70f;
+        dp.swapSign        = swapEyes ? -1.0f : 1.0f;
+        dp.edgeMargin      = fminf(0.015f, dp.maxDisparity * 0.42f);
+        dp.brightnessBoost = clampedBoost;
+        dp.encodeSRGB      = encodeSRGB;
 
+        MTLSize dibrTG = L3DMakeThreadgroupSize(self.dibrPSO);
+        MTLSize dibrGrid = L3DMakeThreadgroupGrid(sbsW, sbsH, dibrTG);
         [enc setComputePipelineState:self.dibrPSO];
-        [enc setTexture:inputTexture atIndex:0];
+        [enc setTexture:sampleTexture atIndex:0];
         [enc setTexture:depthTex atIndex:1];
         [enc setTexture:outTex atIndex:2];
         [enc setBytes:&dp length:sizeof(dp) atIndex:0];
-        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        [enc dispatchThreadgroups:dibrGrid threadsPerThreadgroup:dibrTG];
     }
 
     [enc endEncoding];

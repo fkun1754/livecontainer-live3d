@@ -129,17 +129,30 @@ NSString * _Nullable L3DPathForResourceFile(NSString *filename) {
     return nil;
 }
 
+static BOOL L3DIsDefaultMetallibRequest(NSString *name, NSString *ext) {
+    if (!name.length) return NO;
+    NSString *base = [name lastPathComponent];
+    if ([base isEqualToString:@"default"] && [ext isEqualToString:@"metallib"]) return YES;
+    if ([base isEqualToString:@"default.metallib"] && !ext.length) return YES;
+    return NO;
+}
+
 static BOOL L3DIsS3DResourceRequest(NSString *name, NSString *ext) {
     if (!name.length) return NO;
     NSString *base = [name lastPathComponent];
     if ([base isEqualToString:@"v3dstar"] && (!ext.length || [ext isEqualToString:@"metallib"])) return YES;
-    if ([base isEqualToString:@"default"] && (!ext.length || [ext isEqualToString:@"metallib"])) return YES;
-    if ([base isEqualToString:@"default.metallib"] && !ext.length) return YES;
     if ([base isEqualToString:@"fdsr"] && (!ext.length || [ext isEqualToString:@"tflite"])) return YES;
     if ([base isEqualToString:@"flwa"] && (!ext.length || [ext isEqualToString:@"tflite"])) return YES;
     if ([base isEqualToString:@"model"] && (!ext.length || [ext isEqualToString:@"bmd"])) return YES;
     if ([name hasPrefix:@"S3dApi.framework/"] || [name hasPrefix:@"S3dapi.framework/"]) return YES;
     return NO;
+}
+
+static BOOL L3DIsS3DBundleOrMainFallback(NSBundle *bundle) {
+    if (!bundle) return NO;
+    if (bundle == [NSBundle mainBundle]) return YES;
+    NSString *bp = bundle.bundlePath;
+    return ([bp containsString:@"S3dapi"] || [bp containsString:@"S3dApi"] || [bp containsString:@"Live3D"]);
 }
 
 // MARK: - NSBundle Swizzles
@@ -154,7 +167,12 @@ static NSString *swizzled_pathForResourceOfType(NSBundle *self, SEL _cmd, NSStri
             return resolved;
         }
     }
-    return ((NSString *(*)(id, SEL, NSString *, NSString *))orig_pathForResourceOfType)(self, _cmd, name, ext);
+    NSString *origRes = ((NSString *(*)(id, SEL, NSString *, NSString *))orig_pathForResourceOfType)(self, _cmd, name, ext);
+    if (!origRes && L3DIsDefaultMetallibRequest(name, ext) && L3DIsS3DBundleOrMainFallback(self)) {
+        NSString *resolved = L3DPathForResourceFile(@"default.metallib");
+        if (resolved) return resolved;
+    }
+    return origRes;
 }
 
 static IMP orig_URLForResourceWithExt = NULL;
@@ -167,7 +185,12 @@ static NSURL *swizzled_URLForResourceWithExt(NSBundle *self, SEL _cmd, NSString 
             return [NSURL fileURLWithPath:resolved];
         }
     }
-    return ((NSURL *(*)(id, SEL, NSString *, NSString *))orig_URLForResourceWithExt)(self, _cmd, name, ext);
+    NSURL *origRes = ((NSURL *(*)(id, SEL, NSString *, NSString *))orig_URLForResourceWithExt)(self, _cmd, name, ext);
+    if (!origRes && L3DIsDefaultMetallibRequest(name, ext) && L3DIsS3DBundleOrMainFallback(self)) {
+        NSString *resolved = L3DPathForResourceFile(@"default.metallib");
+        if (resolved) return [NSURL fileURLWithPath:resolved];
+    }
+    return origRes;
 }
 
 static IMP orig_infoDictionary = NULL;

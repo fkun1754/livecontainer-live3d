@@ -53,8 +53,10 @@ void L3DRefreshCachedScreenOrientation(void);
 @property (nonatomic, assign) BOOL eyeTrackingEnabled;
 @property (nonatomic, assign) BOOL showEyeDistance;
 @property (nonatomic, assign) BOOL showEyeDistanceAlert;
-@property (nonatomic, assign) BOOL plusModeEnabled;      // 官方3D效果增强模式 (可开关，默认开启)
+@property (nonatomic, assign) BOOL plusModeEnabled;      // 官方3D效果增强模式 (默认关闭以保持高亮度，与官方ProtoV3DMTKView一致)
 @property (nonatomic, assign) float aiDepthStrength;     // AI 2D->3D 深度强度调节 (0.5 ~ 5.0)
+@property (nonatomic, assign) float brightnessBoost;     // 3D亮度补偿 (1.0 ~ 1.5, 默认1.15)
+@property (nonatomic, assign) BOOL autoBrightnessEnabled;// 3D开启时自动提亮背光，关闭时恢复 (默认开启)
 
 // When YES, normal app video/game hooks pause S3dapi rendering so calibration has exclusive access
 @property (nonatomic, assign) BOOL isCalibrating;
@@ -92,6 +94,7 @@ void L3DRefreshCachedScreenOrientation(void);
 
 // Updates AI depth strength without writing disk on every drag tick (call saveSharedPreferences on touch up)
 - (void)setAiDepthStrength:(float)aiDepthStrength persist:(BOOL)persist;
+- (void)setBrightnessBoost:(float)brightnessBoost persist:(BOOL)persist;
 - (void)updateEyeTrackingState;
 void L3DSetCalibrationIdleTimerOverride(BOOL active, BOOL * _Nullable outSavedHostState);
 

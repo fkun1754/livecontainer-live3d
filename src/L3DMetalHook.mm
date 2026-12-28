@@ -5,17 +5,93 @@
 #import <QuartzCore/QuartzCore.h>
 #import <atomic>
 #import <objc/runtime.h>
+#import <os/lock.h>
 
 static const void *kL3DOwnLayerKey = &kL3DOwnLayerKey;
 static const void *kL3DCaptureTextureKey = &kL3DCaptureTextureKey;
 static const void *kL3DPendingProxyKey = &kL3DPendingProxyKey;
+static const void *kL3DMetalGeomCacheKey = &kL3DMetalGeomCacheKey;
 
 static std::atomic<bool> gMetalRenderInFlight{false};
 static std::atomic<double> gMetalRenderStartTime{0.0};
 static NSHashTable<CAMetalLayer *> *gTrackedHostMetalLayers = nil;
 static NSLock *gTrackedMetalLock = nil;
+static NSLock *gCaptureRingLock = nil;
 static dispatch_queue_t gMetal3DRenderQueue = nil;
 static id<MTLCommandQueue> gFallbackBlitQueue = nil;
+
+@interface L3DMetalLayerGeomCache : NSObject {
+    os_unfair_lock _lock;
+    CGRect _rectPx;
+    BOOL _hasRect;
+    CFTimeInterval _lastSyncTime;
+    std::atomic<bool> _syncScheduled;
+}
+- (BOOL)getRectPx:(CGRect *)outRect age:(CFTimeInterval *)outAge;
+- (void)setRectPx:(CGRect)rectPx time:(CFTimeInterval)now;
+- (BOOL)tryScheduleSync;
+- (void)finishSync;
+@end
+
+@implementation L3DMetalLayerGeomCache
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _lock = OS_UNFAIR_LOCK_INIT;
+        _rectPx = CGRectZero;
+        _hasRect = NO;
+        _lastSyncTime = 0.0;
+        _syncScheduled.store(false, std::memory_order_relaxed);
+    }
+    return self;
+}
+- (BOOL)getRectPx:(CGRect *)outRect age:(CFTimeInterval *)outAge {
+    os_unfair_lock_lock(&_lock);
+    BOOL ok = _hasRect;
+    if (ok && outRect) *outRect = _rectPx;
+    if (outAge) *outAge = _hasRect ? (CACurrentMediaTime() - _lastSyncTime) : 999.0;
+    os_unfair_lock_unlock(&_lock);
+    return ok;
+}
+- (void)setRectPx:(CGRect)rectPx time:(CFTimeInterval)now {
+    os_unfair_lock_lock(&_lock);
+    _rectPx = rectPx;
+    _hasRect = YES;
+    _lastSyncTime = now;
+    os_unfair_lock_unlock(&_lock);
+}
+- (BOOL)tryScheduleSync {
+    bool expected = false;
+    return _syncScheduled.compare_exchange_strong(expected, true, std::memory_order_acq_rel) ? YES : NO;
+}
+- (void)finishSync {
+    _syncScheduled.store(false, std::memory_order_release);
+}
+@end
+
+static CGRect L3DComputeMetalLayerRectPxOnMainThread(CAMetalLayer *layer, CGFloat scale) {
+    CALayer *cur = layer;
+    CALayer *winLayer = nil;
+    while (cur) {
+        if ([cur.delegate isKindOfClass:[UIWindow class]]) {
+            winLayer = cur;
+            break;
+        }
+        cur = cur.superlayer;
+    }
+    if (!winLayer || winLayer.bounds.size.width < 1.0 || winLayer.bounds.size.height < 1.0) {
+        return CGRectZero;
+    }
+    CGRect rectInWin = [layer convertRect:layer.bounds toLayer:winLayer];
+    CGRect clipped = CGRectIntersection(rectInWin, winLayer.bounds);
+    if (CGRectIsNull(clipped) || CGRectIsEmpty(clipped)) {
+        return CGRectZero;
+    }
+    return CGRectMake(MAX(0.0, round(clipped.origin.x * scale)),
+                      MAX(0.0, round(clipped.origin.y * scale)),
+                      MAX(2.0, round(clipped.size.width * scale)),
+                      MAX(2.0, round(clipped.size.height * scale)));
+}
 
 static dispatch_queue_t L3DGetMetalRenderQueue(void) {
     static dispatch_once_t onceToken;
@@ -45,12 +121,13 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
 
 // MARK: - L3DProxyDrawable
 
-@interface L3DProxyDrawable : NSObject <CAMetalDrawable>
+@interface L3DProxyDrawable : NSObject <CAMetalDrawable> {
+    std::atomic<bool> _presented;
+}
 @property (nonatomic, strong) id<CAMetalDrawable> realDrawable;
 @property (nonatomic, strong) id<MTLTexture> captureTexture;
 @property (nonatomic, assign) CGRect capturedRectPx;
 @property (nonatomic, assign) BOOL capturedIsLandscape;
-@property (nonatomic, assign) BOOL presented;
 - (instancetype)initWithRealDrawable:(id<CAMetalDrawable>)real
                       captureTexture:(id<MTLTexture>)capture
                               rectPx:(CGRect)rectPx
@@ -71,7 +148,7 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
         _captureTexture = capture;
         _capturedRectPx = rectPx;
         _capturedIsLandscape = isLandscape;
-        _presented = NO;
+        _presented.store(false, std::memory_order_relaxed);
     }
     return self;
 }
@@ -105,18 +182,25 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
 }
 
 - (void)blitFallbackAndPresent {
-    if (self.presented) return;
-    self.presented = YES;
+    if (_presented.exchange(true, std::memory_order_acq_rel)) return;
     id<MTLTexture> dstTex = self.realDrawable.texture;
-    if (!dstTex || !self.captureTexture) {
+    if (!dstTex || !self.captureTexture || self.captureTexture.pixelFormat != dstTex.pixelFormat) {
+        [self.realDrawable present];
+        return;
+    }
+    NSUInteger w = MIN(self.captureTexture.width, dstTex.width);
+    NSUInteger h = MIN(self.captureTexture.height, dstTex.height);
+    if (w == 0 || h == 0) {
         [self.realDrawable present];
         return;
     }
     id<MTLCommandQueue> q = L3DGetFallbackBlitQueue(dstTex.device);
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    NSUInteger w = MIN(self.captureTexture.width, dstTex.width);
-    NSUInteger h = MIN(self.captureTexture.height, dstTex.height);
+    if (!cb || !blit) {
+        [self.realDrawable present];
+        return;
+    }
     [blit copyFromTexture:self.captureTexture
               sourceSlice:0
               sourceLevel:0
@@ -132,7 +216,7 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
 }
 
 - (void)renderAndPresentOnBackgroundQueue {
-    if (self.presented) return;
+    if (_presented.exchange(true, std::memory_order_acq_rel)) return;
 
     double now = CACurrentMediaTime();
     // Watchdog: recover automatically if any previous GPU frame ever stalled > 1.5s
@@ -145,11 +229,9 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
     if (!gMetalRenderInFlight.compare_exchange_strong(expected, true)) {
         // Previous 3D frame is still rendering — NEVER flash raw 2D/SBS onto screen while 3D is active!
         // Release realDrawable without presenting so CoreAnimation holds the previous clean 3D frame.
-        self.presented = YES;
         return;
     }
     gMetalRenderStartTime.store(now, std::memory_order_relaxed);
-    self.presented = YES;
 
     dispatch_async(L3DGetMetalRenderQueue(), ^{
         @autoreleasepool {
@@ -172,7 +254,7 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
                                                backend:@"Metal"];
             }
             if (!ok) {
-                self.presented = NO;
+                self->_presented.store(false, std::memory_order_release);
                 [self blitFallbackAndPresent];
             }
             gMetalRenderInFlight.store(false, std::memory_order_release);
@@ -220,6 +302,8 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
 @end
 
 static id<MTLTexture> L3DGetCaptureTextureForLayer(CAMetalLayer *layer, id<MTLTexture> refTex) {
+    if (!layer || !refTex || !refTex.device || refTex.width < 2 || refTex.height < 2) return nil;
+    if (gCaptureRingLock) [gCaptureRingLock lock];
     L3DCaptureRing *ring = objc_getAssociatedObject(layer, kL3DCaptureTextureKey);
     if (!ring ||
         ring.width != refTex.width ||
@@ -239,17 +323,30 @@ static id<MTLTexture> L3DGetCaptureTextureForLayer(CAMetalLayer *layer, id<MTLTe
                                                                                         width:refTex.width
                                                                                        height:refTex.height
                                                                                     mipmapped:NO];
-        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        // Never force ShaderWrite onto sRGB / XR10 sRGB drawables (throws Metal validation error!).
+        MTLTextureUsage usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        if (refTex.usage & MTLTextureUsageShaderWrite) {
+            usage |= MTLTextureUsageShaderWrite;
+        }
+        // Enable PixelFormatView on sRGB formats so L3DDepthEngine can sample without 2.2x double-gamma darkening!
+        if (refTex.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
+            refTex.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB) {
+            usage |= MTLTextureUsagePixelFormatView;
+        }
+        desc.usage = usage;
         desc.storageMode = MTLStorageModePrivate;
         for (int i = 0; i < 3; i++) {
             id<MTLTexture> tex = [refTex.device newTextureWithDescriptor:desc];
             if (tex) [ring.textures addObject:tex];
         }
-        objc_setAssociatedObject(layer, kL3DCaptureTextureKey, ring, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(layer, kL3DCaptureTextureKey, ring, OBJC_ASSOCIATION_RETAIN);
     }
-    if (ring.textures.count == 0) return nil;
-    id<MTLTexture> tex = ring.textures[ring.nextIndex % ring.textures.count];
-    ring.nextIndex = (ring.nextIndex + 1) % ring.textures.count;
+    id<MTLTexture> tex = nil;
+    if (ring.textures.count > 0) {
+        tex = ring.textures[ring.nextIndex % ring.textures.count];
+        ring.nextIndex = (ring.nextIndex + 1) % ring.textures.count;
+    }
+    if (gCaptureRingLock) [gCaptureRingLock unlock];
     return tex;
 }
 
@@ -297,22 +394,52 @@ static id<CAMetalDrawable> swizzled_nextDrawable(CAMetalLayer *self, SEL _cmd) {
     }
 
     // Snapshot geometry safely (avoid accessing [UIScreen mainScreen] off main thread!)
-    static CGFloat gCachedMetalNativeScale = 0.0;
-    if (gCachedMetalNativeScale < 1.0 && [NSThread isMainThread]) {
-        gCachedMetalNativeScale = [UIScreen mainScreen].nativeScale;
+    static std::atomic<double> gCachedMetalNativeScale{0.0};
+    if (gCachedMetalNativeScale.load(std::memory_order_relaxed) < 1.0 && [NSThread isMainThread]) {
+        gCachedMetalNativeScale.store([UIScreen mainScreen].nativeScale, std::memory_order_release);
     }
-    CGFloat scale = (self.contentsScale > 0.5) ? self.contentsScale : (gCachedMetalNativeScale >= 1.0 ? gCachedMetalNativeScale : 3.0);
+    double cachedScale = gCachedMetalNativeScale.load(std::memory_order_acquire);
+    CGFloat scale = (self.contentsScale > 0.5) ? self.contentsScale : (cachedScale >= 1.0 ? cachedScale : 3.0);
+
+    L3DMetalLayerGeomCache *geomCache = objc_getAssociatedObject(self, kL3DMetalGeomCacheKey);
+    if (!geomCache) {
+        if (gCaptureRingLock) [gCaptureRingLock lock];
+        geomCache = objc_getAssociatedObject(self, kL3DMetalGeomCacheKey);
+        if (!geomCache) {
+            geomCache = [[L3DMetalLayerGeomCache alloc] init];
+            objc_setAssociatedObject(self, kL3DMetalGeomCacheKey, geomCache, OBJC_ASSOCIATION_RETAIN);
+        }
+        if (gCaptureRingLock) [gCaptureRingLock unlock];
+    }
+
     CGRect rectPx = CGRectMake(0, 0, (CGFloat)realTex.width, (CGFloat)realTex.height);
     if ([NSThread isMainThread]) {
-        CALayer *rootLayer = self;
-        while (rootLayer.superlayer) rootLayer = rootLayer.superlayer;
-        if (rootLayer) {
-            CGRect rectInWin = [self convertRect:self.bounds toLayer:rootLayer];
-            CGRect clipped = CGRectIntersection(rectInWin, rootLayer.bounds);
-            if (!CGRectIsNull(clipped) && !CGRectIsEmpty(clipped)) {
-                rectPx = CGRectMake(round(clipped.origin.x * scale), round(clipped.origin.y * scale),
-                                    MAX(2.0, round(clipped.size.width * scale)), MAX(2.0, round(clipped.size.height * scale)));
-            }
+        CGRect computed = L3DComputeMetalLayerRectPxOnMainThread(self, scale);
+        if (computed.size.width >= 2.0 && computed.size.height >= 2.0) {
+            rectPx = computed;
+            [geomCache setRectPx:rectPx time:CACurrentMediaTime()];
+        }
+    } else {
+        CGRect cachedRect = CGRectZero;
+        CFTimeInterval age = 999.0;
+        if ([geomCache getRectPx:&cachedRect age:&age] && cachedRect.size.width >= 2.0 && cachedRect.size.height >= 2.0) {
+            rectPx = cachedRect;
+        }
+        if (age > 0.25 && [geomCache tryScheduleSync]) {
+            __weak CAMetalLayer *weakLayer = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                CAMetalLayer *strongLayer = weakLayer;
+                if (strongLayer) {
+                    double sc = [UIScreen mainScreen].nativeScale;
+                    if (sc >= 1.0) gCachedMetalNativeScale.store(sc, std::memory_order_release);
+                    CGFloat s = (strongLayer.contentsScale > 0.5) ? strongLayer.contentsScale : (sc >= 1.0 ? sc : 3.0);
+                    CGRect computed = L3DComputeMetalLayerRectPxOnMainThread(strongLayer, s);
+                    if (computed.size.width >= 2.0 && computed.size.height >= 2.0) {
+                        [geomCache setRectPx:computed time:CACurrentMediaTime()];
+                    }
+                }
+                [geomCache finishSync];
+            });
         }
     }
     BOOL isLandscape = L3DCurrentScreenIsLandscape(realTex.width, realTex.height);
@@ -323,121 +450,98 @@ static id<CAMetalDrawable> swizzled_nextDrawable(CAMetalLayer *self, SEL _cmd) {
                                               isLandscape:isLandscape];
 }
 
-static NSMutableDictionary<NSString *, NSValue *> *L3DMetalOrigIMPMap(void) {
-    static NSMutableDictionary<NSString *, NSValue *> *map = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        map = [NSMutableDictionary dictionary];
-    });
-    return map;
-}
-
-static NSLock *L3DMetalOrigIMPLock(void) {
-    static NSLock *lock = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        lock = [[NSLock alloc] init];
-    });
-    return lock;
-}
-
-static IMP L3DMetalLookupOrigIMP(id obj, SEL sel) {
-    Class cur = object_getClass(obj);
-    NSString *selName = NSStringFromSelector(sel);
-    NSLock *lock = L3DMetalOrigIMPLock();
-    NSMutableDictionary<NSString *, NSValue *> *map = L3DMetalOrigIMPMap();
-    IMP found = NULL;
-    [lock lock];
-    while (cur && !found) {
-        NSString *key = [NSString stringWithFormat:@"%@::%@", NSStringFromClass(cur), selName];
-        NSValue *v = map[key];
-        if (v) {
-            found = (IMP)v.pointerValue;
-            break;
-        }
-        cur = class_getSuperclass(cur);
-    }
-    [lock unlock];
-    return found;
-}
-
-static void L3DMetalSwizzleMethodOnClass(Class cls, SEL sel, IMP swizzled) {
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m) return;
-    IMP current = method_getImplementation(m);
-    if (current == swizzled) return;
-    IMP orig = current;
-    if (!class_addMethod(cls, sel, swizzled, method_getTypeEncoding(m))) {
-        orig = method_setImplementation(m, swizzled);
-    }
-    if (orig && orig != swizzled) {
-        NSString *key = [NSString stringWithFormat:@"%@::%@", NSStringFromClass(cls), NSStringFromSelector(sel)];
-        NSLock *lock = L3DMetalOrigIMPLock();
-        [lock lock];
-        L3DMetalOrigIMPMap()[key] = [NSValue valueWithPointer:(void *)orig];
-        [lock unlock];
-    }
-}
-
-static void swizzled_presentDrawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
-    if ([drawable isKindOfClass:[L3DProxyDrawable class]]) {
-        objc_setAssociatedObject(self, kL3DPendingProxyKey, drawable, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        return;
-    }
-    IMP orig = L3DMetalLookupOrigIMP(self, _cmd);
-    if (orig && orig != (IMP)swizzled_presentDrawable) {
-        ((void (*)(id, SEL, id<MTLDrawable>))orig)(self, _cmd, drawable);
-    }
-}
-
-static void swizzled_presentDrawableAtTime(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval time) {
-    if ([drawable isKindOfClass:[L3DProxyDrawable class]]) {
-        objc_setAssociatedObject(self, kL3DPendingProxyKey, drawable, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        return;
-    }
-    IMP orig = L3DMetalLookupOrigIMP(self, _cmd);
-    if (orig && orig != (IMP)swizzled_presentDrawableAtTime) {
-        ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))orig)(self, _cmd, drawable, time);
-    }
-}
-
-static void swizzled_presentDrawableAfterMin(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval dur) {
-    if ([drawable isKindOfClass:[L3DProxyDrawable class]]) {
-        objc_setAssociatedObject(self, kL3DPendingProxyKey, drawable, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        return;
-    }
-    IMP orig = L3DMetalLookupOrigIMP(self, _cmd);
-    if (orig && orig != (IMP)swizzled_presentDrawableAfterMin) {
-        ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))orig)(self, _cmd, drawable, dur);
-    }
-}
-
-static void swizzled_commit(id<MTLCommandBuffer> self, SEL _cmd) {
-    L3DProxyDrawable *proxy = objc_getAssociatedObject(self, kL3DPendingProxyKey);
-    if (proxy) {
-        objc_setAssociatedObject(self, kL3DPendingProxyKey, nil, OBJC_ASSOCIATION_ASSIGN);
-        // ASYNC completion handler (NEVER blocks main/render thread with waitUntilCompleted!)
-        [self addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completedCB) {
-            [proxy renderAndPresentOnBackgroundQueue];
-        }];
-    }
-
-    IMP orig = L3DMetalLookupOrigIMP(self, _cmd);
-    if (orig && orig != (IMP)swizzled_commit) {
-        ((void (*)(id, SEL))orig)(self, _cmd);
-    }
-}
-
+// Per-class trampoline hooks via imp_implementationWithBlock:
+// Captures each class's exact original IMP directly in the block (zero super-call recursion,
+// zero swizzle-before-register race, and zero global lock / NSString allocation per commit!).
 static void L3DHookCommandBufferClass(Class cbCls, NSMutableSet<NSString *> *hooked) {
     if (!cbCls) return;
     NSString *clsName = NSStringFromClass(cbCls);
     if ([hooked containsObject:clsName]) return;
     [hooked addObject:clsName];
 
-    L3DMetalSwizzleMethodOnClass(cbCls, @selector(presentDrawable:), (IMP)swizzled_presentDrawable);
-    L3DMetalSwizzleMethodOnClass(cbCls, @selector(presentDrawable:atTime:), (IMP)swizzled_presentDrawableAtTime);
-    L3DMetalSwizzleMethodOnClass(cbCls, @selector(presentDrawable:afterMinimumDuration:), (IMP)swizzled_presentDrawableAfterMin);
-    L3DMetalSwizzleMethodOnClass(cbCls, @selector(commit), (IMP)swizzled_commit);
+    // 1. presentDrawable:
+    {
+        SEL sel = @selector(presentDrawable:);
+        Method m = class_getInstanceMethod(cbCls, sel);
+        if (m) {
+            __block IMP orig = method_getImplementation(m);
+            id block = ^(id self, id<MTLDrawable> drawable) {
+                if ([drawable isKindOfClass:[L3DProxyDrawable class]]) {
+                    objc_setAssociatedObject(self, kL3DPendingProxyKey, drawable, OBJC_ASSOCIATION_RETAIN);
+                    return;
+                }
+                if (orig) ((void (*)(id, SEL, id<MTLDrawable>))orig)(self, sel, drawable);
+            };
+            IMP tramp = imp_implementationWithBlock(block);
+            if (!class_addMethod(cbCls, sel, tramp, method_getTypeEncoding(m))) {
+                orig = method_setImplementation(m, tramp);
+            }
+        }
+    }
+
+    // 2. presentDrawable:atTime:
+    {
+        SEL sel = @selector(presentDrawable:atTime:);
+        Method m = class_getInstanceMethod(cbCls, sel);
+        if (m) {
+            __block IMP orig = method_getImplementation(m);
+            id block = ^(id self, id<MTLDrawable> drawable, CFTimeInterval time) {
+                if ([drawable isKindOfClass:[L3DProxyDrawable class]]) {
+                    objc_setAssociatedObject(self, kL3DPendingProxyKey, drawable, OBJC_ASSOCIATION_RETAIN);
+                    return;
+                }
+                if (orig) ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))orig)(self, sel, drawable, time);
+            };
+            IMP tramp = imp_implementationWithBlock(block);
+            if (!class_addMethod(cbCls, sel, tramp, method_getTypeEncoding(m))) {
+                orig = method_setImplementation(m, tramp);
+            }
+        }
+    }
+
+    // 3. presentDrawable:afterMinimumDuration:
+    {
+        SEL sel = @selector(presentDrawable:afterMinimumDuration:);
+        Method m = class_getInstanceMethod(cbCls, sel);
+        if (m) {
+            __block IMP orig = method_getImplementation(m);
+            id block = ^(id self, id<MTLDrawable> drawable, CFTimeInterval dur) {
+                if ([drawable isKindOfClass:[L3DProxyDrawable class]]) {
+                    objc_setAssociatedObject(self, kL3DPendingProxyKey, drawable, OBJC_ASSOCIATION_RETAIN);
+                    return;
+                }
+                if (orig) ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))orig)(self, sel, drawable, dur);
+            };
+            IMP tramp = imp_implementationWithBlock(block);
+            if (!class_addMethod(cbCls, sel, tramp, method_getTypeEncoding(m))) {
+                orig = method_setImplementation(m, tramp);
+            }
+        }
+    }
+
+    // 4. commit
+    {
+        SEL sel = @selector(commit);
+        Method m = class_getInstanceMethod(cbCls, sel);
+        if (m) {
+            __block IMP orig = method_getImplementation(m);
+            id block = ^(id<MTLCommandBuffer> self) {
+                L3DProxyDrawable *proxy = objc_getAssociatedObject(self, kL3DPendingProxyKey);
+                if (proxy) {
+                    objc_setAssociatedObject(self, kL3DPendingProxyKey, nil, OBJC_ASSOCIATION_ASSIGN);
+                    [self addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completedCB) {
+                        [proxy renderAndPresentOnBackgroundQueue];
+                    }];
+                }
+                if (orig) ((void (*)(id, SEL))orig)(self, sel);
+            };
+            IMP tramp = imp_implementationWithBlock(block);
+            if (!class_addMethod(cbCls, sel, tramp, method_getTypeEncoding(m))) {
+                orig = method_setImplementation(m, tramp);
+            }
+        }
+    }
+
     L3DDiagLog(@"MetalHook hooked commandBuffer class %@", clsName);
 }
 
@@ -477,6 +581,7 @@ void L3DInstallMetalHooks(void) {
     dispatch_once(&onceToken, ^{
         gTrackedHostMetalLayers = [NSHashTable weakObjectsHashTable];
         gTrackedMetalLock = [[NSLock alloc] init];
+        gCaptureRingLock = [[NSLock alloc] init];
         Class layerCls = [CAMetalLayer class];
         Method mNext = class_getInstanceMethod(layerCls, @selector(nextDrawable));
         if (mNext) {
@@ -490,5 +595,15 @@ void L3DInstallMetalHooks(void) {
         if (cb1) L3DHookCommandBufferClass(object_getClass(cb1), hooked);
         id<MTLCommandBuffer> cb2 = [queue commandBufferWithUnretainedReferences];
         if (cb2) L3DHookCommandBufferClass(object_getClass(cb2), hooked);
+        if (@available(iOS 14.0, *)) {
+            MTLCommandBufferDescriptor *d1 = [[MTLCommandBufferDescriptor alloc] init];
+            d1.retainedReferences = YES;
+            id<MTLCommandBuffer> cb3 = [queue commandBufferWithDescriptor:d1];
+            if (cb3) L3DHookCommandBufferClass(object_getClass(cb3), hooked);
+            MTLCommandBufferDescriptor *d2 = [[MTLCommandBufferDescriptor alloc] init];
+            d2.retainedReferences = NO;
+            id<MTLCommandBuffer> cb4 = [queue commandBufferWithDescriptor:d2];
+            if (cb4) L3DHookCommandBufferClass(object_getClass(cb4), hooked);
+        }
     });
 }

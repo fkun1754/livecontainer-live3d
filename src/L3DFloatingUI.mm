@@ -161,6 +161,9 @@ static float sL3DVrFov = 80.0f;
 @property (nonatomic, strong) UISwitch *autoStopSwitch;
 @property (nonatomic, strong) UILabel *depthStrengthLabel;
 @property (nonatomic, strong) UISlider *depthStrengthSlider;
+@property (nonatomic, strong) UILabel *brightnessBoostLabel;
+@property (nonatomic, strong) UISlider *brightnessBoostSlider;
+@property (nonatomic, strong) UISwitch *autoBrightnessSwitch;
 @property (nonatomic, strong) UISwitch *eyeTrackSwitch;
 @property (nonatomic, strong) UISwitch *eyeDistSwitch;
 @property (nonatomic, strong) UISwitch *eyeAlertSwitch;
@@ -198,9 +201,9 @@ static float sL3DVrFov = 80.0f;
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor clearColor];
 
-    // Dimmed tap-outside backdrop (keeps live video visible on the left!)
+    // Light tap-outside backdrop (keeps live video bright and visible on the left!)
     self.backdropView = [[UIView alloc] init];
-    self.backdropView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.38];
+    self.backdropView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.10];
     self.backdropView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.backdropView];
     [NSLayoutConstraint activateConstraints:@[
@@ -601,6 +604,39 @@ static float sL3DVrFov = 80.0f;
     [self.depthStrengthSlider addTarget:self action:@selector(onDepthStrengthCommit:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
     [s1 addArrangedSubview:self.depthStrengthSlider];
 
+    // 1.5. Brightness Optimization
+    [self addSectionHeader:@"亮度优化"];
+    UIStackView *sBright = nil;
+    [self makeCardWithStack:&sBright];
+
+    UIStackView *bbHeader = [[UIStackView alloc] init];
+    bbHeader.axis = UILayoutConstraintAxisHorizontal;
+    bbHeader.alignment = UIStackViewAlignmentCenter;
+    UILabel *bbTitle = [[UILabel alloc] init];
+    bbTitle.text = @"亮度补偿";
+    bbTitle.textColor = [UIColor whiteColor];
+    bbTitle.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    self.brightnessBoostLabel = [[UILabel alloc] init];
+    self.brightnessBoostLabel.textColor = [UIColor colorWithRed:0.35 green:0.88 blue:1.0 alpha:1.0];
+    self.brightnessBoostLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold];
+    self.brightnessBoostLabel.textAlignment = NSTextAlignmentRight;
+    [bbHeader addArrangedSubview:bbTitle];
+    [bbHeader addArrangedSubview:self.brightnessBoostLabel];
+    [sBright addArrangedSubview:bbHeader];
+
+    self.brightnessBoostSlider = [[UISlider alloc] init];
+    self.brightnessBoostSlider.minimumValue = 1.0f;
+    self.brightnessBoostSlider.maximumValue = 1.5f;
+    self.brightnessBoostSlider.minimumTrackTintColor = [UIColor colorWithRed:0.14 green:0.72 blue:0.86 alpha:1.0];
+    [self.brightnessBoostSlider addTarget:self action:@selector(onBrightnessBoostChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.brightnessBoostSlider addTarget:self action:@selector(onBrightnessBoostCommit:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
+    [sBright addArrangedSubview:self.brightnessBoostSlider];
+
+    self.autoBrightnessSwitch = [self addSwitchTo:sBright
+                                            title:@"自动提亮背光"
+                                         subtitle:@"开启 3D 合成时自动提高屏幕亮度，关闭后恢复原亮度"
+                                           action:@selector(onAutoBrightnessChanged:)];
+
     // 2. Eye Tracking Options
     [self addSectionHeader:@"人眼追踪"];
     UIStackView *s2 = nil;
@@ -657,6 +693,10 @@ static float sL3DVrFov = 80.0f;
     self.autoStopSwitch.on = e.autoStopWhenNoSurface;
     self.depthStrengthSlider.value = MAX(0.5f, MIN(5.0f, e.aiDepthStrength));
     self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 5.0", self.depthStrengthSlider.value];
+    float boost = fmaxf(1.0f, fminf(1.5f, e.brightnessBoost));
+    self.brightnessBoostSlider.value = boost;
+    self.brightnessBoostLabel.text = [self formattedBrightnessBoost:boost];
+    self.autoBrightnessSwitch.on = e.autoBrightnessEnabled;
     self.eyeTrackSwitch.on = e.eyeTrackingEnabled;
     self.eyeDistSwitch.on = e.showEyeDistance;
     self.eyeAlertSwitch.on = e.showEyeDistanceAlert;
@@ -805,6 +845,33 @@ static float sL3DVrFov = 80.0f;
     float snapped = roundf(slider.value * 10.0f) / 10.0f;
     [[L3DEngine shared] setAiDepthStrength:snapped persist:YES];
     self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 5.0", snapped];
+}
+
+- (NSString *)formattedBrightnessBoost:(float)val {
+    if (val <= 1.005f) {
+        return @"关闭";
+    }
+    return [NSString stringWithFormat:@"%.2fx", val];
+}
+
+- (void)onBrightnessBoostChanged:(UISlider *)slider {
+    float snapped = roundf(slider.value * 20.0f) / 20.0f;
+    snapped = fmaxf(1.0f, fminf(1.5f, snapped));
+    [[L3DEngine shared] setBrightnessBoost:snapped persist:NO];
+    self.brightnessBoostLabel.text = [self formattedBrightnessBoost:snapped];
+}
+
+- (void)onBrightnessBoostCommit:(UISlider *)slider {
+    float snapped = roundf(slider.value * 20.0f) / 20.0f;
+    snapped = fmaxf(1.0f, fminf(1.5f, snapped));
+    slider.value = snapped;
+    [L3DEngine shared].brightnessBoost = snapped;
+    self.brightnessBoostLabel.text = [self formattedBrightnessBoost:snapped];
+    [[L3DEngine shared] saveSharedPreferences];
+}
+
+- (void)onAutoBrightnessChanged:(UISwitch *)sw {
+    [L3DEngine shared].autoBrightnessEnabled = sw.on;
 }
 
 - (void)onEyeTrackChanged:(UISwitch *)sw {
