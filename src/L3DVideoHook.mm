@@ -2036,7 +2036,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
             [self scanAllWindowsForVideoLayers];
             [self maintainActiveOverlays];
             if (!self.overlayMaintenanceTimer) {
-                self.overlayMaintenanceTimer = [NSTimer timerWithTimeInterval:0.25
+                self.overlayMaintenanceTimer = [NSTimer timerWithTimeInterval:0.05
                                                                        target:self
                                                                      selector:@selector(maintainActiveOverlays)
                                                                      userInfo:nil

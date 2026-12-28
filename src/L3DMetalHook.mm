@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <atomic>
+#import <cmath>
 #import <objc/runtime.h>
 #import <os/lock.h>
 
@@ -11,6 +12,9 @@ static const void *kL3DOwnLayerKey = &kL3DOwnLayerKey;
 static const void *kL3DCaptureTextureKey = &kL3DCaptureTextureKey;
 static const void *kL3DPendingProxyKey = &kL3DPendingProxyKey;
 static const void *kL3DMetalGeomCacheKey = &kL3DMetalGeomCacheKey;
+static const void *kL3DMetalOverlayKey = &kL3DMetalOverlayKey;
+static const void *kL3DMetalCropTexKey = &kL3DMetalCropTexKey;
+static const void *kL3DMetalSavedStyleKey = &kL3DMetalSavedStyleKey;
 
 static std::atomic<bool> gMetalRenderInFlight{false};
 static std::atomic<double> gMetalRenderStartTime{0.0};
@@ -20,15 +24,103 @@ static NSLock *gCaptureRingLock = nil;
 static dispatch_queue_t gMetal3DRenderQueue = nil;
 static id<MTLCommandQueue> gFallbackBlitQueue = nil;
 
+static CGColorSpaceRef L3DGetDisplayP3ColorSpace(void) {
+    static CGColorSpaceRef cs = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cs = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+        if (!cs) {
+            cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        }
+    });
+    return cs;
+}
+
+// Saved host CAMetalLayer presentation properties so disabling 3D restores them cleanly
+@interface L3DMetalLayerSavedStyle : NSObject
+@property (nonatomic, assign) CGColorSpaceRef origColorspace;
+@property (nonatomic, copy, nullable) CALayerContentsFilter origMagFilter;
+@property (nonatomic, copy, nullable) CALayerContentsFilter origMinFilter;
+@property (nonatomic, assign) BOOL applied3DStyle;
+@end
+
+@implementation L3DMetalLayerSavedStyle
+- (void)dealloc {
+    if (_origColorspace) {
+        CGColorSpaceRelease(_origColorspace);
+        _origColorspace = NULL;
+    }
+}
+@end
+
+static void L3DApply3DStyleToHostLayerOnMain(CAMetalLayer *layer) {
+    if (!layer || L3DIsOwnMetalLayer(layer)) return;
+    L3DMetalLayerSavedStyle *saved = objc_getAssociatedObject(layer, kL3DMetalSavedStyleKey);
+    if (!saved) {
+        saved = [[L3DMetalLayerSavedStyle alloc] init];
+        if (layer.colorspace) {
+            saved.origColorspace = CGColorSpaceRetain(layer.colorspace);
+        }
+        saved.origMagFilter = layer.magnificationFilter;
+        saved.origMinFilter = layer.minificationFilter;
+        saved.applied3DStyle = NO;
+        objc_setAssociatedObject(layer, kL3DMetalSavedStyleKey, saved, OBJC_ASSOCIATION_RETAIN);
+    }
+    CGColorSpaceRef p3 = L3DGetDisplayP3ColorSpace();
+    BOOL needStyle = (!saved.applied3DStyle ||
+                      (p3 && layer.colorspace != p3) ||
+                      ![layer.magnificationFilter isEqualToString:kCAFilterNearest] ||
+                      ![layer.minificationFilter isEqualToString:kCAFilterNearest]);
+    if (needStyle) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (p3) layer.colorspace = p3;
+        layer.magnificationFilter = kCAFilterNearest;
+        layer.minificationFilter = kCAFilterNearest;
+        [CATransaction commit];
+        saved.applied3DStyle = YES;
+    }
+}
+
+static void L3DRestoreHostLayerStyleOnMain(CAMetalLayer *layer) {
+    if (!layer || L3DIsOwnMetalLayer(layer)) return;
+    L3DMetalLayerSavedStyle *saved = objc_getAssociatedObject(layer, kL3DMetalSavedStyleKey);
+    if (saved && saved.applied3DStyle) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        layer.colorspace = saved.origColorspace;
+        if (saved.origMagFilter) layer.magnificationFilter = saved.origMagFilter;
+        if (saved.origMinFilter) layer.minificationFilter = saved.origMinFilter;
+        [CATransaction commit];
+        saved.applied3DStyle = NO;
+    }
+    CAMetalLayer *ov = objc_getAssociatedObject(layer, kL3DMetalOverlayKey);
+    if (ov && !ov.hidden) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        ov.hidden = YES;
+        [CATransaction commit];
+    }
+}
+
+struct L3DMetalGeomSnapshot {
+    CGRect rectInWin = CGRectZero;
+    CGRect clippedRectInWin = CGRectZero;
+    CGRect winBounds = CGRectZero;
+    CGRect snappedRectPx = CGRectZero;
+    CGRect snappedOverlayFrame = CGRectZero;
+    CGFloat nativeScale = 3.0;
+    BOOL isValid = NO;
+};
+
 @interface L3DMetalLayerGeomCache : NSObject {
     os_unfair_lock _lock;
-    CGRect _rectPx;
-    BOOL _hasRect;
+    L3DMetalGeomSnapshot _snap;
     CFTimeInterval _lastSyncTime;
     std::atomic<bool> _syncScheduled;
 }
-- (BOOL)getRectPx:(CGRect *)outRect age:(CFTimeInterval *)outAge;
-- (void)setRectPx:(CGRect)rectPx time:(CFTimeInterval)now;
+- (BOOL)getSnapshot:(L3DMetalGeomSnapshot *)outSnap age:(CFTimeInterval *)outAge;
+- (void)setSnapshot:(const L3DMetalGeomSnapshot &)snap time:(CFTimeInterval)now;
 - (BOOL)tryScheduleSync;
 - (void)finishSync;
 @end
@@ -38,25 +130,22 @@ static id<MTLCommandQueue> gFallbackBlitQueue = nil;
     self = [super init];
     if (self) {
         _lock = OS_UNFAIR_LOCK_INIT;
-        _rectPx = CGRectZero;
-        _hasRect = NO;
         _lastSyncTime = 0.0;
         _syncScheduled.store(false, std::memory_order_relaxed);
     }
     return self;
 }
-- (BOOL)getRectPx:(CGRect *)outRect age:(CFTimeInterval *)outAge {
+- (BOOL)getSnapshot:(L3DMetalGeomSnapshot *)outSnap age:(CFTimeInterval *)outAge {
     os_unfair_lock_lock(&_lock);
-    BOOL ok = _hasRect;
-    if (ok && outRect) *outRect = _rectPx;
-    if (outAge) *outAge = _hasRect ? (CACurrentMediaTime() - _lastSyncTime) : 999.0;
+    BOOL ok = _snap.isValid;
+    if (outSnap) *outSnap = _snap;
+    if (outAge) *outAge = _snap.isValid ? (CACurrentMediaTime() - _lastSyncTime) : 999.0;
     os_unfair_lock_unlock(&_lock);
     return ok;
 }
-- (void)setRectPx:(CGRect)rectPx time:(CFTimeInterval)now {
+- (void)setSnapshot:(const L3DMetalGeomSnapshot &)snap time:(CFTimeInterval)now {
     os_unfair_lock_lock(&_lock);
-    _rectPx = rectPx;
-    _hasRect = YES;
+    _snap = snap;
     _lastSyncTime = now;
     os_unfair_lock_unlock(&_lock);
 }
@@ -69,7 +158,10 @@ static id<MTLCommandQueue> gFallbackBlitQueue = nil;
 }
 @end
 
-static CGRect L3DComputeMetalLayerRectPxOnMainThread(CAMetalLayer *layer, CGFloat scale) {
+static L3DMetalGeomSnapshot L3DComputeMetalLayerGeomOnMainThread(CAMetalLayer *layer, CGFloat fallbackScale) {
+    L3DMetalGeomSnapshot snap;
+    if (!layer) return snap;
+
     CALayer *cur = layer;
     CALayer *winLayer = nil;
     while (cur) {
@@ -80,17 +172,129 @@ static CGRect L3DComputeMetalLayerRectPxOnMainThread(CAMetalLayer *layer, CGFloa
         cur = cur.superlayer;
     }
     if (!winLayer || winLayer.bounds.size.width < 1.0 || winLayer.bounds.size.height < 1.0) {
-        return CGRectZero;
+        return snap;
     }
-    CGRect rectInWin = [layer convertRect:layer.bounds toLayer:winLayer];
-    CGRect clipped = CGRectIntersection(rectInWin, winLayer.bounds);
-    if (CGRectIsNull(clipped) || CGRectIsEmpty(clipped)) {
-        return CGRectZero;
+
+    UIWindow *win = (UIWindow *)winLayer.delegate;
+    CGFloat nativeScale = (win.screen.nativeScale >= 1.0) ? win.screen.nativeScale : [UIScreen mainScreen].nativeScale;
+    if (nativeScale < 1.0) nativeScale = (fallbackScale >= 1.0 ? fallbackScale : 3.0);
+
+    // Use presentationLayer when animating (UI drawer, feed swipe, resize) so 3D alignment tracks live UI position!
+    CALayer *srcLayer = layer.presentationLayer ?: layer;
+    CALayer *dstWinLayer = winLayer.presentationLayer ?: winLayer;
+    CGRect rectInWin = [srcLayer convertRect:srcLayer.bounds toLayer:dstWinLayer];
+    if (CGRectIsNull(rectInWin) || CGRectIsInfinite(rectInWin) ||
+        !isfinite(rectInWin.origin.x) || !isfinite(rectInWin.origin.y) ||
+        !isfinite(rectInWin.size.width) || !isfinite(rectInWin.size.height) ||
+        rectInWin.size.width < 2.0 || rectInWin.size.height < 2.0) {
+        rectInWin = [layer convertRect:layer.bounds toLayer:winLayer];
     }
-    return CGRectMake(MAX(0.0, round(clipped.origin.x * scale)),
-                      MAX(0.0, round(clipped.origin.y * scale)),
-                      MAX(2.0, round(clipped.size.width * scale)),
-                      MAX(2.0, round(clipped.size.height * scale)));
+
+    CGRect winBounds = winLayer.bounds;
+    CGRect clipped = CGRectIntersection(rectInWin, winBounds);
+    if (CGRectIsNull(clipped) || CGRectIsEmpty(clipped) ||
+        clipped.size.width < 2.0 || clipped.size.height < 2.0) {
+        return snap;
+    }
+
+    CGFloat maxWinPxW = MAX(2.0, floor(winBounds.size.width * nativeScale));
+    CGFloat maxWinPxH = MAX(2.0, floor(winBounds.size.height * nativeScale));
+    CGFloat pxX = MAX(0.0, round(clipped.origin.x * nativeScale));
+    CGFloat pxY = MAX(0.0, round(clipped.origin.y * nativeScale));
+    CGFloat pxMaxX = MIN(maxWinPxW, round(CGRectGetMaxX(clipped) * nativeScale));
+    CGFloat pxMaxY = MIN(maxWinPxH, round(CGRectGetMaxY(clipped) * nativeScale));
+    if (pxMaxX - pxX < 2.0 || pxMaxY - pxY < 2.0) {
+        return snap;
+    }
+    CGFloat pxW = pxMaxX - pxX;
+    CGFloat pxH = pxMaxY - pxY;
+
+    CGRect snappedRootRect = CGRectMake(pxX / nativeScale, pxY / nativeScale, pxW / nativeScale, pxH / nativeScale);
+    CGRect snappedOverlayFrame = [winLayer convertRect:snappedRootRect toLayer:layer];
+    if (CGRectIsNull(snappedOverlayFrame) || CGRectIsInfinite(snappedOverlayFrame) ||
+        !isfinite(snappedOverlayFrame.origin.x) || !isfinite(snappedOverlayFrame.origin.y) ||
+        !isfinite(snappedOverlayFrame.size.width) || !isfinite(snappedOverlayFrame.size.height) ||
+        snappedOverlayFrame.size.width < 2.0 || snappedOverlayFrame.size.height < 2.0) {
+        snappedOverlayFrame = layer.bounds;
+    }
+
+    snap.rectInWin = rectInWin;
+    snap.clippedRectInWin = clipped;
+    snap.winBounds = winBounds;
+    snap.snappedRectPx = CGRectMake(pxX, pxY, pxW, pxH);
+    snap.snappedOverlayFrame = snappedOverlayFrame;
+    snap.nativeScale = nativeScale;
+    snap.isValid = YES;
+    return snap;
+}
+
+static BOOL L3DShouldUseAlignedOverlay(const L3DMetalGeomSnapshot &geom, NSUInteger texW, NSUInteger texH) {
+    if (!geom.isValid || geom.snappedRectPx.size.width < 20.0 || geom.snappedRectPx.size.height < 20.0) {
+        return NO;
+    }
+    CGFloat scale = geom.nativeScale;
+    CGFloat winPxW = round(geom.winBounds.size.width * scale);
+    CGFloat winPxH = round(geom.winBounds.size.height * scale);
+
+    BOOL overscanned = (geom.rectInWin.origin.x < -0.5 ||
+                        geom.rectInWin.origin.y < -0.5 ||
+                        CGRectGetMaxX(geom.rectInWin) > geom.winBounds.size.width + 0.5 ||
+                        CGRectGetMaxY(geom.rectInWin) > geom.winBounds.size.height + 0.5 ||
+                        (CGFloat)texW > winPxW + 1.0 ||
+                        (CGFloat)texH > winPxH + 1.0);
+    BOOL scaled = (fabs(geom.rectInWin.size.width * scale - (CGFloat)texW) > 1.5 ||
+                   fabs(geom.rectInWin.size.height * scale - (CGFloat)texH) > 1.5);
+    return (overscanned || scaled);
+}
+
+static CAMetalLayer *L3DSyncAlignedOverlayOnMain(CAMetalLayer *hostLayer,
+                                                id<MTLDevice> device,
+                                                const L3DMetalGeomSnapshot &geom,
+                                                BOOL showOverlay) {
+    if (!hostLayer) return nil;
+    CAMetalLayer *ov = objc_getAssociatedObject(hostLayer, kL3DMetalOverlayKey);
+    if (!showOverlay) {
+        if (ov && !ov.hidden) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            ov.hidden = YES;
+            [CATransaction commit];
+        }
+        return nil;
+    }
+    if (!ov && device) {
+        ov = [CAMetalLayer layer];
+        ov.device = device;
+        ov.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        CGColorSpaceRef p3 = L3DGetDisplayP3ColorSpace();
+        if (p3) ov.colorspace = p3;
+        ov.framebufferOnly = NO;
+        ov.opaque = YES;
+        ov.allowsNextDrawableTimeout = YES;
+        ov.magnificationFilter = kCAFilterNearest;
+        ov.minificationFilter = kCAFilterNearest;
+        ov.zPosition = 9999.0;
+        L3DMarkOwnMetalLayer(ov);
+        objc_setAssociatedObject(hostLayer, kL3DMetalOverlayKey, ov, OBJC_ASSOCIATION_RETAIN);
+    }
+    if (!ov) return nil;
+
+    BOOL frameDiff = (fabs(ov.frame.origin.x - geom.snappedOverlayFrame.origin.x) > 0.05 ||
+                      fabs(ov.frame.origin.y - geom.snappedOverlayFrame.origin.y) > 0.05 ||
+                      fabs(ov.frame.size.width - geom.snappedOverlayFrame.size.width) > 0.05 ||
+                      fabs(ov.frame.size.height - geom.snappedOverlayFrame.size.height) > 0.05);
+    if (ov.superlayer != hostLayer || ov.hidden || frameDiff || ov.contentsScale != geom.nativeScale) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (ov.superlayer != hostLayer) {
+            [hostLayer addSublayer:ov];
+        }
+        ov.hidden = NO;
+        ov.frame = geom.snappedOverlayFrame;
+        ov.contentsScale = geom.nativeScale;
+        [CATransaction commit];
+    }
+    return ov;
 }
 
 static dispatch_queue_t L3DGetMetalRenderQueue(void) {
@@ -125,12 +329,18 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
     std::atomic<bool> _presented;
 }
 @property (nonatomic, strong) id<CAMetalDrawable> realDrawable;
+@property (nonatomic, weak, nullable) CAMetalLayer *hostLayer;
+@property (nonatomic, strong, nullable) CAMetalLayer *alignedOverlay;
 @property (nonatomic, strong) id<MTLTexture> captureTexture;
-@property (nonatomic, assign) CGRect capturedRectPx;
+@property (nonatomic, assign) L3DMetalGeomSnapshot capturedGeom;
+@property (nonatomic, assign) BOOL useAlignedOverlay;
 @property (nonatomic, assign) BOOL capturedIsLandscape;
 - (instancetype)initWithRealDrawable:(id<CAMetalDrawable>)real
+                           hostLayer:(CAMetalLayer *)hostLayer
+                      alignedOverlay:(nullable CAMetalLayer *)alignedOverlay
                       captureTexture:(id<MTLTexture>)capture
-                              rectPx:(CGRect)rectPx
+                                geom:(const L3DMetalGeomSnapshot &)geom
+                   useAlignedOverlay:(BOOL)useAlignedOverlay
                          isLandscape:(BOOL)isLandscape;
 - (void)blitFallbackAndPresent;
 - (void)renderAndPresentOnBackgroundQueue;
@@ -139,14 +349,20 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
 @implementation L3DProxyDrawable
 
 - (instancetype)initWithRealDrawable:(id<CAMetalDrawable>)real
+                           hostLayer:(CAMetalLayer *)hostLayer
+                      alignedOverlay:(nullable CAMetalLayer *)alignedOverlay
                       captureTexture:(id<MTLTexture>)capture
-                              rectPx:(CGRect)rectPx
+                                geom:(const L3DMetalGeomSnapshot &)geom
+                   useAlignedOverlay:(BOOL)useAlignedOverlay
                          isLandscape:(BOOL)isLandscape {
     self = [super init];
     if (self) {
         _realDrawable = real;
+        _hostLayer = hostLayer;
+        _alignedOverlay = alignedOverlay;
         _captureTexture = capture;
-        _capturedRectPx = rectPx;
+        _capturedGeom = geom;
+        _useAlignedOverlay = useAlignedOverlay;
         _capturedIsLandscape = isLandscape;
         _presented.store(false, std::memory_order_relaxed);
     }
@@ -215,6 +431,81 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
     [cb commit];
 }
 
+- (nullable id<MTLTexture>)croppedVisibleCaptureTextureForGeom:(const L3DMetalGeomSnapshot &)geom
+                                                        device:(id<MTLDevice>)device {
+    id<MTLTexture> src = self.captureTexture;
+    if (!src || !device || !geom.isValid ||
+        geom.rectInWin.size.width < 1.0 || geom.rectInWin.size.height < 1.0) {
+        return src;
+    }
+    CGFloat u0 = (geom.clippedRectInWin.origin.x - geom.rectInWin.origin.x) / geom.rectInWin.size.width;
+    CGFloat v0 = (geom.clippedRectInWin.origin.y - geom.rectInWin.origin.y) / geom.rectInWin.size.height;
+    CGFloat u1 = (CGRectGetMaxX(geom.clippedRectInWin) - geom.rectInWin.origin.x) / geom.rectInWin.size.width;
+    CGFloat v1 = (CGRectGetMaxY(geom.clippedRectInWin) - geom.rectInWin.origin.y) / geom.rectInWin.size.height;
+    u0 = fmax(0.0, fmin(1.0, u0));
+    v0 = fmax(0.0, fmin(1.0, v0));
+    u1 = fmax(0.0, fmin(1.0, u1));
+    v1 = fmax(0.0, fmin(1.0, v1));
+
+    NSUInteger srcW = src.width;
+    NSUInteger srcH = src.height;
+    NSUInteger cropX = (NSUInteger)floor(u0 * (CGFloat)srcW);
+    NSUInteger cropY = (NSUInteger)floor(v0 * (CGFloat)srcH);
+    NSUInteger cropW = (NSUInteger)round((u1 - u0) * (CGFloat)srcW);
+    NSUInteger cropH = (NSUInteger)round((v1 - v0) * (CGFloat)srcH);
+    if (cropX >= srcW) cropX = 0;
+    if (cropY >= srcH) cropY = 0;
+    if (cropX + cropW > srcW) cropW = srcW - cropX;
+    if (cropY + cropH > srcH) cropH = srcH - cropY;
+
+    if (cropW < 16 || cropH < 16 || (cropX == 0 && cropY == 0 && cropW == srcW && cropH == srcH)) {
+        return src;
+    }
+
+    CAMetalLayer *host = self.hostLayer;
+    id<MTLTexture> cropTex = host ? objc_getAssociatedObject(host, kL3DMetalCropTexKey) : nil;
+    if (!cropTex ||
+        cropTex.width != cropW ||
+        cropTex.height != cropH ||
+        cropTex.pixelFormat != src.pixelFormat ||
+        cropTex.device != device) {
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat
+                                                                                        width:cropW
+                                                                                       height:cropH
+                                                                                    mipmapped:NO];
+        MTLTextureUsage u = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        if (src.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
+            src.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB) {
+            u |= MTLTextureUsagePixelFormatView;
+        }
+        desc.usage = u;
+        desc.storageMode = MTLStorageModePrivate;
+        cropTex = [device newTextureWithDescriptor:desc];
+        if (host && cropTex) {
+            objc_setAssociatedObject(host, kL3DMetalCropTexKey, cropTex, OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+    if (!cropTex) return src;
+
+    id<MTLCommandQueue> q = L3DGetFallbackBlitQueue(device);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!cb || !blit) return src;
+    [blit copyFromTexture:src
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(cropX, cropY, 0)
+               sourceSize:MTLSizeMake(cropW, cropH, 1)
+                toTexture:cropTex
+         destinationSlice:0
+         destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    return cropTex;
+}
+
 - (void)renderAndPresentOnBackgroundQueue {
     if (_presented.exchange(true, std::memory_order_acq_rel)) return;
 
@@ -235,23 +526,62 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
 
     dispatch_async(L3DGetMetalRenderQueue(), ^{
         @autoreleasepool {
-            id<MTLTexture> dstTex = self.realDrawable.texture;
             BOOL ok = NO;
-            if (dstTex && [L3DEngine shared].isActive) {
-                MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-                rpd.colorAttachments[0].texture = dstTex;
-                rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-                rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-                rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLTexture> realDstTex = self.realDrawable.texture;
+            if (realDstTex && [L3DEngine shared].isActive) {
+                if (self.useAlignedOverlay && self.alignedOverlay && self.capturedGeom.isValid) {
+                    // Screen-aligned 1:1 physical pixel overlay path (fixes TikTok 1285x2283 overscan & UI scaling!)
+                    CAMetalLayer *ov = self.alignedOverlay;
+                    CGSize targetSz = CGSizeMake(MIN(8192.0, MAX(2.0, round(self.capturedGeom.snappedRectPx.size.width))),
+                                                 MIN(8192.0, MAX(2.0, round(self.capturedGeom.snappedRectPx.size.height))));
+                    if (fabs(ov.drawableSize.width - targetSz.width) >= 0.5 ||
+                        fabs(ov.drawableSize.height - targetSz.height) >= 0.5) {
+                        [CATransaction begin];
+                        [CATransaction setDisableActions:YES];
+                        ov.drawableSize = targetSz;
+                        [CATransaction commit];
+                    }
+                    id<CAMetalDrawable> ovDrawable = [ov nextDrawable];
+                    if (ovDrawable && ovDrawable.texture &&
+                        fabs((double)ovDrawable.texture.width - targetSz.width) < 1.0 &&
+                        fabs((double)ovDrawable.texture.height - targetSz.height) < 1.0) {
+                        id<MTLTexture> croppedInput = [self croppedVisibleCaptureTextureForGeom:self.capturedGeom
+                                                                                         device:ovDrawable.texture.device];
+                        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                        rpd.colorAttachments[0].texture = ovDrawable.texture;
+                        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+                        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+                        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
 
-                ok = [[L3DEngine shared] renderTexture:self.captureTexture
-                                            toDrawable:self.realDrawable
-                                  renderPassDescriptor:rpd
-                                            viewRectPx:self.capturedRectPx
-                                           isLandscape:self.capturedIsLandscape
-                                        overrideSource:[L3DEngine shared].sourceFormat
-                                          forCalibMode:NO
-                                               backend:@"Metal"];
+                        ok = [[L3DEngine shared] renderTexture:croppedInput
+                                                    toDrawable:ovDrawable
+                                          renderPassDescriptor:rpd
+                                                    viewRectPx:self.capturedGeom.snappedRectPx
+                                                   isLandscape:self.capturedIsLandscape
+                                                overrideSource:[L3DEngine shared].sourceFormat
+                                                  forCalibMode:NO
+                                                       backend:@"Metal"];
+                    }
+                } else {
+                    // Direct 1:1 physical pixel fast path (e.g. Bilibili 1170x658 / 2532x1170)
+                    CGRect rectPx = self.capturedGeom.isValid
+                                        ? self.capturedGeom.snappedRectPx
+                                        : CGRectMake(0, 0, (CGFloat)realDstTex.width, (CGFloat)realDstTex.height);
+                    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpd.colorAttachments[0].texture = realDstTex;
+                    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+                    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+                    ok = [[L3DEngine shared] renderTexture:self.captureTexture
+                                                toDrawable:self.realDrawable
+                                      renderPassDescriptor:rpd
+                                                viewRectPx:rectPx
+                                               isLandscape:self.capturedIsLandscape
+                                            overrideSource:[L3DEngine shared].sourceFormat
+                                              forCalibMode:NO
+                                                   backend:@"Metal"];
+                }
             }
             if (!ok) {
                 self->_presented.store(false, std::memory_order_release);
@@ -393,13 +723,13 @@ static id<CAMetalDrawable> swizzled_nextDrawable(CAMetalLayer *self, SEL _cmd) {
         return real;
     }
 
-    // Snapshot geometry safely (avoid accessing [UIScreen mainScreen] off main thread!)
+    // Snapshot geometry safely (real-time ~60Hz UI-adaptive refresh!)
     static std::atomic<double> gCachedMetalNativeScale{0.0};
     if (gCachedMetalNativeScale.load(std::memory_order_relaxed) < 1.0 && [NSThread isMainThread]) {
         gCachedMetalNativeScale.store([UIScreen mainScreen].nativeScale, std::memory_order_release);
     }
     double cachedScale = gCachedMetalNativeScale.load(std::memory_order_acquire);
-    CGFloat scale = (self.contentsScale > 0.5) ? self.contentsScale : (cachedScale >= 1.0 ? cachedScale : 3.0);
+    CGFloat fallbackScale = (self.contentsScale > 0.5) ? self.contentsScale : (cachedScale >= 1.0 ? cachedScale : 3.0);
 
     L3DMetalLayerGeomCache *geomCache = objc_getAssociatedObject(self, kL3DMetalGeomCacheKey);
     if (!geomCache) {
@@ -412,30 +742,48 @@ static id<CAMetalDrawable> swizzled_nextDrawable(CAMetalLayer *self, SEL _cmd) {
         if (gCaptureRingLock) [gCaptureRingLock unlock];
     }
 
-    CGRect rectPx = CGRectMake(0, 0, (CGFloat)realTex.width, (CGFloat)realTex.height);
+    L3DMetalGeomSnapshot geom;
+    BOOL useAlignedOverlay = NO;
+    CAMetalLayer *alignedOverlay = nil;
+
     if ([NSThread isMainThread]) {
-        CGRect computed = L3DComputeMetalLayerRectPxOnMainThread(self, scale);
-        if (computed.size.width >= 2.0 && computed.size.height >= 2.0) {
-            rectPx = computed;
-            [geomCache setRectPx:rectPx time:CACurrentMediaTime()];
+        geom = L3DComputeMetalLayerGeomOnMainThread(self, fallbackScale);
+        if (geom.isValid) {
+            [geomCache setSnapshot:geom time:CACurrentMediaTime()];
+            useAlignedOverlay = L3DShouldUseAlignedOverlay(geom, realTex.width, realTex.height);
+            if (!useAlignedOverlay) {
+                L3DApply3DStyleToHostLayerOnMain(self);
+            }
+            alignedOverlay = L3DSyncAlignedOverlayOnMain(self, realTex.device, geom, useAlignedOverlay);
         }
     } else {
-        CGRect cachedRect = CGRectZero;
         CFTimeInterval age = 999.0;
-        if ([geomCache getRectPx:&cachedRect age:&age] && cachedRect.size.width >= 2.0 && cachedRect.size.height >= 2.0) {
-            rectPx = cachedRect;
+        if ([geomCache getSnapshot:&geom age:&age] && geom.isValid) {
+            useAlignedOverlay = L3DShouldUseAlignedOverlay(geom, realTex.width, realTex.height);
+            if (useAlignedOverlay) {
+                alignedOverlay = objc_getAssociatedObject(self, kL3DMetalOverlayKey);
+            }
         }
-        if (age > 0.25 && [geomCache tryScheduleSync]) {
+        // Refresh geometry every ~15ms (~60Hz) so UI animations, comment drawers, and resizes stay locked 1:1!
+        if ((age > 0.015 || (useAlignedOverlay && !alignedOverlay)) && [geomCache tryScheduleSync]) {
             __weak CAMetalLayer *weakLayer = self;
+            id<MTLDevice> dev = realTex.device;
+            NSUInteger tw = realTex.width;
+            NSUInteger th = realTex.height;
             dispatch_async(dispatch_get_main_queue(), ^{
                 CAMetalLayer *strongLayer = weakLayer;
-                if (strongLayer) {
+                if (strongLayer && [L3DEngine shared].isActive) {
                     double sc = [UIScreen mainScreen].nativeScale;
                     if (sc >= 1.0) gCachedMetalNativeScale.store(sc, std::memory_order_release);
                     CGFloat s = (strongLayer.contentsScale > 0.5) ? strongLayer.contentsScale : (sc >= 1.0 ? sc : 3.0);
-                    CGRect computed = L3DComputeMetalLayerRectPxOnMainThread(strongLayer, s);
-                    if (computed.size.width >= 2.0 && computed.size.height >= 2.0) {
-                        [geomCache setRectPx:computed time:CACurrentMediaTime()];
+                    L3DMetalGeomSnapshot computed = L3DComputeMetalLayerGeomOnMainThread(strongLayer, s);
+                    if (computed.isValid) {
+                        [geomCache setSnapshot:computed time:CACurrentMediaTime()];
+                        BOOL needOv = L3DShouldUseAlignedOverlay(computed, tw, th);
+                        if (!needOv) {
+                            L3DApply3DStyleToHostLayerOnMain(strongLayer);
+                        }
+                        L3DSyncAlignedOverlayOnMain(strongLayer, dev, computed, needOv);
                     }
                 }
                 [geomCache finishSync];
@@ -445,8 +793,11 @@ static id<CAMetalDrawable> swizzled_nextDrawable(CAMetalLayer *self, SEL _cmd) {
     BOOL isLandscape = L3DCurrentScreenIsLandscape(realTex.width, realTex.height);
 
     return [[L3DProxyDrawable alloc] initWithRealDrawable:real
+                                                hostLayer:self
+                                           alignedOverlay:alignedOverlay
                                            captureTexture:capTex
-                                                   rectPx:rectPx
+                                                     geom:geom
+                                        useAlignedOverlay:useAlignedOverlay
                                               isLandscape:isLandscape];
 }
 
@@ -587,6 +938,21 @@ void L3DInstallMetalHooks(void) {
         if (mNext) {
             orig_nextDrawable = method_setImplementation(mNext, (IMP)swizzled_nextDrawable);
         }
+
+        // Hide aligned overlays & restore host CAMetalLayer colorspace/filters immediately when 3D turns OFF
+        [[NSNotificationCenter defaultCenter] addObserverForName:L3DEngineStateDidChangeNotification
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(__unused NSNotification *note) {
+            if (![L3DEngine shared].isActive && gTrackedMetalLock && gTrackedHostMetalLayers) {
+                [gTrackedMetalLock lock];
+                NSArray<CAMetalLayer *> *layers = gTrackedHostMetalLayers.allObjects;
+                [gTrackedMetalLock unlock];
+                for (CAMetalLayer *lay in layers) {
+                    L3DRestoreHostLayerStyleOnMain(lay);
+                }
+            }
+        }];
 
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [dev newCommandQueue];
