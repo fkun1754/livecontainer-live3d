@@ -48,7 +48,7 @@ struct DIBRParams {
     float convergence;     // Zero-parallax depth plane (0.0=far .. 1.0=near, default 0.45)
     float swapSign;        // +1.0 normal L/R, -1.0 swapped R/L
     float edgeMargin;      // Slight zoom margin to hide border disocclusion
-    float brightnessBoost; // Clamped 1.0..2.0 soft perceptual lift
+    float brightnessBoost; // Clamped 1.0..5.0 soft perceptual lift
     float encodeSRGB;      // 1.0 when input is sRGB without PixelFormatView
 };
 
@@ -1529,7 +1529,7 @@ static inline MTLSize L3DMakeThreadgroupGrid(NSUInteger width, NSUInteger height
         }
     }
 
-    float clampedBoost = std::isfinite(brightnessBoost) ? fmaxf(1.0f, fminf(2.0f, brightnessBoost)) : 1.0f;
+    float clampedBoost = std::isfinite(brightnessBoost) ? fmaxf(1.0f, fminf(5.0f, brightnessBoost)) : 1.0f;
 
     // 1. Decide if ANE depth estimation should run on this frame (encoded into the SAME command buffer
     // as DIBR below to eliminate the extra preCB submission + waitUntilCompleted stall!)
