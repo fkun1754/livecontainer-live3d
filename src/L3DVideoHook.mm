@@ -1309,14 +1309,20 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     }
 
     L3DSourceFormat srcFmt = [L3DEngine shared].sourceFormat;
+    L3DScaleMode scaleMode = [L3DEngine shared].scaleMode;
     CGRect targetFrame = ownerLayer.bounds;
     CGRect videoRect = CGRectZero;
-    // In native 3D modes (SBS/TB/VR), use full AVPlayerLayer container bounds so Full-SBS/TB isn't double-letterboxed.
-    if ([ownerLayer isKindOfClass:[AVPlayerLayer class]] && srcFmt == L3DSourceFormat2D) {
+    // Restore v1.0.2 AVPlayerLayer videoRect sizing so 3D synthesis matches the original video rect
+    // instead of stretching to full screen; expand only for ultra-wide Full-SBS or explicit 3D Full-Width.
+    if ([ownerLayer isKindOfClass:[AVPlayerLayer class]]) {
         CGRect vr = ((AVPlayerLayer *)ownerLayer).videoRect;
         if (!CGRectIsEmpty(vr) && vr.size.width >= 20 && vr.size.height >= 20) {
-            targetFrame = vr;
-            videoRect = vr;
+            double vrAspect = vr.size.width / vr.size.height;
+            BOOL isFullSBSWide = (srcFmt == L3DSourceFormatLR && (vrAspect >= 2.6 || scaleMode == L3DScaleModeFullWidth));
+            if (!isFullSBSWide) {
+                targetFrame = vr;
+                videoRect = vr;
+            }
         }
     }
 
@@ -1969,13 +1975,16 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
             if ([owner isKindOfClass:[AVPlayerLayer class]]) {
                 if (snap.lastSourceFormat != curSrcFmt) {
                     targetChanged = YES;
-                } else if (curSrcFmt == L3DSourceFormat2D) {
+                } else {
                     CGRect vr = ((AVPlayerLayer *)owner).videoRect;
                     if (!CGRectIsEmpty(vr) && vr.size.width >= 20 && vr.size.height >= 20) {
-                        if (fabs(vr.origin.x - snap.lastVideoRect.origin.x) > 0.15 ||
-                            fabs(vr.origin.y - snap.lastVideoRect.origin.y) > 0.15 ||
-                            fabs(vr.size.width - snap.lastVideoRect.size.width) > 0.15 ||
-                            fabs(vr.size.height - snap.lastVideoRect.size.height) > 0.15) {
+                        double vrAspect = vr.size.width / vr.size.height;
+                        BOOL isFullSBSWide = (curSrcFmt == L3DSourceFormatLR && (vrAspect >= 2.6 || [L3DEngine shared].scaleMode == L3DScaleModeFullWidth));
+                        CGRect desiredVR = isFullSBSWide ? CGRectZero : vr;
+                        if (fabs(desiredVR.origin.x - snap.lastVideoRect.origin.x) > 0.15 ||
+                            fabs(desiredVR.origin.y - snap.lastVideoRect.origin.y) > 0.15 ||
+                            fabs(desiredVR.size.width - snap.lastVideoRect.size.width) > 0.15 ||
+                            fabs(desiredVR.size.height - snap.lastVideoRect.size.height) > 0.15) {
                             targetChanged = YES;
                         }
                     }

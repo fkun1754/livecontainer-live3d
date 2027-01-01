@@ -115,7 +115,8 @@ kernel void l3d_boost_brightness(
     if (p.boost > 1.001f) {
         float3 lifted = c * p.boost;
         float3 shoulder = lifted / (1.0f + max(p.boost - 1.0f, 0.0f) * c);
-        c = clamp(mix(lifted, shoulder, 0.45f), 0.0f, 1.0f);
+        float shoulderMix = clamp(0.45f + max(p.boost - 1.5f, 0.0f) * 0.40f, 0.45f, 0.65f);
+        c = clamp(mix(lifted, shoulder, shoulderMix), 0.0f, 1.0f);
     }
     outTex.write(float4(c, raw.a), gid);
 }
@@ -454,8 +455,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 @property (nonatomic, strong, nullable) id<MTLDevice> device;
 @property (nonatomic, strong, nullable) id<MTLCommandQueue> swapBlitQueue;
 @property (nonatomic, strong, nullable) id<MTLTexture> swapTexture;
+@property (nonatomic, strong, nullable) id<MTLTexture> zoom2xTexture;
 @property (nonatomic, strong, nullable) id<MTLComputePipelineState> boostPipeline;
 @property (nonatomic, strong, nullable) id<MTLTexture> boostTexture;
+@property (nonatomic, assign) float lastAppliedScaleFactor;
 @property (nonatomic, strong) NSLock *renderLock;
 @property (nonatomic, strong) dispatch_queue_t eyeTrackQueue;
 @property (nonatomic, assign) BOOL isS3DReady;
@@ -533,6 +536,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _displayFormat = L3DDisplayFormat2D;
         _sourceFormat = L3DSourceFormatLR;    // 3D 左右 (SBS)
         _scaleMode = L3DScaleModeStandard;    // 官方默认: 1 = 标准
+        _fullWidthZoom2x = NO;                // 3D全宽画面放大两倍 (默认关闭)
+        _lastAppliedScaleFactor = 1.0f;
         _swapEyes = NO;
         _autoStopWhenNoSurface = NO;          // 默认保持合成，不自动关闭
         _eyeTrackingEnabled = YES;
@@ -541,7 +546,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _plusModeEnabled = NO;                // 与官方 ProtoV3DMTKView 默认一致，避免 passv=4..15 导致明显变暗
         _aiDepthStrength = 2.0f;              // Depth Anything V2 立体深度强度 (0.5 ~ 5.0)
         _atomicAiDepthStrength.store(2.0f, std::memory_order_relaxed);
-        _brightnessBoost = 1.15f;             // 3D亮度补偿 (1.0 ~ 1.5)
+        _brightnessBoost = 1.15f;             // 3D亮度补偿 (1.0 ~ 2.0)
         _atomicBrightnessBoost.store(1.15f, std::memory_order_relaxed);
         _autoBrightnessEnabled = YES;         // 3D开启时自动提亮背光，关闭时恢复
         _isCalibrating = NO;
@@ -812,6 +817,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     NSInteger prefsVersion = [dict[@"prefsVersion"] integerValue];
     if (dict[@"sourceFormat"]) _sourceFormat = (L3DSourceFormat)[dict[@"sourceFormat"] integerValue];
     if (dict[@"scaleMode"]) _scaleMode = (L3DScaleMode)[dict[@"scaleMode"] integerValue];
+    if (dict[@"fullWidthZoom2x"] != nil) _fullWidthZoom2x = [dict[@"fullWidthZoom2x"] boolValue];
     if (dict[@"swapEyes"]) _swapEyes = [dict[@"swapEyes"] boolValue];
     if (dict[@"autoStopWhenNoSurface"]) _autoStopWhenNoSurface = [dict[@"autoStopWhenNoSurface"] boolValue];
     if (dict[@"eyeTrackingEnabled"]) _eyeTrackingEnabled = [dict[@"eyeTrackingEnabled"] boolValue];
@@ -829,7 +835,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _atomicAiDepthStrength.store(s, std::memory_order_relaxed);
     }
     if (dict[@"brightnessBoost"]) {
-        float b = MAX(1.0f, MIN(1.5f, [dict[@"brightnessBoost"] floatValue]));
+        float b = MAX(1.0f, MIN(2.0f, [dict[@"brightnessBoost"] floatValue]));
         _brightnessBoost = b;
         _atomicBrightnessBoost.store(b, std::memory_order_relaxed);
     }
@@ -846,6 +852,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         @"prefsVersion": @(2),
         @"sourceFormat": @(self.sourceFormat),
         @"scaleMode": @(self.scaleMode),
+        @"fullWidthZoom2x": @(self.fullWidthZoom2x),
         @"swapEyes": @(self.swapEyes),
         @"autoStopWhenNoSurface": @(self.autoStopWhenNoSurface),
         @"eyeTrackingEnabled": @(self.eyeTrackingEnabled),
@@ -1081,6 +1088,75 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     return self.swapTexture;
 }
 
+// Zero-overhead GPU 2x center zoom per eye for Full-Width 3D (L3DScaleModeFullWidth + fullWidthZoom2x)
+- (id<MTLTexture>)zoom2xTextureIfNeeded:(id<MTLTexture>)srcTex
+                                 device:(id<MTLDevice>)device
+                                 inType:(int)inType {
+    if (!srcTex || !device) return srcTex;
+    BOOL isLR = (inType == (int)L3DSourceFormatLR);
+    BOOL isTB = (inType == (int)L3DSourceFormatTB);
+    if (!isLR && !isTB) return srcTex;
+
+    NSUInteger w = srcTex.width;
+    NSUInteger h = srcTex.height;
+    NSUInteger eyeW = isLR ? (w / 2) : w;
+    NSUInteger eyeH = isTB ? (h / 2) : h;
+    NSUInteger cropW = (eyeW / 2) & ~(NSUInteger)1;
+    NSUInteger cropH = (eyeH / 2) & ~(NSUInteger)1;
+    if (cropW < 16 || cropH < 16) return srcTex;
+
+    NSUInteger outW = isLR ? (cropW * 2) : cropW;
+    NSUInteger outH = isTB ? (cropH * 2) : cropH;
+    NSUInteger offX = (eyeW - cropW) / 2;
+    NSUInteger offY = (eyeH - cropH) / 2;
+
+    if (!self.swapBlitQueue || self.swapBlitQueue.device != device) {
+        self.swapBlitQueue = [device newCommandQueue];
+    }
+    if (!self.swapBlitQueue) return srcTex;
+
+    if (!self.zoom2xTexture ||
+        self.zoom2xTexture.width != outW ||
+        self.zoom2xTexture.height != outH ||
+        self.zoom2xTexture.pixelFormat != srcTex.pixelFormat ||
+        self.zoom2xTexture.device != device) {
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:srcTex.pixelFormat
+                                                                                        width:outW
+                                                                                       height:outH
+                                                                                    mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        desc.storageMode = MTLStorageModePrivate;
+        self.zoom2xTexture = [device newTextureWithDescriptor:desc];
+    }
+    if (!self.zoom2xTexture) return srcTex;
+
+    id<MTLCommandBuffer> cb = [self.swapBlitQueue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!cb || !blit) return srcTex;
+    if (isLR) {
+        [blit copyFromTexture:srcTex sourceSlice:0 sourceLevel:0
+                 sourceOrigin:MTLOriginMake(offX, offY, 0) sourceSize:MTLSizeMake(cropW, cropH, 1)
+                    toTexture:self.zoom2xTexture destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit copyFromTexture:srcTex sourceSlice:0 sourceLevel:0
+                 sourceOrigin:MTLOriginMake(eyeW + offX, offY, 0) sourceSize:MTLSizeMake(cropW, cropH, 1)
+                    toTexture:self.zoom2xTexture destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(cropW, 0, 0)];
+    } else {
+        [blit copyFromTexture:srcTex sourceSlice:0 sourceLevel:0
+                 sourceOrigin:MTLOriginMake(offX, offY, 0) sourceSize:MTLSizeMake(cropW, cropH, 1)
+                    toTexture:self.zoom2xTexture destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit copyFromTexture:srcTex sourceSlice:0 sourceLevel:0
+                 sourceOrigin:MTLOriginMake(offX, eyeH + offY, 0) sourceSize:MTLSizeMake(cropW, cropH, 1)
+                    toTexture:self.zoom2xTexture destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, cropH, 0)];
+    }
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    return self.zoom2xTexture;
+}
 
 // Pre-3D GPU brightness soft-shoulder boost & sRGB double-gamma fix for non-DepthEngine inputs (SBS/TB/VR)
 - (id<MTLTexture>)preprocessTextureForBrightnessAndSRGB:(id<MTLTexture>)srcTex
@@ -1435,6 +1511,22 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         texToRender = [self preprocessTextureForBrightnessAndSRGB:texToRender device:dev boost:boost];
     }
 
+    BOOL wantFullWidth2x = (!forCalibMode && scaleType == L3DScaleModeFullWidth && self.fullWidthZoom2x);
+    float desiredApiScale = 1.0f;
+    if (wantFullWidth2x) {
+        if (inType == (int)L3DSourceFormatLR || inType == (int)L3DSourceFormatTB) {
+            texToRender = [self zoom2xTextureIfNeeded:texToRender device:dev inType:inType];
+        } else {
+            desiredApiScale = 2.0f;
+        }
+    }
+    if (fabsf(desiredApiScale - self.lastAppliedScaleFactor) > 0.01f || needsReconfig) {
+        if ([self.api respondsToSelector:@selector(setScaleFactor:scaleCenterX:scaleCenterY:)]) {
+            [self.api setScaleFactor:desiredApiScale scaleCenterX:0.5f scaleCenterY:0.5f];
+        }
+        self.lastAppliedScaleFactor = desiredApiScale;
+    }
+
     int res = -1;
     @try {
         [self.api setDrawable:drawable renderPassDescriptor:rpd];
@@ -1549,6 +1641,14 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     L3DDiagLog(@"ScaleMode -> %ld", (long)scaleMode);
 }
 
+- (void)setFullWidthZoom2x:(BOOL)fullWidthZoom2x {
+    if (_fullWidthZoom2x == fullWidthZoom2x) return;
+    _fullWidthZoom2x = fullWidthZoom2x;
+    _atomicMixDirty.store(true, std::memory_order_release);
+    [self saveSharedPreferences];
+    L3DDiagLog(@"FullWidthZoom2x -> %d", (int)fullWidthZoom2x);
+}
+
 - (void)setSwapEyes:(BOOL)swapEyes {
     _swapEyes = swapEyes;
     [self saveSharedPreferences];
@@ -1579,7 +1679,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 - (void)setBrightnessBoost:(float)brightnessBoost persist:(BOOL)persist {
-    float clamped = MAX(1.0f, MIN(1.5f, brightnessBoost));
+    float clamped = MAX(1.0f, MIN(2.0f, brightnessBoost));
     _brightnessBoost = clamped;
     _atomicBrightnessBoost.store(clamped, std::memory_order_relaxed);
     if (persist) {

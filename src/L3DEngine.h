@@ -48,6 +48,7 @@ void L3DRefreshCachedScreenOrientation(void);
 @property (nonatomic, assign) L3DDisplayFormat displayFormat;
 @property (nonatomic, assign) L3DSourceFormat sourceFormat;
 @property (nonatomic, assign) L3DScaleMode scaleMode;
+@property (nonatomic, assign) BOOL fullWidthZoom2x;      // 3D全宽模式下画面放大两倍 (默认关闭)
 @property (nonatomic, assign) BOOL swapEyes;             // 左右眼交换 (GPU硬件Blit零延迟交换左右/上下半幅)
 @property (nonatomic, assign) BOOL autoStopWhenNoSurface;// 无可合成画面时自动关闭3D合成（默认关闭=保持合成）
 @property (nonatomic, assign) BOOL eyeTrackingEnabled;
@@ -55,7 +56,7 @@ void L3DRefreshCachedScreenOrientation(void);
 @property (nonatomic, assign) BOOL showEyeDistanceAlert;
 @property (nonatomic, assign) BOOL plusModeEnabled;      // 官方3D效果增强模式 (默认关闭以保持高亮度，与官方ProtoV3DMTKView一致)
 @property (nonatomic, assign) float aiDepthStrength;     // AI 2D->3D 深度强度调节 (0.5 ~ 5.0)
-@property (nonatomic, assign) float brightnessBoost;     // 3D亮度补偿 (1.0 ~ 1.5, 默认1.15)
+@property (nonatomic, assign) float brightnessBoost;     // 3D亮度补偿 (1.0 ~ 2.0, 默认1.15)
 @property (nonatomic, assign) BOOL autoBrightnessEnabled;// 3D开启时自动提亮背光，关闭时恢复 (默认开启)
 
 // When YES, normal app video/game hooks pause S3dapi rendering so calibration has exclusive access

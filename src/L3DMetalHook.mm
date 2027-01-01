@@ -13,6 +13,8 @@ static const void *kL3DCaptureTextureKey = &kL3DCaptureTextureKey;
 static const void *kL3DNativeSrcRingKey = &kL3DNativeSrcRingKey;
 static const void *kL3DPendingProxyKey = &kL3DPendingProxyKey;
 static const void *kL3DEncoderProxyKey = &kL3DEncoderProxyKey;
+static const void *kL3DCmdBufSrcKey = &kL3DCmdBufSrcKey;
+static const void *kL3DEncoderCmdSrcKey = &kL3DEncoderCmdSrcKey;
 static const void *kL3DMetalGeomCacheKey = &kL3DMetalGeomCacheKey;
 static const void *kL3DMetalOverlayKey = &kL3DMetalOverlayKey;
 static const void *kL3DMetalCropTexKey = &kL3DMetalCropTexKey;
@@ -499,6 +501,71 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
 - (void)renderAndPresentOnBackgroundQueue;
 @end
 
+@interface L3DCmdBufVideoSrc : NSObject
+@property (nonatomic, strong, nullable) id<MTLTexture> rawSrcYOrRGB;
+@property (nonatomic, strong, nullable) id<MTLTexture> rawSrcUOrUV;
+@property (nonatomic, strong, nullable) id<MTLTexture> rawSrcV;
+@property (nonatomic, assign) L3DVideoSrcKind rawSrcKind;
+@property (nonatomic, assign) BOOL rawSrcLocked;
+- (void)recordTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)index;
+@end
+
+@implementation L3DCmdBufVideoSrc
+- (void)recordTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)index {
+    if (self.rawSrcLocked || !tex || index >= 8) return;
+    if (tex.textureType != MTLTextureType2D) return;
+    NSUInteger w = tex.width;
+    NSUInteger h = tex.height;
+    if (w < 160 || h < 90) return;
+    MTLPixelFormat pf = tex.pixelFormat;
+
+    if (L3DIsSingleChannelFmt(pf)) {
+        if (!self.rawSrcYOrRGB || self.rawSrcKind == L3DVideoSrcRGB || w > self.rawSrcYOrRGB.width) {
+            if (self.rawSrcYOrRGB && L3DIsSingleChannelFmt(self.rawSrcYOrRGB.pixelFormat) &&
+                L3DIsHalfDim(self.rawSrcYOrRGB.width, w) && L3DIsHalfDim(self.rawSrcYOrRGB.height, h)) {
+                self.rawSrcUOrUV = self.rawSrcYOrRGB;
+            }
+            self.rawSrcYOrRGB = tex;
+            if (self.rawSrcUOrUV && L3DIsTwoChannelFmt(self.rawSrcUOrUV.pixelFormat) &&
+                L3DIsHalfDim(self.rawSrcUOrUV.width, w) && L3DIsHalfDim(self.rawSrcUOrUV.height, h)) {
+                self.rawSrcKind = L3DVideoSrcNV12;
+                self.rawSrcLocked = YES;
+            } else if (self.rawSrcUOrUV && self.rawSrcV) {
+                self.rawSrcKind = L3DVideoSrcYUV420P;
+                self.rawSrcLocked = YES;
+            }
+        } else if (self.rawSrcYOrRGB && L3DIsSingleChannelFmt(self.rawSrcYOrRGB.pixelFormat) &&
+                   L3DIsHalfDim(w, self.rawSrcYOrRGB.width) && L3DIsHalfDim(h, self.rawSrcYOrRGB.height)) {
+            if (!self.rawSrcUOrUV || !L3DIsSingleChannelFmt(self.rawSrcUOrUV.pixelFormat)) {
+                self.rawSrcUOrUV = tex;
+            } else if (self.rawSrcUOrUV != tex && !self.rawSrcV) {
+                self.rawSrcV = tex;
+                self.rawSrcKind = L3DVideoSrcYUV420P;
+                self.rawSrcLocked = YES;
+            }
+        }
+        return;
+    }
+
+    if (L3DIsTwoChannelFmt(pf)) {
+        self.rawSrcUOrUV = tex;
+        if (self.rawSrcYOrRGB && L3DIsSingleChannelFmt(self.rawSrcYOrRGB.pixelFormat) &&
+            L3DIsHalfDim(w, self.rawSrcYOrRGB.width) && L3DIsHalfDim(h, self.rawSrcYOrRGB.height)) {
+            self.rawSrcKind = L3DVideoSrcNV12;
+            self.rawSrcLocked = YES;
+        }
+        return;
+    }
+
+    if (L3DIsColorRGBFmt(pf) && self.rawSrcKind == L3DVideoSrcNone && index == 0 && w >= 240 && h >= 135) {
+        if (!self.rawSrcYOrRGB || (w * h > self.rawSrcYOrRGB.width * self.rawSrcYOrRGB.height)) {
+            self.rawSrcYOrRGB = tex;
+            self.rawSrcKind = L3DVideoSrcRGB;
+        }
+    }
+}
+@end
+
 @interface L3DWeakProxyBox : NSObject
 @property (nonatomic, weak, nullable) L3DProxyDrawable *proxy;
 @end
@@ -756,8 +823,8 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
 }
 
 - (void)recordFragmentSourceTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)index {
-    if (self.rawSrcLocked || !tex || index >= 3) return;
-    if (tex == self.captureTexture || tex.textureType != MTLTextureType2D) return;
+    if (self.rawSrcLocked || !tex || index >= 8) return;
+    if (tex == self.captureTexture || tex.parentTexture == self.captureTexture || tex.textureType != MTLTextureType2D) return;
     NSUInteger w = tex.width;
     NSUInteger h = tex.height;
     if (w < 160 || h < 90) return;
@@ -1036,11 +1103,15 @@ static void L3DHookRenderEncoderClass(Class encCls) {
         if (m) {
             __block IMP orig = method_getImplementation(m);
             id block = ^(id self, id<MTLTexture> tex, NSUInteger idx) {
-                if (tex && idx < 3) {
+                if (tex && idx < 8) {
                     L3DWeakProxyBox *box = objc_getAssociatedObject(self, kL3DEncoderProxyKey);
                     L3DProxyDrawable *proxy = box.proxy;
                     if (proxy) {
                         [proxy recordFragmentSourceTexture:tex atIndex:idx];
+                    }
+                    L3DCmdBufVideoSrc *cmdSrc = objc_getAssociatedObject(self, kL3DEncoderCmdSrcKey);
+                    if (cmdSrc) {
+                        [cmdSrc recordTexture:tex atIndex:idx];
                     }
                 }
                 if (orig) ((void (*)(id, SEL, id<MTLTexture>, NSUInteger))orig)(self, sel, tex, idx);
@@ -1059,14 +1130,18 @@ static void L3DHookRenderEncoderClass(Class encCls) {
         if (m) {
             __block IMP orig = method_getImplementation(m);
             id block = ^(id self, const id<MTLTexture> *textures, NSRange range) {
-                if (textures && range.length > 0 && range.location < 3) {
+                if (textures && range.length > 0 && range.location < 8) {
                     L3DWeakProxyBox *box = objc_getAssociatedObject(self, kL3DEncoderProxyKey);
                     L3DProxyDrawable *proxy = box.proxy;
-                    if (proxy) {
-                        NSUInteger end = MIN((NSUInteger)3, range.location + range.length);
+                    L3DCmdBufVideoSrc *cmdSrc = objc_getAssociatedObject(self, kL3DEncoderCmdSrcKey);
+                    if (proxy || cmdSrc) {
+                        NSUInteger end = MIN((NSUInteger)8, range.location + range.length);
                         for (NSUInteger i = range.location; i < end; i++) {
                             id<MTLTexture> tex = textures[i - range.location];
-                            if (tex) [proxy recordFragmentSourceTexture:tex atIndex:i];
+                            if (tex) {
+                                if (proxy) [proxy recordFragmentSourceTexture:tex atIndex:i];
+                                if (cmdSrc) [cmdSrc recordTexture:tex atIndex:i];
+                            }
                         }
                     }
                 }
@@ -1290,14 +1365,26 @@ static void L3DHookCommandBufferClass(Class cbCls, NSMutableSet<NSString *> *hoo
                     if (colorTex) {
                         L3DProxyDrawable *proxy = nil;
                         os_unfair_lock_lock(&gActiveCaptureMapLock);
-                        proxy = gActiveCaptureMap ? [gActiveCaptureMap objectForKey:colorTex] : nil;
+                        if (gActiveCaptureMap) {
+                            proxy = [gActiveCaptureMap objectForKey:colorTex];
+                            if (!proxy && colorTex.parentTexture) {
+                                proxy = [gActiveCaptureMap objectForKey:colorTex.parentTexture];
+                            }
+                        }
                         os_unfair_lock_unlock(&gActiveCaptureMapLock);
+                        L3DHookRenderEncoderClass(object_getClass(enc));
                         if (proxy) {
-                            L3DHookRenderEncoderClass(object_getClass(enc));
                             L3DWeakProxyBox *box = [[L3DWeakProxyBox alloc] init];
                             box.proxy = proxy;
                             objc_setAssociatedObject(enc, kL3DEncoderProxyKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                         }
+                        // Also record native YUV/RGB video sources across multi-pass encoders on the same command buffer
+                        L3DCmdBufVideoSrc *cmdSrc = objc_getAssociatedObject(self, kL3DCmdBufSrcKey);
+                        if (!cmdSrc) {
+                            cmdSrc = [[L3DCmdBufVideoSrc alloc] init];
+                            objc_setAssociatedObject(self, kL3DCmdBufSrcKey, cmdSrc, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        }
+                        objc_setAssociatedObject(enc, kL3DEncoderCmdSrcKey, cmdSrc, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     }
                 }
                 return enc;
@@ -1317,8 +1404,25 @@ static void L3DHookCommandBufferClass(Class cbCls, NSMutableSet<NSString *> *hoo
             __block IMP orig = method_getImplementation(m);
             id block = ^(id<MTLCommandBuffer> self) {
                 L3DProxyDrawable *proxy = objc_getAssociatedObject(self, kL3DPendingProxyKey);
+                L3DCmdBufVideoSrc *cmdSrc = objc_getAssociatedObject(self, kL3DCmdBufSrcKey);
+                if (cmdSrc) {
+                    objc_setAssociatedObject(self, kL3DCmdBufSrcKey, nil, OBJC_ASSOCIATION_ASSIGN);
+                }
                 if (proxy) {
                     objc_setAssociatedObject(self, kL3DPendingProxyKey, nil, OBJC_ASSOCIATION_ASSIGN);
+                    // If multi-pass rendering decoded YUV in an earlier offscreen pass, promote it over the composited canvas
+                    if (cmdSrc && cmdSrc.rawSrcYOrRGB &&
+                        cmdSrc.rawSrcYOrRGB != proxy.captureTexture &&
+                        cmdSrc.rawSrcYOrRGB.parentTexture != proxy.captureTexture) {
+                        BOOL cmdIsYUV = (cmdSrc.rawSrcKind == L3DVideoSrcNV12 || cmdSrc.rawSrcKind == L3DVideoSrcYUV420P);
+                        BOOL proxyIsYUV = (proxy.rawSrcKind == L3DVideoSrcNV12 || proxy.rawSrcKind == L3DVideoSrcYUV420P);
+                        if ((cmdIsYUV && !proxyIsYUV) || proxy.rawSrcKind == L3DVideoSrcNone) {
+                            proxy.rawSrcYOrRGB = cmdSrc.rawSrcYOrRGB;
+                            proxy.rawSrcUOrUV = cmdSrc.rawSrcUOrUV;
+                            proxy.rawSrcV = cmdSrc.rawSrcV;
+                            proxy.rawSrcKind = cmdSrc.rawSrcKind;
+                        }
+                    }
                     // Extract native decoded video source on this same command buffer BEFORE commit
                     // so source YUV/RGB textures are 100% live and synchronized without any CPU stall!
                     [proxy encodeNativeSourceExtractionIntoCommandBuffer:self];

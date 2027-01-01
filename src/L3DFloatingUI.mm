@@ -156,6 +156,8 @@ static float sL3DVrFov = 80.0f;
 @property (nonatomic, strong) UILabel *vrStateLabel;
 @property (nonatomic, strong) UISlider *vrFovSlider;
 @property (nonatomic, strong) UISegmentedControl *scaleSeg;
+@property (nonatomic, strong) UIView *fullWidthZoom2xRow;
+@property (nonatomic, strong) UISwitch *fullWidthZoom2xSwitch;
 @property (nonatomic, strong) UISwitch *swapEyesSwitch;
 @property (nonatomic, strong) UISwitch *plusModeSwitch;
 @property (nonatomic, strong) UISwitch *autoStopSwitch;
@@ -576,6 +578,11 @@ static float sL3DVrFov = 80.0f;
 
     // Exact official order: 0=满屏, 1=标准, 2=3D全宽
     self.scaleSeg = [self addSegmentedTo:s1 title:@"画面比例" items:@[@"满屏", @"标准", @"3D 全宽"] action:@selector(onScaleChanged:)];
+    self.fullWidthZoom2xSwitch = [self addSwitchTo:s1
+                                             title:@"画面放大两倍"
+                                          subtitle:@"3D 全宽模式下将画面中心放大 2 倍"
+                                            action:@selector(onFullWidthZoom2xChanged:)];
+    self.fullWidthZoom2xRow = self.fullWidthZoom2xSwitch.superview;
     self.swapEyesSwitch = [self addSwitchTo:s1 title:@"左右眼交换" subtitle:@"立体景深反转或交叉眼片源时开启" action:@selector(onSwapEyesChanged:)];
     self.plusModeSwitch = [self addSwitchTo:s1 title:@"3D 效果增强 (Plus)" subtitle:@"增强立体出屏层次与景深效果" action:@selector(onPlusModeChanged:)];
     self.autoStopSwitch = [self addSwitchTo:s1 title:@"无画面自动关闭 3D" subtitle:@"退出可合成画面后自动关闭合成（关闭则默认保持合成）" action:@selector(onAutoStopChanged:)];
@@ -626,7 +633,7 @@ static float sL3DVrFov = 80.0f;
 
     self.brightnessBoostSlider = [[UISlider alloc] init];
     self.brightnessBoostSlider.minimumValue = 1.0f;
-    self.brightnessBoostSlider.maximumValue = 1.5f;
+    self.brightnessBoostSlider.maximumValue = 2.0f;
     self.brightnessBoostSlider.minimumTrackTintColor = [UIColor colorWithRed:0.14 green:0.72 blue:0.86 alpha:1.0];
     [self.brightnessBoostSlider addTarget:self action:@selector(onBrightnessBoostChanged:) forControlEvents:UIControlEventValueChanged];
     [self.brightnessBoostSlider addTarget:self action:@selector(onBrightnessBoostCommit:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
@@ -688,12 +695,14 @@ static float sL3DVrFov = 80.0f;
     L3DEngine *e = [L3DEngine shared];
     self.displaySeg.selectedSegmentIndex = (NSInteger)e.displayFormat;
     self.scaleSeg.selectedSegmentIndex = MAX(0, MIN(2, (NSInteger)e.scaleMode));
+    self.fullWidthZoom2xSwitch.on = e.fullWidthZoom2x;
+    self.fullWidthZoom2xRow.hidden = (e.scaleMode != L3DScaleModeFullWidth);
     self.swapEyesSwitch.on = e.swapEyes;
     self.plusModeSwitch.on = e.plusModeEnabled;
     self.autoStopSwitch.on = e.autoStopWhenNoSurface;
     self.depthStrengthSlider.value = MAX(0.5f, MIN(5.0f, e.aiDepthStrength));
     self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 5.0", self.depthStrengthSlider.value];
-    float boost = fmaxf(1.0f, fminf(1.5f, e.brightnessBoost));
+    float boost = fmaxf(1.0f, fminf(2.0f, e.brightnessBoost));
     self.brightnessBoostSlider.value = boost;
     self.brightnessBoostLabel.text = [self formattedBrightnessBoost:boost];
     self.autoBrightnessSwitch.on = e.autoBrightnessEnabled;
@@ -738,6 +747,17 @@ static float sL3DVrFov = 80.0f;
     L3DEngine *e = [L3DEngine shared];
     if (self.displaySeg.selectedSegmentIndex != (NSInteger)e.displayFormat) {
         self.displaySeg.selectedSegmentIndex = (NSInteger)e.displayFormat;
+    }
+    NSInteger scaleIdx = MAX(0, MIN(2, (NSInteger)e.scaleMode));
+    if (self.scaleSeg.selectedSegmentIndex != scaleIdx) {
+        self.scaleSeg.selectedSegmentIndex = scaleIdx;
+    }
+    BOOL hideFullWidthZoom = (e.scaleMode != L3DScaleModeFullWidth);
+    if (self.fullWidthZoom2xRow.hidden != hideFullWidthZoom) {
+        self.fullWidthZoom2xRow.hidden = hideFullWidthZoom;
+    }
+    if (self.fullWidthZoom2xSwitch.on != e.fullWidthZoom2x) {
+        self.fullWidthZoom2xSwitch.on = e.fullWidthZoom2x;
     }
     BOOL isPano = e.isPanoramaFormat;
     if (self.vrControlsStack.hidden == isPano) {
@@ -820,6 +840,11 @@ static float sL3DVrFov = 80.0f;
 
 - (void)onScaleChanged:(UISegmentedControl *)seg {
     [L3DEngine shared].scaleMode = (L3DScaleMode)seg.selectedSegmentIndex;
+    self.fullWidthZoom2xRow.hidden = (seg.selectedSegmentIndex != L3DScaleModeFullWidth);
+}
+
+- (void)onFullWidthZoom2xChanged:(UISwitch *)sw {
+    [L3DEngine shared].fullWidthZoom2x = sw.on;
 }
 
 - (void)onSwapEyesChanged:(UISwitch *)sw {
@@ -856,14 +881,14 @@ static float sL3DVrFov = 80.0f;
 
 - (void)onBrightnessBoostChanged:(UISlider *)slider {
     float snapped = roundf(slider.value * 20.0f) / 20.0f;
-    snapped = fmaxf(1.0f, fminf(1.5f, snapped));
+    snapped = fmaxf(1.0f, fminf(2.0f, snapped));
     [[L3DEngine shared] setBrightnessBoost:snapped persist:NO];
     self.brightnessBoostLabel.text = [self formattedBrightnessBoost:snapped];
 }
 
 - (void)onBrightnessBoostCommit:(UISlider *)slider {
     float snapped = roundf(slider.value * 20.0f) / 20.0f;
-    snapped = fmaxf(1.0f, fminf(1.5f, snapped));
+    snapped = fmaxf(1.0f, fminf(2.0f, snapped));
     slider.value = snapped;
     [L3DEngine shared].brightnessBoost = snapped;
     self.brightnessBoostLabel.text = [self formattedBrightnessBoost:snapped];
