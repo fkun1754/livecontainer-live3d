@@ -1,5 +1,35 @@
 # 更新日志 / Changelog
 
+## v1.0.3 (2027-01-02)
+
+### 中文
+- **原生视频分辨率捕获与 UI 自适应对齐**：
+  - 优化 Metal 渲染管线的跨 CommandBuffer 原生 YUV/RGB 视频源捕获，绕过黑边与屏幕分辨率缩放，保留原始视频分辨率并避免弹幕被遮挡。
+  - 修复 UI 变化触发的 60Hz 对齐抖动与彩虹阴影问题。
+  - 修复视频暂停时（Metal / AVPlayer 管线）原生帧缓存过期或控件弹出导致 3D 合成异常的问题。
+- **AI 2D→3D 边缘与画质优化**：
+  - 优化深度图高强度下的前景边缘过渡，减少边缘割裂与锯齿。
+  - 新增「亮度补偿」滑块（`1.00 ~ 1.25`，默认 `1.15`）与「自动提亮背光」开关。
+  - 原「3D 效果增强 (Plus)」更名为 **「抑制串扰」**，并默认关闭以保持更高基础亮度。
+- **3D 全宽模式与面板体验**：
+  - 3D 全宽模式下新增 **「画面放大两倍」** 开关（默认关闭），按原单眼比例居中 2 倍无拉伸放大且无黑边遮挡。
+  - 控制面板标题栏新增模块版本号显示（`Live3D 控制台 v1.0.3`）。
+
+### English
+- **Native Video Resolution Capture & UI-Adaptive Alignment**:
+  - Upgraded Metal cross-CommandBuffer native YUV/RGB video source capture to synthesize at original video resolution without black-bar cropping or danmaku clipping.
+  - Fixed 60Hz UI-adaptive alignment drift and rainbow ghosting during UI transitions.
+  - Fixed abnormal 3D synthesis when playback is paused (preserving last native Metal frame and redrawing paused AVPlayer frames on layout/setting changes).
+- **AI 2D-to-3D Edge & Brightness Refinements**:
+  - Improved foreground depth-edge conditioning to reduce edge tearing at high depth strength.
+  - Added **Brightness Compensation** slider (`1.00 ~ 1.25`, default `1.15`) and **Auto Backlight Boost** toggle.
+  - Renamed 3D Plus Mode to **Crosstalk Suppression (`抑制串扰`)** and defaulted it to OFF for brighter baseline output.
+- **Full-Width 3D & Control Panel**:
+  - Added **2x Center Zoom (`画面放大两倍`)** toggle under Full-Width 3D (default OFF), scaling 2x uniformly without stretch or black-bar clipping.
+  - Added module version display (`v1.0.3`) in the control panel header.
+
+---
+
 ## v1.0.2 (2026-12-09)
 
 ### 中文

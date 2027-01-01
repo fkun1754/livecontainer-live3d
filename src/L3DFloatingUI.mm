@@ -156,8 +156,8 @@ static float sL3DVrFov = 80.0f;
 @property (nonatomic, strong) UILabel *vrStateLabel;
 @property (nonatomic, strong) UISlider *vrFovSlider;
 @property (nonatomic, strong) UISegmentedControl *scaleSeg;
-@property (nonatomic, strong) UIStackView *fullWidthZoomContainer;
-@property (nonatomic, strong) UISegmentedControl *fullWidthZoomSeg;
+@property (nonatomic, strong) UIView *fullWidthZoom2xRow;
+@property (nonatomic, strong) UISwitch *fullWidthZoom2xSwitch;
 @property (nonatomic, strong) UISwitch *swapEyesSwitch;
 @property (nonatomic, strong) UISwitch *plusModeSwitch;
 @property (nonatomic, strong) UISwitch *autoStopSwitch;
@@ -247,7 +247,7 @@ static float sL3DVrFov = 80.0f;
     [self.panelView addSubview:header];
 
     UILabel *titleLbl = [[UILabel alloc] init];
-    titleLbl.text = @"Live3D 控制台";
+    titleLbl.text = [NSString stringWithFormat:@"Live3D 控制台 %@", L3D_MODULE_VERSION];
     titleLbl.textColor = [UIColor whiteColor];
     titleLbl.font = [UIFont boldSystemFontOfSize:16];
     titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
@@ -578,14 +578,11 @@ static float sL3DVrFov = 80.0f;
 
     // Exact official order: 0=满屏, 1=标准, 2=3D全宽
     self.scaleSeg = [self addSegmentedTo:s1 title:@"画面比例" items:@[@"满屏", @"标准", @"3D 全宽"] action:@selector(onScaleChanged:)];
-    self.fullWidthZoomContainer = [[UIStackView alloc] init];
-    self.fullWidthZoomContainer.axis = UILayoutConstraintAxisVertical;
-    self.fullWidthZoomContainer.spacing = 6;
-    self.fullWidthZoomSeg = [self addSegmentedTo:self.fullWidthZoomContainer
-                                           title:@"全宽缩放"
-                                           items:@[@"关闭", @"自适应", @"放大2倍"]
-                                          action:@selector(onFullWidthZoomChanged:)];
-    [s1 addArrangedSubview:self.fullWidthZoomContainer];
+    self.fullWidthZoom2xSwitch = [self addSwitchTo:s1
+                                             title:@"画面放大两倍"
+                                          subtitle:@"3D 全宽模式下按原比例居中放大 2 倍"
+                                            action:@selector(onFullWidthZoom2xChanged:)];
+    self.fullWidthZoom2xRow = self.fullWidthZoom2xSwitch.superview;
     self.swapEyesSwitch = [self addSwitchTo:s1 title:@"左右眼交换" subtitle:@"立体景深反转或交叉眼片源时开启" action:@selector(onSwapEyesChanged:)];
     self.plusModeSwitch = [self addSwitchTo:s1 title:@"抑制串扰" subtitle:@"抑制左右眼串扰重影（开启后亮度会略微降低）" action:@selector(onPlusModeChanged:)];
     self.autoStopSwitch = [self addSwitchTo:s1 title:@"无画面自动关闭 3D" subtitle:@"退出可合成画面后自动关闭合成（关闭则默认保持合成）" action:@selector(onAutoStopChanged:)];
@@ -698,8 +695,8 @@ static float sL3DVrFov = 80.0f;
     L3DEngine *e = [L3DEngine shared];
     self.displaySeg.selectedSegmentIndex = (NSInteger)e.displayFormat;
     self.scaleSeg.selectedSegmentIndex = MAX(0, MIN(2, (NSInteger)e.scaleMode));
-    self.fullWidthZoomSeg.selectedSegmentIndex = MAX(0, MIN(2, (NSInteger)e.fullWidthZoomMode));
-    self.fullWidthZoomContainer.hidden = (e.scaleMode != L3DScaleModeFullWidth);
+    self.fullWidthZoom2xSwitch.on = e.fullWidthZoom2x;
+    self.fullWidthZoom2xRow.hidden = (e.scaleMode != L3DScaleModeFullWidth);
     self.swapEyesSwitch.on = e.swapEyes;
     self.plusModeSwitch.on = e.plusModeEnabled;
     self.autoStopSwitch.on = e.autoStopWhenNoSurface;
@@ -756,12 +753,11 @@ static float sL3DVrFov = 80.0f;
         self.scaleSeg.selectedSegmentIndex = scaleIdx;
     }
     BOOL hideFullWidthZoom = (e.scaleMode != L3DScaleModeFullWidth);
-    if (self.fullWidthZoomContainer.hidden != hideFullWidthZoom) {
-        self.fullWidthZoomContainer.hidden = hideFullWidthZoom;
+    if (self.fullWidthZoom2xRow.hidden != hideFullWidthZoom) {
+        self.fullWidthZoom2xRow.hidden = hideFullWidthZoom;
     }
-    NSInteger zoomIdx = MAX(0, MIN(2, (NSInteger)e.fullWidthZoomMode));
-    if (self.fullWidthZoomSeg.selectedSegmentIndex != zoomIdx) {
-        self.fullWidthZoomSeg.selectedSegmentIndex = zoomIdx;
+    if (self.fullWidthZoom2xSwitch.on != e.fullWidthZoom2x) {
+        self.fullWidthZoom2xSwitch.on = e.fullWidthZoom2x;
     }
     BOOL isPano = e.isPanoramaFormat;
     if (self.vrControlsStack.hidden == isPano) {
@@ -844,11 +840,11 @@ static float sL3DVrFov = 80.0f;
 
 - (void)onScaleChanged:(UISegmentedControl *)seg {
     [L3DEngine shared].scaleMode = (L3DScaleMode)seg.selectedSegmentIndex;
-    self.fullWidthZoomContainer.hidden = (seg.selectedSegmentIndex != L3DScaleModeFullWidth);
+    self.fullWidthZoom2xRow.hidden = (seg.selectedSegmentIndex != L3DScaleModeFullWidth);
 }
 
-- (void)onFullWidthZoomChanged:(UISegmentedControl *)seg {
-    [L3DEngine shared].fullWidthZoomMode = (L3DFullWidthZoomMode)seg.selectedSegmentIndex;
+- (void)onFullWidthZoom2xChanged:(UISwitch *)sw {
+    [L3DEngine shared].fullWidthZoom2x = sw.on;
 }
 
 - (void)onSwapEyesChanged:(UISwitch *)sw {

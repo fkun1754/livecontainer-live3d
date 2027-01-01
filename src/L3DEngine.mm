@@ -536,7 +536,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _displayFormat = L3DDisplayFormat2D;
         _sourceFormat = L3DSourceFormatLR;    // 3D 左右 (SBS)
         _scaleMode = L3DScaleModeStandard;    // 官方默认: 1 = 标准
-        _fullWidthZoomMode = L3DFullWidthZoomOff; // 3D全宽缩放模式 (默认关闭)
+        _fullWidthZoom2x = NO;                // 3D全宽画面放大两倍 (默认关闭)
         _lastAppliedScaleFactor = 1.0f;
         _swapEyes = NO;
         _autoStopWhenNoSurface = NO;          // 默认保持合成，不自动关闭
@@ -817,11 +817,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     NSInteger prefsVersion = [dict[@"prefsVersion"] integerValue];
     if (dict[@"sourceFormat"]) _sourceFormat = (L3DSourceFormat)[dict[@"sourceFormat"] integerValue];
     if (dict[@"scaleMode"]) _scaleMode = (L3DScaleMode)[dict[@"scaleMode"] integerValue];
-    if (dict[@"fullWidthZoomMode"] != nil) {
-        NSInteger zm = [dict[@"fullWidthZoomMode"] integerValue];
-        _fullWidthZoomMode = (L3DFullWidthZoomMode)MAX((NSInteger)L3DFullWidthZoomOff, MIN((NSInteger)L3DFullWidthZoom2x, zm));
-    } else if (dict[@"fullWidthZoom2x"] != nil) {
-        _fullWidthZoomMode = [dict[@"fullWidthZoom2x"] boolValue] ? L3DFullWidthZoomAdaptive : L3DFullWidthZoomOff;
+    if (dict[@"fullWidthZoom2x"] != nil) {
+        _fullWidthZoom2x = [dict[@"fullWidthZoom2x"] boolValue];
+    } else if (dict[@"fullWidthZoomMode"] != nil) {
+        _fullWidthZoom2x = ([dict[@"fullWidthZoomMode"] integerValue] == 2);
     }
     if (dict[@"swapEyes"]) _swapEyes = [dict[@"swapEyes"] boolValue];
     if (dict[@"autoStopWhenNoSurface"]) _autoStopWhenNoSurface = [dict[@"autoStopWhenNoSurface"] boolValue];
@@ -857,7 +856,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         @"prefsVersion": @(2),
         @"sourceFormat": @(self.sourceFormat),
         @"scaleMode": @(self.scaleMode),
-        @"fullWidthZoomMode": @(self.fullWidthZoomMode),
+        @"fullWidthZoom2x": @(self.fullWidthZoom2x),
         @"swapEyes": @(self.swapEyes),
         @"autoStopWhenNoSurface": @(self.autoStopWhenNoSurface),
         @"eyeTrackingEnabled": @(self.eyeTrackingEnabled),
@@ -1093,16 +1092,15 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     return self.swapTexture;
 }
 
-// Zero-overhead GPU adaptive / 2x center zoom per eye for Full-Width 3D (L3DScaleModeFullWidth).
+// Zero-overhead GPU 2x center zoom per eye for Full-Width 3D (L3DScaleModeFullWidth + fullWidthZoom2x).
 // S3dapi SetDisplayMode(3) defines each eye's display aspect ratio as eyeW / eyeH.
-// Comparing eyeAspect vs screenAspect preserves exact 1:1 aspect ratio with zero horizontal stretching.
+// Exact 2.0x uniform zoom relative to default Full-Width fit inside viewW x viewH with zero stretch.
 - (id<MTLTexture>)zoomTextureIfNeeded:(id<MTLTexture>)srcTex
                                device:(id<MTLDevice>)device
                                inType:(int)inType
                                 viewW:(int)viewW
-                                viewH:(int)viewH
-                             zoomMode:(L3DFullWidthZoomMode)zoomMode {
-    if (!srcTex || !device || zoomMode == L3DFullWidthZoomOff) return srcTex;
+                                viewH:(int)viewH {
+    if (!srcTex || !device) return srcTex;
     BOOL isLR = (inType == (int)L3DSourceFormatLR);
     BOOL isTB = (inType == (int)L3DSourceFormatTB);
     if (!isLR && !isTB) return srcTex;
@@ -1119,23 +1117,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 
     double fracW = 1.0;
     double fracH = 1.0;
-    if (zoomMode == L3DFullWidthZoomAdaptive) {
-        if (eyeAspect <= screenAspect) {
-            fracW = 1.0;
-            fracH = eyeAspect / screenAspect;
-        } else {
-            fracW = screenAspect / eyeAspect;
-            fracH = 1.0;
-        }
-    } else if (zoomMode == L3DFullWidthZoom2x) {
-        // Exact 2.0x uniform zoom relative to Off (fit inside viewW x viewH), clipped to viewport
-        if (eyeAspect <= screenAspect) {
-            fracW = fmin(1.0, (screenAspect / eyeAspect) / 2.0);
-            fracH = 0.5;
-        } else {
-            fracW = 0.5;
-            fracH = fmin(1.0, (eyeAspect / screenAspect) / 2.0);
-        }
+    if (eyeAspect <= screenAspect) {
+        fracW = fmin(1.0, (screenAspect / eyeAspect) / 2.0);
+        fracH = 0.5;
+    } else {
+        fracW = 0.5;
+        fracH = fmin(1.0, (eyeAspect / screenAspect) / 2.0);
     }
     fracW = fmax(0.05, fmin(1.0, fracW));
     fracH = fmax(0.05, fmin(1.0, fracH));
@@ -1489,10 +1476,9 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         }
     }
 
-    // Keep mixScaleType = L3DScaleModeFullWidth (2) for ALL Full-Width zoom modes (Off / Adaptive / 2x)
-    // so S3dapi preserves each cropped eye's exact aspect ratio (cropW / cropH) 1:1 with zero stretch!
-    L3DFullWidthZoomMode fwZoomMode = self.fullWidthZoomMode;
-    BOOL wantFullWidthZoom = (!forCalibMode && scaleType == L3DScaleModeFullWidth && fwZoomMode != L3DFullWidthZoomOff);
+    // Keep mixScaleType = L3DScaleModeFullWidth (2) when 2x zoom is active so S3dapi preserves
+    // each cropped eye's exact aspect ratio (cropW / cropH) 1:1 with zero horizontal stretching!
+    BOOL wantFullWidth2x = (!forCalibMode && scaleType == L3DScaleModeFullWidth && self.fullWidthZoom2x);
 
     BOOL mixDirty = _atomicMixDirty.exchange(false, std::memory_order_acq_rel);
     BOOL orientationChanged = (self.lastOrientation >= 0 && orientation != self.lastOrientation);
@@ -1557,16 +1543,15 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     }
 
     float desiredApiScale = 1.0f;
-    if (wantFullWidthZoom) {
+    if (wantFullWidth2x) {
         if (inType == (int)L3DSourceFormatLR || inType == (int)L3DSourceFormatTB) {
             texToRender = [self zoomTextureIfNeeded:texToRender
                                              device:dev
                                              inType:inType
                                               viewW:renderViewW
-                                              viewH:viewH
-                                           zoomMode:fwZoomMode];
+                                              viewH:viewH];
         } else {
-            desiredApiScale = (fwZoomMode == L3DFullWidthZoom2x) ? 2.0f : 1.0f;
+            desiredApiScale = 2.0f;
         }
     }
     if (fabsf(desiredApiScale - self.lastAppliedScaleFactor) > 0.01f || needsReconfig) {
@@ -1693,13 +1678,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     });
 }
 
-- (void)setFullWidthZoomMode:(L3DFullWidthZoomMode)fullWidthZoomMode {
-    L3DFullWidthZoomMode clamped = (L3DFullWidthZoomMode)MAX((NSInteger)L3DFullWidthZoomOff, MIN((NSInteger)L3DFullWidthZoom2x, (NSInteger)fullWidthZoomMode));
-    if (_fullWidthZoomMode == clamped) return;
-    _fullWidthZoomMode = clamped;
+- (void)setFullWidthZoom2x:(BOOL)fullWidthZoom2x {
+    if (_fullWidthZoom2x == fullWidthZoom2x) return;
+    _fullWidthZoom2x = fullWidthZoom2x;
     _atomicMixDirty.store(true, std::memory_order_release);
     [self saveSharedPreferences];
-    L3DDiagLog(@"FullWidthZoomMode -> %ld", (long)clamped);
+    L3DDiagLog(@"FullWidthZoom2x -> %d", (int)fullWidthZoom2x);
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
     });

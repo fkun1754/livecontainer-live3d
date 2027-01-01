@@ -7,6 +7,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+#define L3D_MODULE_VERSION @"v1.0.3"
+
 // Exact official 3DFan S3dapi inTextureType enum (verified from Runner + VRInput disassembly)
 typedef NS_ENUM(NSInteger, L3DSourceFormat) {
     L3DSourceFormat2D       = 0, // 2D片源 (AI 2D->3D)
@@ -34,11 +36,6 @@ typedef NS_ENUM(NSInteger, L3DScaleMode) {
     L3DScaleModeFullWidth = 2, // 3D 全宽
 };
 
-typedef NS_ENUM(NSInteger, L3DFullWidthZoomMode) {
-    L3DFullWidthZoomOff      = 0, // 关闭 (原始3D全宽)
-    L3DFullWidthZoomAdaptive = 1, // 自适应放大 (按视频比例对比屏幕比例无拉伸铺满)
-    L3DFullWidthZoom2x       = 2, // 放大两倍 (2x 居中无拉伸放大)
-};
 
 extern NSNotificationName const L3DEngineStateDidChangeNotification;
 extern NSNotificationName const L3DEngineEyeStatusDidChangeNotification;
@@ -54,7 +51,7 @@ void L3DRefreshCachedScreenOrientation(void);
 @property (nonatomic, assign) L3DDisplayFormat displayFormat;
 @property (nonatomic, assign) L3DSourceFormat sourceFormat;
 @property (nonatomic, assign) L3DScaleMode scaleMode;
-@property (nonatomic, assign) L3DFullWidthZoomMode fullWidthZoomMode; // 3D全宽缩放模式 (0=关闭, 1=自适应, 2=放大两倍)
+@property (nonatomic, assign) BOOL fullWidthZoom2x;      // 3D全宽模式下画面放大两倍 (默认关闭)
 @property (nonatomic, assign) BOOL swapEyes;             // 左右眼交换 (GPU硬件Blit零延迟交换左右/上下半幅)
 @property (nonatomic, assign) BOOL autoStopWhenNoSurface;// 无可合成画面时自动关闭3D合成（默认关闭=保持合成）
 @property (nonatomic, assign) BOOL eyeTrackingEnabled;

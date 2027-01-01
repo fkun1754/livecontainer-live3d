@@ -313,7 +313,7 @@ struct L3DOverlayGeomSnapshot {
     CGFloat contentsScale = 0.0;
     L3DSourceFormat lastSourceFormat = L3DSourceFormat2D;
     L3DScaleMode lastScaleMode = L3DScaleModeStandard;
-    L3DFullWidthZoomMode lastFullWidthZoomMode = L3DFullWidthZoomOff;
+    BOOL lastFullWidthZoom2x = NO;
     CGFloat ownerAngle = 0.0;
     BOOL isOwnerRotated90 = NO;
     BOOL isLandscape = NO;
@@ -1315,18 +1315,17 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
 
     L3DSourceFormat srcFmt = [L3DEngine shared].sourceFormat;
     L3DScaleMode scaleMode = [L3DEngine shared].scaleMode;
-    L3DFullWidthZoomMode fwZoomMode = [L3DEngine shared].fullWidthZoomMode;
-    BOOL fwZoomActive = (fwZoomMode != L3DFullWidthZoomOff);
+    BOOL fwZoom2x = [L3DEngine shared].fullWidthZoom2x;
     CGRect targetFrame = ownerLayer.bounds;
     CGRect videoRect = CGRectZero;
     // Restore v1.0.2 AVPlayerLayer videoRect sizing so 3D synthesis matches the original video rect
     // instead of stretching to full screen; expand to full ownerLayer.bounds for ultra-wide Full-SBS
-    // or explicit 3D Full-Width (including Full-Width Adaptive/2x zoom so left/right black bars never clip the image).
+    // or explicit 3D Full-Width (including Full-Width 2x zoom so left/right black bars never clip the image).
     if ([ownerLayer isKindOfClass:[AVPlayerLayer class]]) {
         CGRect vr = ((AVPlayerLayer *)ownerLayer).videoRect;
         if (!CGRectIsEmpty(vr) && vr.size.width >= 20 && vr.size.height >= 20) {
             double vrAspect = vr.size.width / vr.size.height;
-            BOOL expandToFull = (scaleMode == L3DScaleModeFullWidth && fwZoomActive) ||
+            BOOL expandToFull = (scaleMode == L3DScaleModeFullWidth && fwZoom2x) ||
                                 (srcFmt == L3DSourceFormatLR && (vrAspect >= 2.6 || scaleMode == L3DScaleModeFullWidth));
             if (!expandToFull) {
                 targetFrame = vr;
@@ -1455,7 +1454,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     [cache update:^(L3DOverlayGeomSnapshot *s) {
         BOOL modeChanged = (s->lastSourceFormat != srcFmt ||
                             s->lastScaleMode != scaleMode ||
-                            s->lastFullWidthZoomMode != fwZoomMode);
+                            s->lastFullWidthZoom2x != fwZoom2x);
         if (needsLayerUpdate || modeChanged) {
             s->needsPausedRedraw = YES;
             s->pausedRedrawGen += 1;
@@ -1470,7 +1469,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
         s->lastVideoRect = videoRect;
         s->lastSourceFormat = srcFmt;
         s->lastScaleMode = scaleMode;
-        s->lastFullWidthZoomMode = fwZoomMode;
+        s->lastFullWidthZoom2x = fwZoom2x;
         s->ownerAngle = ownerAngle;
         s->isOwnerRotated90 = isOwnerRotated90;
         s->isLandscape = isLand;
@@ -1950,8 +1949,7 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     // Do NOT hide active on-screen CAEAGLLayer / AVSampleBufferDisplayLayer overlays when playback is paused!
     L3DSourceFormat curSrcFmt = [L3DEngine shared].sourceFormat;
     L3DScaleMode curScaleMode = [L3DEngine shared].scaleMode;
-    L3DFullWidthZoomMode curFWZoomMode = [L3DEngine shared].fullWidthZoomMode;
-    BOOL curFWZoomActive = (curFWZoomMode != L3DFullWidthZoomOff);
+    BOOL curFWZoom2x = [L3DEngine shared].fullWidthZoom2x;
     for (CALayer *owner in ownersSnapshot) {
         CAMetalLayer *ov = [self overlayLayerForOwner:owner createIfNeeded:NO];
         if (!ov) continue;
@@ -1996,13 +1994,13 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
             if ([owner isKindOfClass:[AVPlayerLayer class]]) {
                 if (snap.lastSourceFormat != curSrcFmt ||
                     snap.lastScaleMode != curScaleMode ||
-                    snap.lastFullWidthZoomMode != curFWZoomMode) {
+                    snap.lastFullWidthZoom2x != curFWZoom2x) {
                     targetChanged = YES;
                 } else {
                     CGRect vr = ((AVPlayerLayer *)owner).videoRect;
                     if (!CGRectIsEmpty(vr) && vr.size.width >= 20 && vr.size.height >= 20) {
                         double vrAspect = vr.size.width / vr.size.height;
-                        BOOL expandToFull = (curScaleMode == L3DScaleModeFullWidth && curFWZoomActive) ||
+                        BOOL expandToFull = (curScaleMode == L3DScaleModeFullWidth && curFWZoom2x) ||
                                             (curSrcFmt == L3DSourceFormatLR && (vrAspect >= 2.6 || curScaleMode == L3DScaleModeFullWidth));
                         CGRect desiredVR = expandToFull ? CGRectZero : vr;
                         if (fabs(desiredVR.origin.x - snap.lastVideoRect.origin.x) > 0.15 ||
