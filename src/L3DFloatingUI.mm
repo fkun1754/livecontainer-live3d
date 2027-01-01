@@ -579,8 +579,8 @@ static float sL3DVrFov = 80.0f;
     // Exact official order: 0=满屏, 1=标准, 2=3D全宽
     self.scaleSeg = [self addSegmentedTo:s1 title:@"画面比例" items:@[@"满屏", @"标准", @"3D 全宽"] action:@selector(onScaleChanged:)];
     self.fullWidthZoom2xSwitch = [self addSwitchTo:s1
-                                             title:@"画面放大两倍"
-                                          subtitle:@"3D 全宽模式下将画面中心放大 2 倍"
+                                             title:@"自适应放大"
+                                          subtitle:@"按合成后比例铺满屏幕，去黑边且无拉伸"
                                             action:@selector(onFullWidthZoom2xChanged:)];
     self.fullWidthZoom2xRow = self.fullWidthZoom2xSwitch.superview;
     self.swapEyesSwitch = [self addSwitchTo:s1 title:@"左右眼交换" subtitle:@"立体景深反转或交叉眼片源时开启" action:@selector(onSwapEyesChanged:)];

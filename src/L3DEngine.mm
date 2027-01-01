@@ -1088,9 +1088,9 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     return self.swapTexture;
 }
 
-// Zero-overhead GPU 2x center zoom per eye for Full-Width 3D (L3DScaleModeFullWidth + fullWidthZoom2x)
-// Expands crop width/height to fill the full viewport aspect (viewW x viewH) at 2x magnification
-// so S3dapi DisplayMode(3) never masks/clips the 2x image behind left/right black bars.
+// Zero-overhead GPU adaptive aspect-fill zoom per eye for Full-Width 3D (L3DScaleModeFullWidth + fullWidthZoom2x)
+// Adaptively scales based on the synthesized single-eye aspect ratio (eyeW/eyeH) vs viewport (viewW/viewH)
+// so the 3D frame fills the entire screen edge-to-edge with zero black bars, zero stretch, and minimal crop.
 - (id<MTLTexture>)zoom2xTextureIfNeeded:(id<MTLTexture>)srcTex
                                  device:(id<MTLDevice>)device
                                  inType:(int)inType
@@ -1105,24 +1105,16 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     NSUInteger h = srcTex.height;
     NSUInteger eyeW = isLR ? (w / 2) : w;
     NSUInteger eyeH = isTB ? (h / 2) : h;
-    if (eyeW < 32 || eyeH < 32) return srcTex;
+    if (eyeW < 32 || eyeH < 32 || viewW < 16 || viewH < 16) return srcTex;
 
-    NSUInteger cropW = (eyeW / 2) & ~(NSUInteger)1;
-    NSUInteger cropH = (eyeH / 2) & ~(NSUInteger)1;
-    if (viewW >= 16 && viewH >= 16) {
-        double baseScale = fmin((double)viewW / (double)eyeW, (double)viewH / (double)eyeH);
-        double zoomScale = 2.0 * baseScale;
-        if (zoomScale > 1e-6) {
-            double wantW = (double)viewW / zoomScale;
-            double wantH = (double)viewH / zoomScale;
-            // Keep exact viewport aspect ratio (zero stretch) when S3dapi fills viewW x viewH with DisplayMode(0)
-            double k = fmin(1.0, fmin((double)eyeW / wantW, (double)eyeH / wantH));
-            NSUInteger targetCropW = (NSUInteger)llround(wantW * k);
-            NSUInteger targetCropH = (NSUInteger)llround(wantH * k);
-            cropW = MIN(eyeW, MAX((NSUInteger)16, targetCropW)) & ~(NSUInteger)1;
-            cropH = MIN(eyeH, MAX((NSUInteger)16, targetCropH)) & ~(NSUInteger)1;
-        }
-    }
+    // Aspect-fill (cover): choose the minimal uniform scale that eliminates both horizontal and vertical black bars
+    double fillScale = fmax((double)viewW / (double)eyeW, (double)viewH / (double)eyeH);
+    if (fillScale <= 1e-6) return srcTex;
+
+    NSUInteger targetCropW = (NSUInteger)llround((double)viewW / fillScale);
+    NSUInteger targetCropH = (NSUInteger)llround((double)viewH / fillScale);
+    NSUInteger cropW = MIN(eyeW, MAX((NSUInteger)16, targetCropW)) & ~(NSUInteger)1;
+    NSUInteger cropH = MIN(eyeH, MAX((NSUInteger)16, targetCropH)) & ~(NSUInteger)1;
     if (cropW < 16 || cropH < 16) return srcTex;
     if (cropW >= eyeW && cropH >= eyeH) return srcTex;
 
