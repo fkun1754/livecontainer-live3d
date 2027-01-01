@@ -1089,9 +1089,13 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 // Zero-overhead GPU 2x center zoom per eye for Full-Width 3D (L3DScaleModeFullWidth + fullWidthZoom2x)
+// Expands crop width/height to fill the full viewport aspect (viewW x viewH) at 2x magnification
+// so S3dapi DisplayMode(3) never masks/clips the 2x image behind left/right black bars.
 - (id<MTLTexture>)zoom2xTextureIfNeeded:(id<MTLTexture>)srcTex
                                  device:(id<MTLDevice>)device
-                                 inType:(int)inType {
+                                 inType:(int)inType
+                                  viewW:(int)viewW
+                                  viewH:(int)viewH {
     if (!srcTex || !device) return srcTex;
     BOOL isLR = (inType == (int)L3DSourceFormatLR);
     BOOL isTB = (inType == (int)L3DSourceFormatTB);
@@ -1101,9 +1105,26 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     NSUInteger h = srcTex.height;
     NSUInteger eyeW = isLR ? (w / 2) : w;
     NSUInteger eyeH = isTB ? (h / 2) : h;
+    if (eyeW < 32 || eyeH < 32) return srcTex;
+
     NSUInteger cropW = (eyeW / 2) & ~(NSUInteger)1;
     NSUInteger cropH = (eyeH / 2) & ~(NSUInteger)1;
+    if (viewW >= 16 && viewH >= 16) {
+        double baseScale = fmin((double)viewW / (double)eyeW, (double)viewH / (double)eyeH);
+        double zoomScale = 2.0 * baseScale;
+        if (zoomScale > 1e-6) {
+            double wantW = (double)viewW / zoomScale;
+            double wantH = (double)viewH / zoomScale;
+            // Keep exact viewport aspect ratio (zero stretch) when S3dapi fills viewW x viewH with DisplayMode(0)
+            double k = fmin(1.0, fmin((double)eyeW / wantW, (double)eyeH / wantH));
+            NSUInteger targetCropW = (NSUInteger)llround(wantW * k);
+            NSUInteger targetCropH = (NSUInteger)llround(wantH * k);
+            cropW = MIN(eyeW, MAX((NSUInteger)16, targetCropW)) & ~(NSUInteger)1;
+            cropH = MIN(eyeH, MAX((NSUInteger)16, targetCropH)) & ~(NSUInteger)1;
+        }
+    }
     if (cropW < 16 || cropH < 16) return srcTex;
+    if (cropW >= eyeW && cropH >= eyeH) return srcTex;
 
     NSUInteger outW = isLR ? (cropW * 2) : cropW;
     NSUInteger outH = isTB ? (cropH * 2) : cropH;
@@ -1449,6 +1470,14 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         }
     }
 
+    // When Full-Width 3D 2x zoom is enabled, zoom2xTextureIfNeeded: crops each eye to match the exact
+    // viewport aspect (viewW x viewH) at 2x magnification; switch S3dapi to L3DScaleModeFill (DisplayMode 0)
+    // so left/right pillarbox black bars are completely removed without any aspect stretching!
+    BOOL wantFullWidth2x = (!forCalibMode && scaleType == L3DScaleModeFullWidth && self.fullWidthZoom2x);
+    if (wantFullWidth2x && (inType == (int)L3DSourceFormatLR || inType == (int)L3DSourceFormatTB)) {
+        mixScaleType = L3DScaleModeFill;
+    }
+
     BOOL mixDirty = _atomicMixDirty.exchange(false, std::memory_order_acq_rel);
     BOOL orientationChanged = (self.lastOrientation >= 0 && orientation != self.lastOrientation);
     BOOL needsReconfig = (mixDirty ||
@@ -1511,11 +1540,14 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         texToRender = [self preprocessTextureForBrightnessAndSRGB:texToRender device:dev boost:boost];
     }
 
-    BOOL wantFullWidth2x = (!forCalibMode && scaleType == L3DScaleModeFullWidth && self.fullWidthZoom2x);
     float desiredApiScale = 1.0f;
     if (wantFullWidth2x) {
         if (inType == (int)L3DSourceFormatLR || inType == (int)L3DSourceFormatTB) {
-            texToRender = [self zoom2xTextureIfNeeded:texToRender device:dev inType:inType];
+            texToRender = [self zoom2xTextureIfNeeded:texToRender
+                                               device:dev
+                                               inType:inType
+                                                viewW:renderViewW
+                                                viewH:viewH];
         } else {
             desiredApiScale = 2.0f;
         }
@@ -1639,6 +1671,9 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     _atomicMixDirty.store(true, std::memory_order_release);
     [self saveSharedPreferences];
     L3DDiagLog(@"ScaleMode -> %ld", (long)scaleMode);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
+    });
 }
 
 - (void)setFullWidthZoom2x:(BOOL)fullWidthZoom2x {
@@ -1647,6 +1682,9 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     _atomicMixDirty.store(true, std::memory_order_release);
     [self saveSharedPreferences];
     L3DDiagLog(@"FullWidthZoom2x -> %d", (int)fullWidthZoom2x);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
+    });
 }
 
 - (void)setSwapEyes:(BOOL)swapEyes {

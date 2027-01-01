@@ -31,6 +31,44 @@ static os_unfair_lock gHookedEncoderLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableSet<NSString *> *gHookedEncoderClasses = nil;
 static dispatch_queue_t gMetal3DRenderQueue = nil;
 static id<MTLCommandQueue> gFallbackBlitQueue = nil;
+static __thread BOOL tlsInL3DNativeExtract = NO;
+
+struct L3DScopedNativeExtractGuard {
+    BOOL prev;
+    L3DScopedNativeExtractGuard() : prev(tlsInL3DNativeExtract) { tlsInL3DNativeExtract = YES; }
+    ~L3DScopedNativeExtractGuard() { tlsInL3DNativeExtract = prev; }
+};
+
+static std::atomic<int> gTexBindLogCount{0};
+static os_unfair_lock gTexBindLogLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableSet<NSString *> *gTexBindLogSeen = nil;
+
+static void L3DLogTextureBindingIfNeeded(const char *encType, id<MTLTexture> tex, NSUInteger idx) {
+    if (!tex || idx >= 8 || tex.textureType != MTLTextureType2D) return;
+    if (gTexBindLogCount.load(std::memory_order_relaxed) >= 8) return;
+    NSUInteger w = tex.width;
+    NSUInteger h = tex.height;
+    if (w < 160 || h < 90) return;
+
+    NSString *key = [NSString stringWithFormat:@"%s:%lux%lu:%lu:%lu",
+                     encType, (unsigned long)w, (unsigned long)h,
+                     (unsigned long)tex.pixelFormat, (unsigned long)idx];
+    BOOL shouldLog = NO;
+    os_unfair_lock_lock(&gTexBindLogLock);
+    if (!gTexBindLogSeen) gTexBindLogSeen = [NSMutableSet setWithCapacity:8];
+    if (gTexBindLogSeen.count < 8 && ![gTexBindLogSeen containsObject:key]) {
+        [gTexBindLogSeen addObject:key];
+        gTexBindLogCount.store((int)gTexBindLogSeen.count, std::memory_order_relaxed);
+        shouldLog = YES;
+    }
+    os_unfair_lock_unlock(&gTexBindLogLock);
+
+    if (shouldLog) {
+        L3DDiagLog(@"MetalHook texBind[%s] idx=%lu %lux%lu fmt=%lu usage=0x%lx",
+                   encType, (unsigned long)idx, (unsigned long)w, (unsigned long)h,
+                   (unsigned long)tex.pixelFormat, (unsigned long)tex.usage);
+    }
+}
 
 typedef NS_ENUM(NSInteger, L3DVideoSrcKind) {
     L3DVideoSrcNone = 0,
@@ -439,6 +477,7 @@ static id<MTLCommandQueue> L3DGetFallbackBlitQueue(id<MTLDevice> dev) {
 }
 
 static id<MTLTexture> L3DGetNativeSrcTextureForLayer(CAMetalLayer *layer, id<MTLDevice> dev, NSUInteger w, NSUInteger h);
+static id<MTLTexture> L3DCopyValidLatestNativeYUV(id<MTLDevice> dev, NSUInteger capW, NSUInteger capH);
 
 static inline BOOL L3DIsSingleChannelFmt(MTLPixelFormat f) {
     return (f == MTLPixelFormatR8Unorm || f == MTLPixelFormatR16Unorm || f == MTLPixelFormatR16Float);
@@ -452,7 +491,9 @@ static inline BOOL L3DIsColorRGBFmt(MTLPixelFormat f) {
     return (f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatRGBA8Unorm ||
             f == MTLPixelFormatBGRA8Unorm_sRGB || f == MTLPixelFormatRGBA8Unorm_sRGB ||
             f == MTLPixelFormatRGBA16Float || f == MTLPixelFormatBGR10A2Unorm ||
-            f == MTLPixelFormatRGB10A2Unorm);
+            f == MTLPixelFormatRGB10A2Unorm ||
+            f == MTLPixelFormatBGR10_XR || f == MTLPixelFormatBGRA10_XR ||
+            f == MTLPixelFormatBGR10_XR_sRGB || f == MTLPixelFormatBGRA10_XR_sRGB);
 }
 
 static inline BOOL L3DIsHalfDim(NSUInteger sub, NSUInteger full) {
@@ -505,13 +546,15 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
 @property (nonatomic, strong, nullable) id<MTLTexture> rawSrcYOrRGB;
 @property (nonatomic, strong, nullable) id<MTLTexture> rawSrcUOrUV;
 @property (nonatomic, strong, nullable) id<MTLTexture> rawSrcV;
+@property (nonatomic, strong, nullable) NSMutableArray<id<MTLTexture>> *rgbCandidates;
 @property (nonatomic, assign) L3DVideoSrcKind rawSrcKind;
 @property (nonatomic, assign) BOOL rawSrcLocked;
-- (void)recordTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)index;
+- (void)recordTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)index allowWritableRGB:(BOOL)allowWritableRGB;
+- (nullable id<MTLTexture>)bestRGBCandidateAvoidingCaptureTexture:(nullable id<MTLTexture>)capTex;
 @end
 
 @implementation L3DCmdBufVideoSrc
-- (void)recordTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)index {
+- (void)recordTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)index allowWritableRGB:(BOOL)allowWritableRGB {
     if (self.rawSrcLocked || !tex || index >= 8) return;
     if (tex.textureType != MTLTextureType2D) return;
     NSUInteger w = tex.width;
@@ -557,12 +600,51 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
         return;
     }
 
-    if (L3DIsColorRGBFmt(pf) && self.rawSrcKind == L3DVideoSrcNone && index == 0 && w >= 240 && h >= 135) {
-        if (!self.rawSrcYOrRGB || (w * h > self.rawSrcYOrRGB.width * self.rawSrcYOrRGB.height)) {
-            self.rawSrcYOrRGB = tex;
-            self.rawSrcKind = L3DVideoSrcRGB;
+    if (L3DIsColorRGBFmt(pf) && index < 4 && w >= 240 && h >= 135) {
+        if (!allowWritableRGB && (tex.usage & MTLTextureUsageShaderWrite) != 0) {
+            return;
+        }
+        if (!self.rgbCandidates) {
+            self.rgbCandidates = [NSMutableArray arrayWithCapacity:4];
+        }
+        BOOL updatedExisting = NO;
+        for (NSUInteger i = 0; i < self.rgbCandidates.count; i++) {
+            id<MTLTexture> existing = self.rgbCandidates[i];
+            if (existing.width == w && existing.height == h) {
+                self.rgbCandidates[i] = tex;
+                updatedExisting = YES;
+                break;
+            }
+        }
+        if (!updatedExisting && self.rgbCandidates.count < 4) {
+            [self.rgbCandidates addObject:tex];
+        }
+        BOOL hasPartialY = (self.rawSrcYOrRGB && L3DIsSingleChannelFmt(self.rawSrcYOrRGB.pixelFormat));
+        if (!hasPartialY && (self.rawSrcKind == L3DVideoSrcNone || self.rawSrcKind == L3DVideoSrcRGB)) {
+            if (!self.rawSrcYOrRGB || (w * h > self.rawSrcYOrRGB.width * self.rawSrcYOrRGB.height)) {
+                self.rawSrcYOrRGB = tex;
+                self.rawSrcKind = L3DVideoSrcRGB;
+            }
         }
     }
+}
+
+- (nullable id<MTLTexture>)bestRGBCandidateAvoidingCaptureTexture:(nullable id<MTLTexture>)capTex {
+    NSUInteger capW = capTex ? capTex.width : 0;
+    NSUInteger capH = capTex ? capTex.height : 0;
+    id<MTLTexture> best = nil;
+    BOOL bestDiffCap = NO;
+    for (id<MTLTexture> t in self.rgbCandidates) {
+        if (!t || t == capTex || t.parentTexture == capTex) continue;
+        BOOL diffCap = (capW > 0 && capH > 0) ? (t.width != capW || t.height != capH) : YES;
+        if (!best ||
+            (diffCap && !bestDiffCap) ||
+            (diffCap == bestDiffCap && (t.width * t.height > best.width * best.height))) {
+            best = t;
+            bestDiffCap = diffCap;
+        }
+    }
+    return best;
 }
 @end
 
@@ -636,6 +718,7 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
         [self.realDrawable present];
         return;
     }
+    L3DScopedNativeExtractGuard guard;
     id<MTLCommandQueue> q = L3DGetFallbackBlitQueue(dstTex.device);
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
@@ -713,6 +796,7 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
     }
     if (!cropTex) return src;
 
+    L3DScopedNativeExtractGuard guard;
     id<MTLCommandQueue> q = L3DGetFallbackBlitQueue(device);
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
@@ -752,6 +836,7 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
 
     dispatch_async(L3DGetMetalRenderQueue(), ^{
         @autoreleasepool {
+            L3DScopedNativeExtractGuard guard;
             BOOL ok = NO;
             id<MTLTexture> realDstTex = self.realDrawable.texture;
             if (realDstTex && [L3DEngine shared].isActive) {
@@ -771,10 +856,24 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
                     if (ovDrawable && ovDrawable.texture &&
                         fabs((double)ovDrawable.texture.width - targetSz.width) < 1.0 &&
                         fabs((double)ovDrawable.texture.height - targetSz.height) < 1.0) {
-                        id<MTLTexture> baseInput = self.nativeVideoTexture ?: self.captureTexture;
-                        id<MTLTexture> croppedInput = [self croppedVisibleTexture:baseInput
-                                                                          forGeom:self.capturedGeom
-                                                                           device:ovDrawable.texture.device];
+                        id<MTLTexture> baseInput = self.nativeVideoTexture;
+                        NSString *backendName = baseInput ? @"MetalSrc" : @"Metal";
+                        if (!baseInput || self.rawSrcKind == L3DVideoSrcRGB) {
+                            id<MTLTexture> yuvTex = L3DCopyValidLatestNativeYUV(ovDrawable.texture.device,
+                                                                                self.captureTexture.width,
+                                                                                self.captureTexture.height);
+                            if (yuvTex) {
+                                baseInput = yuvTex;
+                                backendName = @"MetalSrcYUV";
+                            }
+                        }
+                        if (!baseInput) baseInput = self.captureTexture;
+                        BOOL isNativeSrc = (baseInput != self.captureTexture);
+                        id<MTLTexture> croppedInput = isNativeSrc
+                                                          ? baseInput
+                                                          : [self croppedVisibleTexture:baseInput
+                                                                                forGeom:self.capturedGeom
+                                                                                 device:ovDrawable.texture.device];
                         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
                         rpd.colorAttachments[0].texture = ovDrawable.texture;
                         rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -788,12 +887,23 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
                                                    isLandscape:self.capturedIsLandscape
                                                 overrideSource:[L3DEngine shared].sourceFormat
                                                   forCalibMode:NO
-                                                       backend:self.nativeVideoTexture ? @"MetalSrc" : @"Metal"];
+                                                       backend:backendName];
                     }
                 } else {
                     // Direct 1:1 physical pixel fast path (e.g. Bilibili 1170x658 / 2532x1170).
                     // Prefer native decoded video source texture (zero black bars, zero danmaku clipping)!
-                    id<MTLTexture> baseInput = self.nativeVideoTexture ?: self.captureTexture;
+                    id<MTLTexture> baseInput = self.nativeVideoTexture;
+                    NSString *backendName = baseInput ? @"MetalSrc" : @"Metal";
+                    if (!baseInput || self.rawSrcKind == L3DVideoSrcRGB) {
+                        id<MTLTexture> yuvTex = L3DCopyValidLatestNativeYUV(realDstTex.device,
+                                                                            self.captureTexture.width,
+                                                                            self.captureTexture.height);
+                        if (yuvTex) {
+                            baseInput = yuvTex;
+                            backendName = @"MetalSrcYUV";
+                        }
+                    }
+                    if (!baseInput) baseInput = self.captureTexture;
                     CGRect rectPx = self.capturedGeom.isValid
                                         ? self.capturedGeom.snappedRectPx
                                         : CGRectMake(0, 0, (CGFloat)realDstTex.width, (CGFloat)realDstTex.height);
@@ -810,7 +920,7 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
                                                isLandscape:self.capturedIsLandscape
                                             overrideSource:[L3DEngine shared].sourceFormat
                                               forCalibMode:NO
-                                                   backend:self.nativeVideoTexture ? @"MetalSrc" : @"Metal"];
+                                                   backend:backendName];
                 }
             }
             if (!ok) {
@@ -871,9 +981,22 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
         return;
     }
 
-    if (L3DIsColorRGBFmt(pf) && self.rawSrcKind == L3DVideoSrcNone && index == 0 && w >= 240 && h >= 135) {
-        // Native RGB/BGRA video source texture (ignore if already captured YUV)
-        if (!self.rawSrcYOrRGB || (w * h > self.rawSrcYOrRGB.width * self.rawSrcYOrRGB.height)) {
+    if (L3DIsColorRGBFmt(pf) &&
+        (self.rawSrcKind == L3DVideoSrcNone || self.rawSrcKind == L3DVideoSrcRGB) &&
+        index < 4 && w >= 240 && h >= 135) {
+        // Native RGB/BGRA video source texture (never clobber a partial Y plane or captured YUV).
+        // Strongly prefer non-capture-sized textures over capture-sized composited canvases!
+        if (self.rawSrcYOrRGB && L3DIsSingleChannelFmt(self.rawSrcYOrRGB.pixelFormat)) {
+            return;
+        }
+        NSUInteger capW = self.captureTexture.width;
+        NSUInteger capH = self.captureTexture.height;
+        BOOL newDiffCap = (w != capW || h != capH);
+        BOOL curHasRGB = (self.rawSrcKind == L3DVideoSrcRGB && self.rawSrcYOrRGB != nil);
+        BOOL curDiffCap = curHasRGB && (self.rawSrcYOrRGB.width != capW || self.rawSrcYOrRGB.height != capH);
+        if (!curHasRGB ||
+            (newDiffCap && !curDiffCap) ||
+            (newDiffCap == curDiffCap && (w * h > self.rawSrcYOrRGB.width * self.rawSrcYOrRGB.height))) {
             self.rawSrcYOrRGB = tex;
             self.rawSrcKind = L3DVideoSrcRGB;
         }
@@ -883,17 +1006,18 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
 - (void)encodeNativeSourceExtractionIntoCommandBuffer:(id<MTLCommandBuffer>)cmdBuf {
     if (!cmdBuf || self.rawSrcKind == L3DVideoSrcNone || !self.rawSrcYOrRGB) return;
     id<MTLTexture> yOrRGB = self.rawSrcYOrRGB;
+    if (self.rawSrcKind == L3DVideoSrcRGB && !L3DIsColorRGBFmt(yOrRGB.pixelFormat)) return;
     NSUInteger srcW = yOrRGB.width;
     NSUInteger srcH = yOrRGB.height;
     if (srcW < 160 || srcH < 90 || !cmdBuf.device) return;
 
-    // Safety: if video texture is coded 90-deg rotated relative to captureTexture, keep captureTexture
-    // so we never display a sideways video when the player rotates in its vertex shader.
+    // Safety: guard only against 90-deg coded landscape-in-portrait (e.g. 1920x1080 rotated in TikTok portrait feed),
+    // while allowing ultra-wide Full-SBS (ratio > 2.2) and portrait videos inside landscape players.
     NSUInteger capW = self.captureTexture.width;
     NSUInteger capH = self.captureTexture.height;
     double srcRatio = (double)MAX(srcW, srcH) / (double)MAX((NSUInteger)1, MIN(srcW, srcH));
     double capRatio = (double)MAX(capW, capH) / (double)MAX((NSUInteger)1, MIN(capW, capH));
-    if (srcRatio > 1.15 && capRatio > 1.15 && ((srcW > srcH) != (capW > capH))) {
+    if (capW < capH && srcW > srcH && capRatio > 1.35 && srcRatio > 1.15 && srcRatio <= 2.2) {
         return;
     }
 
@@ -917,31 +1041,36 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
     }
     if (!pso) return;
 
-    id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
-    if (!enc) return;
-    [enc setComputePipelineState:pso];
-    if (self.rawSrcKind == L3DVideoSrcNV12) {
-        [enc setTexture:yOrRGB atIndex:0];
-        [enc setTexture:self.rawSrcUOrUV atIndex:1];
-        [enc setTexture:dstTex atIndex:2];
-    } else if (self.rawSrcKind == L3DVideoSrcYUV420P) {
-        [enc setTexture:yOrRGB atIndex:0];
-        [enc setTexture:self.rawSrcUOrUV atIndex:1];
-        [enc setTexture:self.rawSrcV atIndex:2];
-        [enc setTexture:dstTex atIndex:3];
-    } else {
-        uint32_t isSRGB = (yOrRGB.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
-                           yOrRGB.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB) ? 1u : 0u;
-        [enc setTexture:yOrRGB atIndex:0];
-        [enc setTexture:dstTex atIndex:1];
-        [enc setBytes:&isSRGB length:sizeof(isSRGB) atIndex:0];
+    {
+        L3DScopedNativeExtractGuard guard;
+        id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
+        if (!enc) return;
+        [enc setComputePipelineState:pso];
+        if (self.rawSrcKind == L3DVideoSrcNV12) {
+            [enc setTexture:yOrRGB atIndex:0];
+            [enc setTexture:self.rawSrcUOrUV atIndex:1];
+            [enc setTexture:dstTex atIndex:2];
+        } else if (self.rawSrcKind == L3DVideoSrcYUV420P) {
+            [enc setTexture:yOrRGB atIndex:0];
+            [enc setTexture:self.rawSrcUOrUV atIndex:1];
+            [enc setTexture:self.rawSrcV atIndex:2];
+            [enc setTexture:dstTex atIndex:3];
+        } else {
+            uint32_t isSRGB = (yOrRGB.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
+                               yOrRGB.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB ||
+                               yOrRGB.pixelFormat == MTLPixelFormatBGR10_XR_sRGB ||
+                               yOrRGB.pixelFormat == MTLPixelFormatBGRA10_XR_sRGB) ? 1u : 0u;
+            [enc setTexture:yOrRGB atIndex:0];
+            [enc setTexture:dstTex atIndex:1];
+            [enc setBytes:&isSRGB length:sizeof(isSRGB) atIndex:0];
+        }
+        NSUInteger tw = MIN((NSUInteger)16, MAX((NSUInteger)1, pso.threadExecutionWidth));
+        NSUInteger th = MAX((NSUInteger)1, MIN((NSUInteger)16, pso.maxTotalThreadsPerThreadgroup / tw));
+        MTLSize tg = MTLSizeMake(tw, th, 1);
+        MTLSize grid = MTLSizeMake((srcW + tw - 1) / tw, (srcH + th - 1) / th, 1);
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        [enc endEncoding];
     }
-    NSUInteger tw = MIN((NSUInteger)16, MAX((NSUInteger)1, pso.threadExecutionWidth));
-    NSUInteger th = MAX((NSUInteger)1, MIN((NSUInteger)16, pso.maxTotalThreadsPerThreadgroup / tw));
-    MTLSize tg = MTLSizeMake(tw, th, 1);
-    MTLSize grid = MTLSizeMake((srcW + tw - 1) / tw, (srcH + th - 1) / th, 1);
-    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-    [enc endEncoding];
 
     self.nativeVideoTexture = dstTex;
 
@@ -1084,16 +1213,187 @@ static id<MTLTexture> L3DGetNativeSrcTextureForLayer(CAMetalLayer *layer, id<MTL
     return tex;
 }
 
+static os_unfair_lock gLatestNativeYUVLock = OS_UNFAIR_LOCK_INIT;
+static id<MTLTexture> gLatestNativeYUVTex = nil;
+static __weak id<MTLDevice> gLatestNativeYUVDevice = nil;
+static NSUInteger gLatestNativeYUVWidth = 0;
+static NSUInteger gLatestNativeYUVHeight = 0;
+static L3DVideoSrcKind gLatestNativeYUVKind = L3DVideoSrcNone;
+static CFTimeInterval gLatestNativeYUVTime = 0.0;
+static L3DCaptureRing *gGlobalNativeYUVRing = nil;
+
+static id<MTLTexture> L3DGetGlobalNativeYUVTexture(id<MTLDevice> dev, NSUInteger w, NSUInteger h) {
+    if (!dev || w < 16 || h < 16) return nil;
+    os_unfair_lock_lock(&gLatestNativeYUVLock);
+    L3DCaptureRing *ring = gGlobalNativeYUVRing;
+    if (!ring ||
+        ring.width != w ||
+        ring.height != h ||
+        ring.pixelFormat != MTLPixelFormatBGRA8Unorm ||
+        ring.device != dev ||
+        ring.textures.count < 3) {
+        ring = [[L3DCaptureRing alloc] init];
+        ring.textures = [NSMutableArray arrayWithCapacity:3];
+        ring.width = w;
+        ring.height = h;
+        ring.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        ring.device = dev;
+        ring.nextIndex = 0;
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                        width:w
+                                                                                       height:h
+                                                                                    mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        desc.storageMode = MTLStorageModePrivate;
+        for (int i = 0; i < 3; i++) {
+            id<MTLTexture> t = [dev newTextureWithDescriptor:desc];
+            if (t) [ring.textures addObject:t];
+        }
+        gGlobalNativeYUVRing = ring;
+    }
+    id<MTLTexture> tex = nil;
+    if (ring.textures.count > 0) {
+        tex = ring.textures[ring.nextIndex % ring.textures.count];
+        ring.nextIndex = (ring.nextIndex + 1) % ring.textures.count;
+    }
+    os_unfair_lock_unlock(&gLatestNativeYUVLock);
+    return tex;
+}
+
+static id<MTLTexture> L3DCopyValidLatestNativeYUV(id<MTLDevice> dev, NSUInteger capW, NSUInteger capH) {
+    if (!dev || capW < 16 || capH < 16) return nil;
+    id<MTLTexture> tex = nil;
+    id<MTLDevice> texDev = nil;
+    NSUInteger srcW = 0, srcH = 0;
+    CFTimeInterval ts = 0.0;
+
+    os_unfair_lock_lock(&gLatestNativeYUVLock);
+    tex = gLatestNativeYUVTex;
+    texDev = gLatestNativeYUVDevice;
+    srcW = gLatestNativeYUVWidth;
+    srcH = gLatestNativeYUVHeight;
+    ts = gLatestNativeYUVTime;
+    os_unfair_lock_unlock(&gLatestNativeYUVLock);
+
+    if (!tex || texDev != dev || srcW < 160 || srcH < 90) return nil;
+    CFTimeInterval age = CACurrentMediaTime() - ts;
+    if (age < 0.0 || age >= 0.25) return nil;
+
+    double srcRatio = (double)MAX(srcW, srcH) / (double)MAX((NSUInteger)1, MIN(srcW, srcH));
+    double capRatio = (double)MAX(capW, capH) / (double)MAX((NSUInteger)1, MIN(capW, capH));
+    if (capW < capH && srcW > srcH && capRatio > 1.35 && srcRatio > 1.15 && srcRatio <= 2.2) {
+        return nil;
+    }
+    return tex;
+}
+
+static void L3DClearGlobalNativeYUV(void) {
+    os_unfair_lock_lock(&gLatestNativeYUVLock);
+    gLatestNativeYUVTex = nil;
+    gLatestNativeYUVDevice = nil;
+    gLatestNativeYUVWidth = 0;
+    gLatestNativeYUVHeight = 0;
+    gLatestNativeYUVKind = L3DVideoSrcNone;
+    gLatestNativeYUVTime = 0.0;
+    gGlobalNativeYUVRing = nil;
+    os_unfair_lock_unlock(&gLatestNativeYUVLock);
+}
+
+static void L3DEncodeGlobalNativeYUVExtractionIntoCommandBuffer(id<MTLCommandBuffer> cmdBuf,
+                                                               L3DCmdBufVideoSrc *cmdSrc) {
+    if (!cmdBuf || !cmdBuf.device || !cmdSrc || !cmdSrc.rawSrcYOrRGB) return;
+    L3DVideoSrcKind kind = cmdSrc.rawSrcKind;
+    if (kind != L3DVideoSrcNV12 && kind != L3DVideoSrcYUV420P) return;
+    id<MTLTexture> yTex = cmdSrc.rawSrcYOrRGB;
+    id<MTLTexture> uOrUVTex = cmdSrc.rawSrcUOrUV;
+    id<MTLTexture> vTex = cmdSrc.rawSrcV;
+    if (kind == L3DVideoSrcNV12 && !uOrUVTex) return;
+    if (kind == L3DVideoSrcYUV420P && (!uOrUVTex || !vTex)) return;
+
+    NSUInteger srcW = yTex.width;
+    NSUInteger srcH = yTex.height;
+    if (srcW < 160 || srcH < 90) return;
+
+    id<MTLDevice> dev = cmdBuf.device;
+    if (!L3DEnsureSrcConvertPipelines(dev)) return;
+    id<MTLTexture> dstTex = L3DGetGlobalNativeYUVTexture(dev, srcW, srcH);
+    if (!dstTex) return;
+
+    id<MTLComputePipelineState> pso = (kind == L3DVideoSrcNV12) ? gSrcNV12PSO : gSrcYUV420PSO;
+    if (!pso) return;
+
+    {
+        L3DScopedNativeExtractGuard guard;
+        id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
+        if (!enc) return;
+        [enc setComputePipelineState:pso];
+        if (kind == L3DVideoSrcNV12) {
+            [enc setTexture:yTex atIndex:0];
+            [enc setTexture:uOrUVTex atIndex:1];
+            [enc setTexture:dstTex atIndex:2];
+        } else {
+            [enc setTexture:yTex atIndex:0];
+            [enc setTexture:uOrUVTex atIndex:1];
+            [enc setTexture:vTex atIndex:2];
+            [enc setTexture:dstTex atIndex:3];
+        }
+        NSUInteger tw = MIN((NSUInteger)16, MAX((NSUInteger)1, pso.threadExecutionWidth));
+        NSUInteger th = MAX((NSUInteger)1, MIN((NSUInteger)16, pso.maxTotalThreadsPerThreadgroup / tw));
+        MTLSize tg = MTLSizeMake(tw, th, 1);
+        MTLSize grid = MTLSizeMake((srcW + tw - 1) / tw, (srcH + th - 1) / th, 1);
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        [enc endEncoding];
+    }
+
+    [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completedCB) {
+        (void)yTex;
+        (void)uOrUVTex;
+        (void)vTex;
+        if (completedCB.status == MTLCommandBufferStatusError) return;
+        if (![L3DEngine shared].isActive) return;
+        os_unfair_lock_lock(&gLatestNativeYUVLock);
+        gLatestNativeYUVTex = dstTex;
+        gLatestNativeYUVDevice = dev;
+        gLatestNativeYUVWidth = srcW;
+        gLatestNativeYUVHeight = srcH;
+        gLatestNativeYUVKind = kind;
+        gLatestNativeYUVTime = CACurrentMediaTime();
+        os_unfair_lock_unlock(&gLatestNativeYUVLock);
+
+        static NSInteger sLastGlobalLogKind = -1;
+        static NSUInteger sLastGlobalLogW = 0, sLastGlobalLogH = 0;
+        if (sLastGlobalLogKind != kind || sLastGlobalLogW != srcW || sLastGlobalLogH != srcH) {
+            sLastGlobalLogKind = kind;
+            sLastGlobalLogW = srcW;
+            sLastGlobalLogH = srcH;
+            L3DDiagLog(@"MetalHook captured cross-CB native YUV: kind=%ld src=%lux%lu fmt=%lu",
+                       (long)kind, (unsigned long)srcW, (unsigned long)srcH,
+                       (unsigned long)yTex.pixelFormat);
+        }
+    }];
+}
+
+static void L3DAttachCmdSrcToEncoder(id<MTLCommandBuffer> cmdBuf, id enc) {
+    if (!cmdBuf || !enc) return;
+    L3DCmdBufVideoSrc *cmdSrc = objc_getAssociatedObject(cmdBuf, kL3DCmdBufSrcKey);
+    if (!cmdSrc) {
+        cmdSrc = [[L3DCmdBufVideoSrc alloc] init];
+        objc_setAssociatedObject(cmdBuf, kL3DCmdBufSrcKey, cmdSrc, OBJC_ASSOCIATION_RETAIN);
+    }
+    objc_setAssociatedObject(enc, kL3DEncoderCmdSrcKey, cmdSrc, OBJC_ASSOCIATION_RETAIN);
+}
+
 static void L3DHookRenderEncoderClass(Class encCls) {
     if (!encCls) return;
     NSString *clsName = NSStringFromClass(encCls);
+    NSString *hookKey = [@"R:" stringByAppendingString:clsName];
     os_unfair_lock_lock(&gHookedEncoderLock);
     if (!gHookedEncoderClasses) gHookedEncoderClasses = [NSMutableSet set];
-    if ([gHookedEncoderClasses containsObject:clsName]) {
+    if ([gHookedEncoderClasses containsObject:hookKey]) {
         os_unfair_lock_unlock(&gHookedEncoderLock);
         return;
     }
-    [gHookedEncoderClasses addObject:clsName];
+    [gHookedEncoderClasses addObject:hookKey];
     os_unfair_lock_unlock(&gHookedEncoderLock);
 
     // Hook setFragmentTexture:atIndex:
@@ -1103,15 +1403,18 @@ static void L3DHookRenderEncoderClass(Class encCls) {
         if (m) {
             __block IMP orig = method_getImplementation(m);
             id block = ^(id self, id<MTLTexture> tex, NSUInteger idx) {
-                if (tex && idx < 8) {
+                if (!tlsInL3DNativeExtract && tex && idx < 8) {
                     L3DWeakProxyBox *box = objc_getAssociatedObject(self, kL3DEncoderProxyKey);
                     L3DProxyDrawable *proxy = box.proxy;
-                    if (proxy) {
-                        [proxy recordFragmentSourceTexture:tex atIndex:idx];
-                    }
                     L3DCmdBufVideoSrc *cmdSrc = objc_getAssociatedObject(self, kL3DEncoderCmdSrcKey);
-                    if (cmdSrc) {
-                        [cmdSrc recordTexture:tex atIndex:idx];
+                    if (proxy || cmdSrc) {
+                        L3DLogTextureBindingIfNeeded("Render", tex, idx);
+                        if (proxy) {
+                            [proxy recordFragmentSourceTexture:tex atIndex:idx];
+                        }
+                        if (cmdSrc) {
+                            [cmdSrc recordTexture:tex atIndex:idx allowWritableRGB:YES];
+                        }
                     }
                 }
                 if (orig) ((void (*)(id, SEL, id<MTLTexture>, NSUInteger))orig)(self, sel, tex, idx);
@@ -1130,7 +1433,7 @@ static void L3DHookRenderEncoderClass(Class encCls) {
         if (m) {
             __block IMP orig = method_getImplementation(m);
             id block = ^(id self, const id<MTLTexture> *textures, NSRange range) {
-                if (textures && range.length > 0 && range.location < 8) {
+                if (!tlsInL3DNativeExtract && textures && range.length > 0 && range.location < 8) {
                     L3DWeakProxyBox *box = objc_getAssociatedObject(self, kL3DEncoderProxyKey);
                     L3DProxyDrawable *proxy = box.proxy;
                     L3DCmdBufVideoSrc *cmdSrc = objc_getAssociatedObject(self, kL3DEncoderCmdSrcKey);
@@ -1139,8 +1442,9 @@ static void L3DHookRenderEncoderClass(Class encCls) {
                         for (NSUInteger i = range.location; i < end; i++) {
                             id<MTLTexture> tex = textures[i - range.location];
                             if (tex) {
+                                L3DLogTextureBindingIfNeeded("Render", tex, i);
                                 if (proxy) [proxy recordFragmentSourceTexture:tex atIndex:i];
-                                if (cmdSrc) [cmdSrc recordTexture:tex atIndex:i];
+                                if (cmdSrc) [cmdSrc recordTexture:tex atIndex:i allowWritableRGB:YES];
                             }
                         }
                     }
@@ -1155,6 +1459,177 @@ static void L3DHookRenderEncoderClass(Class encCls) {
     }
 
     L3DDiagLog(@"MetalHook hooked renderEncoder class %@", clsName);
+}
+
+static void L3DHookComputeEncoderClass(Class encCls) {
+    if (!encCls) return;
+    NSString *clsName = NSStringFromClass(encCls);
+    NSString *hookKey = [@"C:" stringByAppendingString:clsName];
+    os_unfair_lock_lock(&gHookedEncoderLock);
+    if (!gHookedEncoderClasses) gHookedEncoderClasses = [NSMutableSet set];
+    if ([gHookedEncoderClasses containsObject:hookKey]) {
+        os_unfair_lock_unlock(&gHookedEncoderLock);
+        return;
+    }
+    [gHookedEncoderClasses addObject:hookKey];
+    os_unfair_lock_unlock(&gHookedEncoderLock);
+
+    // Hook setTexture:atIndex:
+    {
+        SEL sel = @selector(setTexture:atIndex:);
+        Method m = class_getInstanceMethod(encCls, sel);
+        if (m) {
+            __block IMP orig = method_getImplementation(m);
+            id block = ^(id self, id<MTLTexture> tex, NSUInteger idx) {
+                if (!tlsInL3DNativeExtract && tex && idx < 8) {
+                    L3DCmdBufVideoSrc *cmdSrc = objc_getAssociatedObject(self, kL3DEncoderCmdSrcKey);
+                    if (cmdSrc) {
+                        L3DLogTextureBindingIfNeeded("Compute", tex, idx);
+                        [cmdSrc recordTexture:tex atIndex:idx allowWritableRGB:NO];
+                    }
+                }
+                if (orig) ((void (*)(id, SEL, id<MTLTexture>, NSUInteger))orig)(self, sel, tex, idx);
+            };
+            IMP tramp = imp_implementationWithBlock(block);
+            if (!class_addMethod(encCls, sel, tramp, method_getTypeEncoding(m))) {
+                orig = method_setImplementation(m, tramp);
+            }
+        }
+    }
+
+    // Hook setTextures:withRange:
+    {
+        SEL sel = @selector(setTextures:withRange:);
+        Method m = class_getInstanceMethod(encCls, sel);
+        if (m) {
+            __block IMP orig = method_getImplementation(m);
+            id block = ^(id self, const id<MTLTexture> *textures, NSRange range) {
+                if (!tlsInL3DNativeExtract && textures && range.length > 0 && range.location < 8) {
+                    L3DCmdBufVideoSrc *cmdSrc = objc_getAssociatedObject(self, kL3DEncoderCmdSrcKey);
+                    if (cmdSrc) {
+                        NSUInteger end = MIN((NSUInteger)8, range.location + range.length);
+                        for (NSUInteger i = range.location; i < end; i++) {
+                            id<MTLTexture> tex = textures[i - range.location];
+                            if (tex) {
+                                L3DLogTextureBindingIfNeeded("Compute", tex, i);
+                                [cmdSrc recordTexture:tex atIndex:i allowWritableRGB:NO];
+                            }
+                        }
+                    }
+                }
+                if (orig) ((void (*)(id, SEL, const id<MTLTexture> *, NSRange))orig)(self, sel, textures, range);
+            };
+            IMP tramp = imp_implementationWithBlock(block);
+            if (!class_addMethod(encCls, sel, tramp, method_getTypeEncoding(m))) {
+                orig = method_setImplementation(m, tramp);
+            }
+        }
+    }
+
+    L3DDiagLog(@"MetalHook hooked computeEncoder class %@", clsName);
+}
+
+static void L3DHookBlitEncoderClass(Class encCls) {
+    if (!encCls) return;
+    NSString *clsName = NSStringFromClass(encCls);
+    NSString *hookKey = [@"B:" stringByAppendingString:clsName];
+    os_unfair_lock_lock(&gHookedEncoderLock);
+    if (!gHookedEncoderClasses) gHookedEncoderClasses = [NSMutableSet set];
+    if ([gHookedEncoderClasses containsObject:hookKey]) {
+        os_unfair_lock_unlock(&gHookedEncoderLock);
+        return;
+    }
+    [gHookedEncoderClasses addObject:hookKey];
+    os_unfair_lock_unlock(&gHookedEncoderLock);
+
+    // Hook copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:
+    {
+        SEL sel = @selector(copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:);
+        Method m = class_getInstanceMethod(encCls, sel);
+        if (m) {
+            __block IMP orig = method_getImplementation(m);
+            id block = ^(id self,
+                         id<MTLTexture> srcTex, NSUInteger srcSlice, NSUInteger srcLevel,
+                         MTLOrigin srcOrigin, MTLSize srcSize,
+                         id<MTLTexture> dstTex, NSUInteger dstSlice, NSUInteger dstLevel,
+                         MTLOrigin dstOrigin) {
+                if (!tlsInL3DNativeExtract && srcTex && [L3DEngine shared].isActive) {
+                    L3DCmdBufVideoSrc *cmdSrc = objc_getAssociatedObject(self, kL3DEncoderCmdSrcKey);
+                    L3DProxyDrawable *proxy = nil;
+                    if (dstTex) {
+                        os_unfair_lock_lock(&gActiveCaptureMapLock);
+                        if (gActiveCaptureMap) {
+                            proxy = [gActiveCaptureMap objectForKey:dstTex];
+                            if (!proxy && dstTex.parentTexture) {
+                                proxy = [gActiveCaptureMap objectForKey:dstTex.parentTexture];
+                            }
+                        }
+                        os_unfair_lock_unlock(&gActiveCaptureMapLock);
+                    }
+                    if (cmdSrc || proxy) {
+                        L3DLogTextureBindingIfNeeded("Blit", srcTex, 0);
+                        if (cmdSrc) {
+                            [cmdSrc recordTexture:srcTex atIndex:0 allowWritableRGB:YES];
+                        }
+                        if (proxy) {
+                            [proxy recordFragmentSourceTexture:srcTex atIndex:0];
+                        }
+                    }
+                }
+                if (orig) {
+                    ((void (*)(id, SEL, id<MTLTexture>, NSUInteger, NSUInteger, MTLOrigin, MTLSize,
+                               id<MTLTexture>, NSUInteger, NSUInteger, MTLOrigin))orig)
+                        (self, sel, srcTex, srcSlice, srcLevel, srcOrigin, srcSize,
+                         dstTex, dstSlice, dstLevel, dstOrigin);
+                }
+            };
+            IMP tramp = imp_implementationWithBlock(block);
+            if (!class_addMethod(encCls, sel, tramp, method_getTypeEncoding(m))) {
+                orig = method_setImplementation(m, tramp);
+            }
+        }
+    }
+
+    // Also hook 2-arg convenience copyFromTexture:toTexture: if implemented
+    {
+        SEL sel = @selector(copyFromTexture:toTexture:);
+        Method m = class_getInstanceMethod(encCls, sel);
+        if (m) {
+            __block IMP orig = method_getImplementation(m);
+            id block = ^(id self, id<MTLTexture> srcTex, id<MTLTexture> dstTex) {
+                if (!tlsInL3DNativeExtract && srcTex && [L3DEngine shared].isActive) {
+                    L3DCmdBufVideoSrc *cmdSrc = objc_getAssociatedObject(self, kL3DEncoderCmdSrcKey);
+                    L3DProxyDrawable *proxy = nil;
+                    if (dstTex) {
+                        os_unfair_lock_lock(&gActiveCaptureMapLock);
+                        if (gActiveCaptureMap) {
+                            proxy = [gActiveCaptureMap objectForKey:dstTex];
+                            if (!proxy && dstTex.parentTexture) {
+                                proxy = [gActiveCaptureMap objectForKey:dstTex.parentTexture];
+                            }
+                        }
+                        os_unfair_lock_unlock(&gActiveCaptureMapLock);
+                    }
+                    if (cmdSrc || proxy) {
+                        L3DLogTextureBindingIfNeeded("Blit", srcTex, 0);
+                        if (cmdSrc) {
+                            [cmdSrc recordTexture:srcTex atIndex:0 allowWritableRGB:YES];
+                        }
+                        if (proxy) {
+                            [proxy recordFragmentSourceTexture:srcTex atIndex:0];
+                        }
+                    }
+                }
+                if (orig) ((void (*)(id, SEL, id<MTLTexture>, id<MTLTexture>))orig)(self, sel, srcTex, dstTex);
+            };
+            IMP tramp = imp_implementationWithBlock(block);
+            if (!class_addMethod(encCls, sel, tramp, method_getTypeEncoding(m))) {
+                orig = method_setImplementation(m, tramp);
+            }
+        }
+    }
+
+    L3DDiagLog(@"MetalHook hooked blitEncoder class %@", clsName);
 }
 
 // MARK: - Swizzled CAMetalLayer & MTLCommandBuffer Methods
@@ -1360,7 +1835,7 @@ static void L3DHookCommandBufferClass(Class cbCls, NSMutableSet<NSString *> *hoo
             __block IMP orig = method_getImplementation(m);
             id block = ^id<MTLRenderCommandEncoder>(id<MTLCommandBuffer> self, MTLRenderPassDescriptor *desc) {
                 id<MTLRenderCommandEncoder> enc = orig ? ((id<MTLRenderCommandEncoder>(*)(id, SEL, MTLRenderPassDescriptor *))orig)(self, sel, desc) : nil;
-                if (enc && desc && [L3DEngine shared].isActive) {
+                if (enc && desc && [L3DEngine shared].isActive && !tlsInL3DNativeExtract) {
                     id<MTLTexture> colorTex = desc.colorAttachments[0].texture;
                     if (colorTex) {
                         L3DProxyDrawable *proxy = nil;
@@ -1376,16 +1851,110 @@ static void L3DHookCommandBufferClass(Class cbCls, NSMutableSet<NSString *> *hoo
                         if (proxy) {
                             L3DWeakProxyBox *box = [[L3DWeakProxyBox alloc] init];
                             box.proxy = proxy;
-                            objc_setAssociatedObject(enc, kL3DEncoderProxyKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                            objc_setAssociatedObject(enc, kL3DEncoderProxyKey, box, OBJC_ASSOCIATION_RETAIN);
                         }
                         // Also record native YUV/RGB video sources across multi-pass encoders on the same command buffer
-                        L3DCmdBufVideoSrc *cmdSrc = objc_getAssociatedObject(self, kL3DCmdBufSrcKey);
-                        if (!cmdSrc) {
-                            cmdSrc = [[L3DCmdBufVideoSrc alloc] init];
-                            objc_setAssociatedObject(self, kL3DCmdBufSrcKey, cmdSrc, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                        }
-                        objc_setAssociatedObject(enc, kL3DEncoderCmdSrcKey, cmdSrc, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        L3DAttachCmdSrcToEncoder(self, enc);
                     }
+                }
+                return enc;
+            };
+            IMP tramp = imp_implementationWithBlock(block);
+            if (!class_addMethod(cbCls, sel, tramp, method_getTypeEncoding(m))) {
+                orig = method_setImplementation(m, tramp);
+            }
+        }
+    }
+
+    // 4b. computeCommandEncoder / computeCommandEncoderWithDescriptor: / computeCommandEncoderWithDispatchType:
+    {
+        SEL sel = @selector(computeCommandEncoder);
+        Method m = class_getInstanceMethod(cbCls, sel);
+        if (m) {
+            __block IMP orig = method_getImplementation(m);
+            id block = ^id<MTLComputeCommandEncoder>(id<MTLCommandBuffer> self) {
+                id<MTLComputeCommandEncoder> enc = orig ? ((id<MTLComputeCommandEncoder>(*)(id, SEL))orig)(self, sel) : nil;
+                if (enc && [L3DEngine shared].isActive && !tlsInL3DNativeExtract) {
+                    L3DHookComputeEncoderClass(object_getClass(enc));
+                    L3DAttachCmdSrcToEncoder(self, enc);
+                }
+                return enc;
+            };
+            IMP tramp = imp_implementationWithBlock(block);
+            if (!class_addMethod(cbCls, sel, tramp, method_getTypeEncoding(m))) {
+                orig = method_setImplementation(m, tramp);
+            }
+        }
+    }
+    {
+        SEL sel = @selector(computeCommandEncoderWithDescriptor:);
+        Method m = class_getInstanceMethod(cbCls, sel);
+        if (m) {
+            __block IMP orig = method_getImplementation(m);
+            id block = ^id<MTLComputeCommandEncoder>(id<MTLCommandBuffer> self, MTLComputePassDescriptor *desc) {
+                id<MTLComputeCommandEncoder> enc = orig ? ((id<MTLComputeCommandEncoder>(*)(id, SEL, MTLComputePassDescriptor *))orig)(self, sel, desc) : nil;
+                if (enc && [L3DEngine shared].isActive && !tlsInL3DNativeExtract) {
+                    L3DHookComputeEncoderClass(object_getClass(enc));
+                    L3DAttachCmdSrcToEncoder(self, enc);
+                }
+                return enc;
+            };
+            IMP tramp = imp_implementationWithBlock(block);
+            if (!class_addMethod(cbCls, sel, tramp, method_getTypeEncoding(m))) {
+                orig = method_setImplementation(m, tramp);
+            }
+        }
+    }
+    {
+        SEL sel = @selector(computeCommandEncoderWithDispatchType:);
+        Method m = class_getInstanceMethod(cbCls, sel);
+        if (m) {
+            __block IMP orig = method_getImplementation(m);
+            id block = ^id<MTLComputeCommandEncoder>(id<MTLCommandBuffer> self, MTLDispatchType dispatchType) {
+                id<MTLComputeCommandEncoder> enc = orig ? ((id<MTLComputeCommandEncoder>(*)(id, SEL, MTLDispatchType))orig)(self, sel, dispatchType) : nil;
+                if (enc && [L3DEngine shared].isActive && !tlsInL3DNativeExtract) {
+                    L3DHookComputeEncoderClass(object_getClass(enc));
+                    L3DAttachCmdSrcToEncoder(self, enc);
+                }
+                return enc;
+            };
+            IMP tramp = imp_implementationWithBlock(block);
+            if (!class_addMethod(cbCls, sel, tramp, method_getTypeEncoding(m))) {
+                orig = method_setImplementation(m, tramp);
+            }
+        }
+    }
+
+    // 4c. blitCommandEncoder / blitCommandEncoderWithDescriptor:
+    {
+        SEL sel = @selector(blitCommandEncoder);
+        Method m = class_getInstanceMethod(cbCls, sel);
+        if (m) {
+            __block IMP orig = method_getImplementation(m);
+            id block = ^id<MTLBlitCommandEncoder>(id<MTLCommandBuffer> self) {
+                id<MTLBlitCommandEncoder> enc = orig ? ((id<MTLBlitCommandEncoder>(*)(id, SEL))orig)(self, sel) : nil;
+                if (enc && [L3DEngine shared].isActive && !tlsInL3DNativeExtract) {
+                    L3DHookBlitEncoderClass(object_getClass(enc));
+                    L3DAttachCmdSrcToEncoder(self, enc);
+                }
+                return enc;
+            };
+            IMP tramp = imp_implementationWithBlock(block);
+            if (!class_addMethod(cbCls, sel, tramp, method_getTypeEncoding(m))) {
+                orig = method_setImplementation(m, tramp);
+            }
+        }
+    }
+    {
+        SEL sel = @selector(blitCommandEncoderWithDescriptor:);
+        Method m = class_getInstanceMethod(cbCls, sel);
+        if (m) {
+            __block IMP orig = method_getImplementation(m);
+            id block = ^id<MTLBlitCommandEncoder>(id<MTLCommandBuffer> self, MTLBlitPassDescriptor *desc) {
+                id<MTLBlitCommandEncoder> enc = orig ? ((id<MTLBlitCommandEncoder>(*)(id, SEL, MTLBlitPassDescriptor *))orig)(self, sel, desc) : nil;
+                if (enc && [L3DEngine shared].isActive && !tlsInL3DNativeExtract) {
+                    L3DHookBlitEncoderClass(object_getClass(enc));
+                    L3DAttachCmdSrcToEncoder(self, enc);
                 }
                 return enc;
             };
@@ -1410,17 +1979,34 @@ static void L3DHookCommandBufferClass(Class cbCls, NSMutableSet<NSString *> *hoo
                 }
                 if (proxy) {
                     objc_setAssociatedObject(self, kL3DPendingProxyKey, nil, OBJC_ASSOCIATION_ASSIGN);
-                    // If multi-pass rendering decoded YUV in an earlier offscreen pass, promote it over the composited canvas
-                    if (cmdSrc && cmdSrc.rawSrcYOrRGB &&
-                        cmdSrc.rawSrcYOrRGB != proxy.captureTexture &&
-                        cmdSrc.rawSrcYOrRGB.parentTexture != proxy.captureTexture) {
+                    // Promote native YUV (highest priority) or non-capture-sized RGB from earlier passes on this CB
+                    if (cmdSrc) {
                         BOOL cmdIsYUV = (cmdSrc.rawSrcKind == L3DVideoSrcNV12 || cmdSrc.rawSrcKind == L3DVideoSrcYUV420P);
                         BOOL proxyIsYUV = (proxy.rawSrcKind == L3DVideoSrcNV12 || proxy.rawSrcKind == L3DVideoSrcYUV420P);
-                        if ((cmdIsYUV && !proxyIsYUV) || proxy.rawSrcKind == L3DVideoSrcNone) {
+                        if (cmdIsYUV && !proxyIsYUV && cmdSrc.rawSrcYOrRGB &&
+                            cmdSrc.rawSrcYOrRGB != proxy.captureTexture &&
+                            cmdSrc.rawSrcYOrRGB.parentTexture != proxy.captureTexture) {
                             proxy.rawSrcYOrRGB = cmdSrc.rawSrcYOrRGB;
                             proxy.rawSrcUOrUV = cmdSrc.rawSrcUOrUV;
                             proxy.rawSrcV = cmdSrc.rawSrcV;
                             proxy.rawSrcKind = cmdSrc.rawSrcKind;
+                        } else if (!proxyIsYUV) {
+                            id<MTLTexture> bestRGB = [cmdSrc bestRGBCandidateAvoidingCaptureTexture:proxy.captureTexture];
+                            if (bestRGB) {
+                                NSUInteger capW = proxy.captureTexture.width;
+                                NSUInteger capH = proxy.captureTexture.height;
+                                BOOL bestDiffCap = (bestRGB.width != capW || bestRGB.height != capH);
+                                BOOL proxyHasRGB = (proxy.rawSrcKind == L3DVideoSrcRGB && proxy.rawSrcYOrRGB != nil);
+                                BOOL proxyDiffCap = proxyHasRGB && (proxy.rawSrcYOrRGB.width != capW || proxy.rawSrcYOrRGB.height != capH);
+                                if (!proxyHasRGB ||
+                                    (bestDiffCap && !proxyDiffCap) ||
+                                    (bestDiffCap == proxyDiffCap && (bestRGB.width * bestRGB.height > proxy.rawSrcYOrRGB.width * proxy.rawSrcYOrRGB.height))) {
+                                    proxy.rawSrcYOrRGB = bestRGB;
+                                    proxy.rawSrcUOrUV = nil;
+                                    proxy.rawSrcV = nil;
+                                    proxy.rawSrcKind = L3DVideoSrcRGB;
+                                }
+                            }
                         }
                     }
                     // Extract native decoded video source on this same command buffer BEFORE commit
@@ -1429,6 +2015,10 @@ static void L3DHookCommandBufferClass(Class cbCls, NSMutableSet<NSString *> *hoo
                     [self addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completedCB) {
                         [proxy renderAndPresentOnBackgroundQueue];
                     }];
+                } else if (cmdSrc && [L3DEngine shared].isActive && !tlsInL3DNativeExtract) {
+                    // Cross-CommandBuffer native YUV extraction (e.g. player decodes/converts YUV in cb1,
+                    // then presents the composited screen-sized canvas in cb2!)
+                    L3DEncodeGlobalNativeYUVExtractionIntoCommandBuffer(self, cmdSrc);
                 }
                 if (orig) ((void (*)(id, SEL))orig)(self, sel);
             };
@@ -1485,17 +2075,20 @@ void L3DInstallMetalHooks(void) {
             orig_nextDrawable = method_setImplementation(mNext, (IMP)swizzled_nextDrawable);
         }
 
-        // Hide aligned overlays & restore host CAMetalLayer colorspace/filters immediately when 3D turns OFF
+        // Hide aligned overlays, restore host CAMetalLayer colorspace/filters, and release cross-CB YUV ring when 3D turns OFF
         [[NSNotificationCenter defaultCenter] addObserverForName:L3DEngineStateDidChangeNotification
                                                           object:nil
                                                            queue:[NSOperationQueue mainQueue]
                                                       usingBlock:^(__unused NSNotification *note) {
-            if (![L3DEngine shared].isActive && gTrackedMetalLock && gTrackedHostMetalLayers) {
-                [gTrackedMetalLock lock];
-                NSArray<CAMetalLayer *> *layers = gTrackedHostMetalLayers.allObjects;
-                [gTrackedMetalLock unlock];
-                for (CAMetalLayer *lay in layers) {
-                    L3DRestoreHostLayerStyleOnMain(lay);
+            if (![L3DEngine shared].isActive) {
+                L3DClearGlobalNativeYUV();
+                if (gTrackedMetalLock && gTrackedHostMetalLayers) {
+                    [gTrackedMetalLock lock];
+                    NSArray<CAMetalLayer *> *layers = gTrackedHostMetalLayers.allObjects;
+                    [gTrackedMetalLock unlock];
+                    for (CAMetalLayer *lay in layers) {
+                        L3DRestoreHostLayerStyleOnMain(lay);
+                    }
                 }
             }
         }];
