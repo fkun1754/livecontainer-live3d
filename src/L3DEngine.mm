@@ -115,7 +115,7 @@ kernel void l3d_boost_brightness(
     if (p.boost > 1.001f) {
         float3 lifted = c * p.boost;
         float3 shoulder = lifted / (1.0f + max(p.boost - 1.0f, 0.0f) * c);
-        float shoulderMix = clamp(0.45f + max(p.boost - 1.5f, 0.0f) * 0.20f, 0.45f, 0.85f);
+        float shoulderMix = 0.45f;
         c = clamp(mix(lifted, shoulder, shoulderMix), 0.0f, 1.0f);
     }
     outTex.write(float4(c, raw.a), gid);
@@ -546,7 +546,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _plusModeEnabled = NO;                // 与官方 ProtoV3DMTKView 默认一致，避免 passv=4..15 导致明显变暗
         _aiDepthStrength = 2.0f;              // Depth Anything V2 立体深度强度 (0.5 ~ 5.0)
         _atomicAiDepthStrength.store(2.0f, std::memory_order_relaxed);
-        _brightnessBoost = 1.15f;             // 3D亮度补偿 (1.0 ~ 5.0)
+        _brightnessBoost = 1.15f;             // 3D亮度补偿 (1.0 ~ 1.25)
         _atomicBrightnessBoost.store(1.15f, std::memory_order_relaxed);
         _autoBrightnessEnabled = YES;         // 3D开启时自动提亮背光，关闭时恢复
         _isCalibrating = NO;
@@ -840,7 +840,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _atomicAiDepthStrength.store(s, std::memory_order_relaxed);
     }
     if (dict[@"brightnessBoost"]) {
-        float b = MAX(1.0f, MIN(5.0f, [dict[@"brightnessBoost"] floatValue]));
+        float b = MAX(1.0f, MIN(1.25f, [dict[@"brightnessBoost"] floatValue]));
         _brightnessBoost = b;
         _atomicBrightnessBoost.store(b, std::memory_order_relaxed);
     }
@@ -1094,8 +1094,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 // Zero-overhead GPU adaptive / 2x center zoom per eye for Full-Width 3D (L3DScaleModeFullWidth).
-// Uses true video display aspect ratio (handling Half-SBS/Half-TB anamorphic pixel aspect vs Full-SBS/Full-TB)
-// against viewport aspect ratio so the 3D frame fills the screen with zero black bars and zero stretch.
+// S3dapi SetDisplayMode(3) defines each eye's display aspect ratio as eyeW / eyeH.
+// Comparing eyeAspect vs screenAspect preserves exact 1:1 aspect ratio with zero horizontal stretching.
 - (id<MTLTexture>)zoomTextureIfNeeded:(id<MTLTexture>)srcTex
                                device:(id<MTLDevice>)device
                                inType:(int)inType
@@ -1113,36 +1113,29 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     NSUInteger eyeH = isTB ? (h / 2) : h;
     if (eyeW < 32 || eyeH < 32 || viewW < 16 || viewH < 16) return srcTex;
 
-    double videoAspect;
-    if (isLR) {
-        if ((double)w / (double)h >= 2.6) {
-            videoAspect = (double)eyeW / (double)eyeH; // Full-SBS (e.g. 3840x1080)
-        } else {
-            videoAspect = (double)w / (double)h;       // Half-SBS / AI 2D->3D SBS (e.g. 1920x1080)
-        }
-    } else {
-        if ((double)h / (double)w >= 1.0) {
-            videoAspect = (double)eyeW / (double)eyeH; // Full-TB (e.g. 1920x2160)
-        } else {
-            videoAspect = (double)w / (double)h;       // Half-TB (e.g. 1920x1080)
-        }
-    }
+    double eyeAspect = (double)eyeW / (double)eyeH;
     double screenAspect = (double)viewW / (double)viewH;
-    if (videoAspect <= 1e-6 || screenAspect <= 1e-6) return srcTex;
+    if (eyeAspect <= 1e-6 || screenAspect <= 1e-6) return srcTex;
 
-    double coverScale = (videoAspect <= screenAspect)
-                        ? (screenAspect / videoAspect)
-                        : (videoAspect / screenAspect);
-    double zoomFactor = (zoomMode == L3DFullWidthZoom2x)
-                        ? fmax(2.0, coverScale)
-                        : coverScale;
-    double fracW, fracH;
-    if (videoAspect <= screenAspect) {
-        fracH = 1.0 / zoomFactor;
-        fracW = (screenAspect / videoAspect) / zoomFactor;
-    } else {
-        fracW = 1.0 / zoomFactor;
-        fracH = (videoAspect / screenAspect) / zoomFactor;
+    double fracW = 1.0;
+    double fracH = 1.0;
+    if (zoomMode == L3DFullWidthZoomAdaptive) {
+        if (eyeAspect <= screenAspect) {
+            fracW = 1.0;
+            fracH = eyeAspect / screenAspect;
+        } else {
+            fracW = screenAspect / eyeAspect;
+            fracH = 1.0;
+        }
+    } else if (zoomMode == L3DFullWidthZoom2x) {
+        // Exact 2.0x uniform zoom relative to Off (fit inside viewW x viewH), clipped to viewport
+        if (eyeAspect <= screenAspect) {
+            fracW = fmin(1.0, (screenAspect / eyeAspect) / 2.0);
+            fracH = 0.5;
+        } else {
+            fracW = 0.5;
+            fracH = fmin(1.0, (eyeAspect / screenAspect) / 2.0);
+        }
     }
     fracW = fmax(0.05, fmin(1.0, fracW));
     fracH = fmax(0.05, fmin(1.0, fracH));
@@ -1496,14 +1489,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         }
     }
 
-    // When Full-Width 3D zoom (Adaptive or 2x) is enabled, zoomTextureIfNeeded: crops each eye to match
-    // the exact viewport aspect (viewW x viewH); switch S3dapi to L3DScaleModeFill (DisplayMode 0)
-    // so left/right pillarbox black bars are completely removed without any aspect stretching!
+    // Keep mixScaleType = L3DScaleModeFullWidth (2) for ALL Full-Width zoom modes (Off / Adaptive / 2x)
+    // so S3dapi preserves each cropped eye's exact aspect ratio (cropW / cropH) 1:1 with zero stretch!
     L3DFullWidthZoomMode fwZoomMode = self.fullWidthZoomMode;
     BOOL wantFullWidthZoom = (!forCalibMode && scaleType == L3DScaleModeFullWidth && fwZoomMode != L3DFullWidthZoomOff);
-    if (wantFullWidthZoom && (inType == (int)L3DSourceFormatLR || inType == (int)L3DSourceFormatTB)) {
-        mixScaleType = L3DScaleModeFill;
-    }
 
     BOOL mixDirty = _atomicMixDirty.exchange(false, std::memory_order_acq_rel);
     BOOL orientationChanged = (self.lastOrientation >= 0 && orientation != self.lastOrientation);
@@ -1746,7 +1735,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 - (void)setBrightnessBoost:(float)brightnessBoost persist:(BOOL)persist {
-    float clamped = MAX(1.0f, MIN(5.0f, brightnessBoost));
+    float clamped = MAX(1.0f, MIN(1.25f, brightnessBoost));
     _brightnessBoost = clamped;
     _atomicBrightnessBoost.store(clamped, std::memory_order_relaxed);
     if (persist) {

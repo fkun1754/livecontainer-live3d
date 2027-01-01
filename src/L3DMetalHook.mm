@@ -11,6 +11,7 @@
 static const void *kL3DOwnLayerKey = &kL3DOwnLayerKey;
 static const void *kL3DCaptureTextureKey = &kL3DCaptureTextureKey;
 static const void *kL3DNativeSrcRingKey = &kL3DNativeSrcRingKey;
+static const void *kL3DLastNativeVideoTexKey = &kL3DLastNativeVideoTexKey;
 static const void *kL3DPendingProxyKey = &kL3DPendingProxyKey;
 static const void *kL3DEncoderProxyKey = &kL3DEncoderProxyKey;
 static const void *kL3DCmdBufSrcKey = &kL3DCmdBufSrcKey;
@@ -478,6 +479,18 @@ static id<MTLCommandQueue> L3DGetFallbackBlitQueue(id<MTLDevice> dev) {
 
 static id<MTLTexture> L3DGetNativeSrcTextureForLayer(CAMetalLayer *layer, id<MTLDevice> dev, NSUInteger w, NSUInteger h);
 static id<MTLTexture> L3DCopyValidLatestNativeYUV(id<MTLDevice> dev, NSUInteger capW, NSUInteger capH);
+static void L3DSaveLastNativeVideoTexForLayer(CAMetalLayer *layer,
+                                              id<MTLTexture> tex,
+                                              id<MTLDevice> dev,
+                                              NSUInteger capW,
+                                              NSUInteger capH,
+                                              NSString *backendName);
+static id<MTLTexture> L3DCopyLastNativeVideoTexForLayer(CAMetalLayer *layer,
+                                                        id<MTLDevice> dev,
+                                                        NSUInteger capW,
+                                                        NSUInteger capH,
+                                                        NSString * __strong *outBackend);
+static void L3DClearLastNativeVideoTexForLayer(CAMetalLayer *layer);
 
 static inline BOOL L3DIsSingleChannelFmt(MTLPixelFormat f) {
     return (f == MTLPixelFormatR8Unorm || f == MTLPixelFormatR16Unorm || f == MTLPixelFormatR16Float);
@@ -816,6 +829,36 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
     return cropTex;
 }
 
+- (id<MTLTexture>)resolveBestInputTextureForDevice:(id<MTLDevice>)dev backendOut:(NSString * __autoreleasing *)outBackend {
+    id<MTLTexture> baseInput = self.nativeVideoTexture;
+    NSString *backendName = baseInput ? @"MetalSrc" : @"Metal";
+    NSUInteger capW = self.captureTexture.width;
+    NSUInteger capH = self.captureTexture.height;
+
+    if (!baseInput || self.rawSrcKind == L3DVideoSrcRGB) {
+        id<MTLTexture> yuvTex = L3DCopyValidLatestNativeYUV(dev, capW, capH);
+        if (yuvTex) {
+            baseInput = yuvTex;
+            backendName = @"MetalSrcYUV";
+        }
+    }
+    if (baseInput) {
+        L3DSaveLastNativeVideoTexForLayer(self.hostLayer, baseInput, dev, capW, capH, backendName);
+    } else {
+        NSString *cachedBackend = nil;
+        id<MTLTexture> cachedTex = L3DCopyLastNativeVideoTexForLayer(self.hostLayer, dev, capW, capH, &cachedBackend);
+        if (cachedTex) {
+            baseInput = cachedTex;
+            backendName = cachedBackend ?: @"MetalSrc";
+        } else {
+            baseInput = self.captureTexture;
+            backendName = @"Metal";
+        }
+    }
+    *outBackend = backendName;
+    return baseInput;
+}
+
 - (void)renderAndPresentOnBackgroundQueue {
     if (_presented.exchange(true, std::memory_order_acq_rel)) return;
 
@@ -856,18 +899,9 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
                     if (ovDrawable && ovDrawable.texture &&
                         fabs((double)ovDrawable.texture.width - targetSz.width) < 1.0 &&
                         fabs((double)ovDrawable.texture.height - targetSz.height) < 1.0) {
-                        id<MTLTexture> baseInput = self.nativeVideoTexture;
-                        NSString *backendName = baseInput ? @"MetalSrc" : @"Metal";
-                        if (!baseInput || self.rawSrcKind == L3DVideoSrcRGB) {
-                            id<MTLTexture> yuvTex = L3DCopyValidLatestNativeYUV(ovDrawable.texture.device,
-                                                                                self.captureTexture.width,
-                                                                                self.captureTexture.height);
-                            if (yuvTex) {
-                                baseInput = yuvTex;
-                                backendName = @"MetalSrcYUV";
-                            }
-                        }
-                        if (!baseInput) baseInput = self.captureTexture;
+                        NSString *backendName = @"Metal";
+                        id<MTLTexture> baseInput = [self resolveBestInputTextureForDevice:ovDrawable.texture.device
+                                                                               backendOut:&backendName];
                         BOOL isNativeSrc = (baseInput != self.captureTexture);
                         id<MTLTexture> croppedInput = isNativeSrc
                                                           ? baseInput
@@ -892,18 +926,9 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
                 } else {
                     // Direct 1:1 physical pixel fast path (e.g. Bilibili 1170x658 / 2532x1170).
                     // Prefer native decoded video source texture (zero black bars, zero danmaku clipping)!
-                    id<MTLTexture> baseInput = self.nativeVideoTexture;
-                    NSString *backendName = baseInput ? @"MetalSrc" : @"Metal";
-                    if (!baseInput || self.rawSrcKind == L3DVideoSrcRGB) {
-                        id<MTLTexture> yuvTex = L3DCopyValidLatestNativeYUV(realDstTex.device,
-                                                                            self.captureTexture.width,
-                                                                            self.captureTexture.height);
-                        if (yuvTex) {
-                            baseInput = yuvTex;
-                            backendName = @"MetalSrcYUV";
-                        }
-                    }
-                    if (!baseInput) baseInput = self.captureTexture;
+                    NSString *backendName = @"Metal";
+                    id<MTLTexture> baseInput = [self resolveBestInputTextureForDevice:realDstTex.device
+                                                                           backendOut:&backendName];
                     CGRect rectPx = self.capturedGeom.isValid
                                         ? self.capturedGeom.snappedRectPx
                                         : CGRectMake(0, 0, (CGFloat)realDstTex.width, (CGFloat)realDstTex.height);
@@ -1073,6 +1098,7 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
     }
 
     self.nativeVideoTexture = dstTex;
+    L3DSaveLastNativeVideoTexForLayer(self.hostLayer, dstTex, cmdBuf.device, capW, capH, @"MetalSrc");
 
     static NSInteger sLastLogKind = -1;
     static NSUInteger sLastLogW = 0, sLastLogH = 0, sLastCapW = 0, sLastCapH = 0;
@@ -1213,6 +1239,73 @@ static id<MTLTexture> L3DGetNativeSrcTextureForLayer(CAMetalLayer *layer, id<MTL
     return tex;
 }
 
+@interface L3DLastNativeVideoCache : NSObject
+@property (nonatomic, strong, nullable) id<MTLTexture> texture;
+@property (nonatomic, weak, nullable) id<MTLDevice> device;
+@property (nonatomic, assign) NSUInteger capWidth;
+@property (nonatomic, assign) NSUInteger capHeight;
+@property (nonatomic, copy, nullable) NSString *backendName;
+@end
+
+@implementation L3DLastNativeVideoCache
+@end
+
+static void L3DSaveLastNativeVideoTexForLayer(CAMetalLayer *layer,
+                                              id<MTLTexture> tex,
+                                              id<MTLDevice> dev,
+                                              NSUInteger capW,
+                                              NSUInteger capH,
+                                              NSString *backendName) {
+    if (!layer || !tex || !dev || capW < 16 || capH < 16) return;
+    if (gCaptureRingLock) [gCaptureRingLock lock];
+    L3DLastNativeVideoCache *cache = objc_getAssociatedObject(layer, kL3DLastNativeVideoTexKey);
+    if (!cache) {
+        cache = [[L3DLastNativeVideoCache alloc] init];
+        objc_setAssociatedObject(layer, kL3DLastNativeVideoTexKey, cache, OBJC_ASSOCIATION_RETAIN);
+    }
+    cache.texture = tex;
+    cache.device = dev;
+    cache.capWidth = capW;
+    cache.capHeight = capH;
+    cache.backendName = backendName;
+    if (gCaptureRingLock) [gCaptureRingLock unlock];
+}
+
+static id<MTLTexture> L3DCopyLastNativeVideoTexForLayer(CAMetalLayer *layer,
+                                                        id<MTLDevice> dev,
+                                                        NSUInteger capW,
+                                                        NSUInteger capH,
+                                                        NSString * __strong *outBackend) {
+    if (!layer || !dev || capW < 16 || capH < 16) return nil;
+    id<MTLTexture> tex = nil;
+    NSString *backend = nil;
+    if (gCaptureRingLock) [gCaptureRingLock lock];
+    L3DLastNativeVideoCache *cache = objc_getAssociatedObject(layer, kL3DLastNativeVideoTexKey);
+    if (cache && cache.texture && cache.device == dev && cache.capWidth >= 16 && cache.capHeight >= 16) {
+        BOOL sameDims = (cache.capWidth == capW && cache.capHeight == capH);
+        BOOL sameAspect = NO;
+        if (!sameDims && ((cache.capWidth > cache.capHeight) == (capW > capH))) {
+            double r1 = (double)cache.capWidth / (double)cache.capHeight;
+            double r2 = (double)capW / (double)capH;
+            sameAspect = (fabs(r1 - r2) < 0.05);
+        }
+        if (sameDims || sameAspect) {
+            tex = cache.texture;
+            backend = cache.backendName;
+        }
+    }
+    if (gCaptureRingLock) [gCaptureRingLock unlock];
+    if (outBackend) *outBackend = backend;
+    return tex;
+}
+
+static void L3DClearLastNativeVideoTexForLayer(CAMetalLayer *layer) {
+    if (!layer) return;
+    if (gCaptureRingLock) [gCaptureRingLock lock];
+    objc_setAssociatedObject(layer, kL3DLastNativeVideoTexKey, nil, OBJC_ASSOCIATION_RETAIN);
+    if (gCaptureRingLock) [gCaptureRingLock unlock];
+}
+
 static os_unfair_lock gLatestNativeYUVLock = OS_UNFAIR_LOCK_INIT;
 static id<MTLTexture> gLatestNativeYUVTex = nil;
 static __weak id<MTLDevice> gLatestNativeYUVDevice = nil;
@@ -1277,7 +1370,7 @@ static id<MTLTexture> L3DCopyValidLatestNativeYUV(id<MTLDevice> dev, NSUInteger 
 
     if (!tex || texDev != dev || srcW < 160 || srcH < 90) return nil;
     CFTimeInterval age = CACurrentMediaTime() - ts;
-    if (age < 0.0 || age >= 0.25) return nil;
+    if (age < 0.0 || age >= 30.0) return nil;
 
     double srcRatio = (double)MAX(srcW, srcH) / (double)MAX((NSUInteger)1, MIN(srcW, srcH));
     double capRatio = (double)MAX(capW, capH) / (double)MAX((NSUInteger)1, MIN(capW, capH));
@@ -2087,6 +2180,7 @@ void L3DInstallMetalHooks(void) {
                     NSArray<CAMetalLayer *> *layers = gTrackedHostMetalLayers.allObjects;
                     [gTrackedMetalLock unlock];
                     for (CAMetalLayer *lay in layers) {
+                        L3DClearLastNativeVideoTexForLayer(lay);
                         L3DRestoreHostLayerStyleOnMain(lay);
                     }
                 }

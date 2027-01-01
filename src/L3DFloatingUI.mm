@@ -587,7 +587,7 @@ static float sL3DVrFov = 80.0f;
                                           action:@selector(onFullWidthZoomChanged:)];
     [s1 addArrangedSubview:self.fullWidthZoomContainer];
     self.swapEyesSwitch = [self addSwitchTo:s1 title:@"左右眼交换" subtitle:@"立体景深反转或交叉眼片源时开启" action:@selector(onSwapEyesChanged:)];
-    self.plusModeSwitch = [self addSwitchTo:s1 title:@"3D 效果增强 (Plus)" subtitle:@"增强立体出屏层次与景深效果" action:@selector(onPlusModeChanged:)];
+    self.plusModeSwitch = [self addSwitchTo:s1 title:@"抑制串扰" subtitle:@"抑制左右眼串扰重影（开启后亮度会略微降低）" action:@selector(onPlusModeChanged:)];
     self.autoStopSwitch = [self addSwitchTo:s1 title:@"无画面自动关闭 3D" subtitle:@"退出可合成画面后自动关闭合成（关闭则默认保持合成）" action:@selector(onAutoStopChanged:)];
 
     // AI 2D->3D Depth Strength slider (0.5 .. 5.0)
@@ -636,7 +636,7 @@ static float sL3DVrFov = 80.0f;
 
     self.brightnessBoostSlider = [[UISlider alloc] init];
     self.brightnessBoostSlider.minimumValue = 1.0f;
-    self.brightnessBoostSlider.maximumValue = 5.0f;
+    self.brightnessBoostSlider.maximumValue = 1.25f;
     self.brightnessBoostSlider.minimumTrackTintColor = [UIColor colorWithRed:0.14 green:0.72 blue:0.86 alpha:1.0];
     [self.brightnessBoostSlider addTarget:self action:@selector(onBrightnessBoostChanged:) forControlEvents:UIControlEventValueChanged];
     [self.brightnessBoostSlider addTarget:self action:@selector(onBrightnessBoostCommit:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
@@ -705,7 +705,7 @@ static float sL3DVrFov = 80.0f;
     self.autoStopSwitch.on = e.autoStopWhenNoSurface;
     self.depthStrengthSlider.value = MAX(0.5f, MIN(5.0f, e.aiDepthStrength));
     self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 5.0", self.depthStrengthSlider.value];
-    float boost = fmaxf(1.0f, fminf(5.0f, e.brightnessBoost));
+    float boost = fmaxf(1.0f, fminf(1.25f, e.brightnessBoost));
     self.brightnessBoostSlider.value = boost;
     self.brightnessBoostLabel.text = [self formattedBrightnessBoost:boost];
     self.autoBrightnessSwitch.on = e.autoBrightnessEnabled;
@@ -884,15 +884,15 @@ static float sL3DVrFov = 80.0f;
 }
 
 - (void)onBrightnessBoostChanged:(UISlider *)slider {
-    float snapped = roundf(slider.value * 20.0f) / 20.0f;
-    snapped = fmaxf(1.0f, fminf(5.0f, snapped));
+    float snapped = roundf(slider.value * 100.0f) / 100.0f;
+    snapped = fmaxf(1.0f, fminf(1.25f, snapped));
     [[L3DEngine shared] setBrightnessBoost:snapped persist:NO];
     self.brightnessBoostLabel.text = [self formattedBrightnessBoost:snapped];
 }
 
 - (void)onBrightnessBoostCommit:(UISlider *)slider {
-    float snapped = roundf(slider.value * 20.0f) / 20.0f;
-    snapped = fmaxf(1.0f, fminf(5.0f, snapped));
+    float snapped = roundf(slider.value * 100.0f) / 100.0f;
+    snapped = fmaxf(1.0f, fminf(1.25f, snapped));
     slider.value = snapped;
     [L3DEngine shared].brightnessBoost = snapped;
     self.brightnessBoostLabel.text = [self formattedBrightnessBoost:snapped];

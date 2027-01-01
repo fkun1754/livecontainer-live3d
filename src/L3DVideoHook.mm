@@ -323,6 +323,9 @@ struct L3DOverlayGeomSnapshot {
     CFTimeInterval lastSyncTime = 0.0;
     CFTimeInterval lastRenderedTime = 0.0;
     CFTimeInterval lastPresentTime = 0.0;
+    CFTimeInterval lastPausedRedrawAttemptTime = 0.0;
+    uint64_t pausedRedrawGen = 0;
+    BOOL needsPausedRedraw = NO;
     NSUInteger lastInputWidth = 0;
     NSUInteger lastInputHeight = 0;
 };
@@ -1450,6 +1453,13 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     BOOL isLand = L3DCurrentScreenIsLandscape(rootLayer.bounds.size.width, rootLayer.bounds.size.height);
     CGRect finalRectPx = CGRectMake(pxX, pxY, pxW, pxH);
     [cache update:^(L3DOverlayGeomSnapshot *s) {
+        BOOL modeChanged = (s->lastSourceFormat != srcFmt ||
+                            s->lastScaleMode != scaleMode ||
+                            s->lastFullWidthZoomMode != fwZoomMode);
+        if (needsLayerUpdate || modeChanged) {
+            s->needsPausedRedraw = YES;
+            s->pausedRedrawGen += 1;
+        }
         s->ownerBounds = newBounds;
         s->contentsScale = ownerScale;
         s->rectInWindow = rectInWin;
@@ -2074,6 +2084,11 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
                 if (pl.player) {
                     [self attachOutputIfNeededForPlayer:pl.player];
                 }
+                L3DOverlayGeometryCache *cache = [self geometryCacheForOwner:pl];
+                [cache update:^(L3DOverlayGeomSnapshot *s) {
+                    s->needsPausedRedraw = YES;
+                    s->pausedRedrawGen += 1;
+                }];
             }
 
             // Thermal optimization: only run CADisplayLink when AVPlayerLayer(s) actually exist!
@@ -2146,14 +2161,42 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
         if (!output) continue;
 
         CMTime itemTime = [output itemTimeForHostTime:nextVSync];
-        if (![output hasNewPixelBufferForItemTime:itemTime]) continue;
+        BOOL hasNewFrame = [output hasNewPixelBufferForItemTime:itemTime];
+        L3DOverlayGeometryCache *cache = [self geometryCacheForOwner:pl];
+        L3DOverlayGeomSnapshot snap = [cache snapshot];
+        BOOL isPausedRedraw = NO;
+        if (!hasNewFrame) {
+            if (fabsf(player.rate) < 0.01f && snap.needsPausedRedraw) {
+                CFTimeInterval nowT = CACurrentMediaTime();
+                if ((nowT - snap.lastPausedRedrawAttemptTime) >= 0.10) {
+                    isPausedRedraw = YES;
+                }
+            }
+            if (!isPausedRedraw) continue;
+        }
 
         L3DAtomicBusyFlag *busyFlag = [self busyFlagForOwner:pl];
         bool expected = false;
         if (!busyFlag->busy.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             continue;
         }
-        CVPixelBufferRef pixelBuffer = [output copyPixelBufferForItemTime:itemTime itemTimeForDisplay:NULL];
+        uint64_t redrawGen = snap.pausedRedrawGen;
+        CVPixelBufferRef pixelBuffer = NULL;
+        if (isPausedRedraw) {
+            CFTimeInterval nowT = CACurrentMediaTime();
+            [cache update:^(L3DOverlayGeomSnapshot *s) {
+                s->lastPausedRedrawAttemptTime = nowT;
+            }];
+            CMTime curTime = player.currentTime;
+            if (CMTIME_IS_VALID(curTime)) {
+                pixelBuffer = [output copyPixelBufferForItemTime:curTime itemTimeForDisplay:NULL];
+            }
+            if (!pixelBuffer && CMTIME_IS_VALID(itemTime)) {
+                pixelBuffer = [output copyPixelBufferForItemTime:itemTime itemTimeForDisplay:NULL];
+            }
+        } else {
+            pixelBuffer = [output copyPixelBufferForItemTime:itemTime itemTimeForDisplay:NULL];
+        }
         if (!pixelBuffer) {
             busyFlag->busy.store(false, std::memory_order_release);
             continue;
@@ -2164,6 +2207,11 @@ static void L3DVTDecompressionOutputCallback(void *decompressionOutputRefCon,
                     orientation:orientation
                         backend:@"AVPlayer"
                      completion:^{
+            [cache update:^(L3DOverlayGeomSnapshot *s) {
+                if (s->pausedRedrawGen == redrawGen) {
+                    s->needsPausedRedraw = NO;
+                }
+            }];
             busyFlag->busy.store(false, std::memory_order_release);
         }];
         CVPixelBufferRelease(pixelBuffer);
