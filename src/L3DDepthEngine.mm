@@ -11,8 +11,8 @@
 // ============================================================================
 // Runtime-compiled Metal Compute Shaders for Depth Anything V2-Small Pipeline:
 //  1. l3d_preprocess_resize  : Downscale inputTexture -> modelInput (BGRA) + Luma (R16Float)
-//  2. l3d_temporal_smooth    : Robust normalized + motion/edge-aware EMA + 3x3 cross-bilateral filter
-//  3. l3d_dibr_sbs           : 2-pass refined symmetric DIBR stereo warp -> SBS BGRA8Unorm
+//  2. l3d_temporal_smooth    : 5x5 joint-bilateral + foreground-aware cliff conditioning + motion EMA
+//  3. l3d_dibr_sbs           : 24-step refined DIBR stereo warp + smooth disocclusion blend -> SBS BGRA8Unorm
 // ============================================================================
 static const char *const kL3DDepthShadersMSL = R"MSL(
 #include <metal_stdlib>
@@ -107,19 +107,28 @@ kernel void l3d_temporal_smooth(
 
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
 
-    // 3x3 cross-bilateral spatial denoising guided by input luma (keeps edges crisp, kills patch noise)
+    // 5x5 joint-bilateral spatial denoising guided by input luma, plus local cliff &
+    // foreground-aware edge conditioning to eliminate jagged single-texel depth cliffs
     float centerLuma = float(currLuma.read(gid).r);
     float sumD = 0.0f;
     float sumW = 0.0f;
+    float softSumD = 0.0f;
+    float softSumW = 0.0f;
+    float fg3x3Max = 0.0f;
+    float bg3x3Min = 1.0f;
+    float nearLumaMax = 0.0f;
+    bool hasNearLuma = false;
     float2 invSize = 1.0f / float2(w, h);
 
-    for (int dy = -1; dy <= 1; dy++) {
-        for (int dx = -1; dx <= 1; dx++) {
+    for (int dy = -2; dy <= 2; dy++) {
+        for (int dx = -2; dx <= 2; dx++) {
             int2 nb = clamp(int2(gid) + int2(dx, dy), int2(0), int2(int(w) - 1, int(h) - 1));
             float nbLuma = float(currLuma.read(uint2(nb)).r);
             float dl = nbLuma - centerLuma;
-            float wRange = exp(-(dl * dl) * 42.0f);
-            float wSpace = (dx == 0 && dy == 0) ? 1.0f : ((dx == 0 || dy == 0) ? 0.65f : 0.4f);
+            float dist2 = float(dx * dx + dy * dy);
+
+            float wRange = exp(-(dl * dl) * 24.0f);
+            float wSpace = exp(-dist2 * 0.22f);
             float wt = wRange * wSpace;
 
             float2 nbUV = (float2(nb) + 0.5f) * invSize;
@@ -127,11 +136,39 @@ kernel void l3d_temporal_smooth(
             float rawVal = rawDepth.sample(s, rawUV).r;
             if (!isfinite(rawVal)) rawVal = p.normMin;
             float normVal = clamp((rawVal - p.normMin) * p.normInvRange, 0.0f, 1.0f);
+
             sumD += normVal * wt;
             sumW += wt;
+
+            float wSoft = exp(-dist2 * 0.35f);
+            softSumD += normVal * wSoft;
+            softSumW += wSoft;
+
+            if (abs(dx) <= 1 && abs(dy) <= 1) {
+                fg3x3Max = max(fg3x3Max, normVal);
+                bg3x3Min = min(bg3x3Min, normVal);
+                if (fabs(dl) < 0.12f) {
+                    nearLumaMax = hasNearLuma ? max(nearLumaMax, normVal) : normVal;
+                    hasNearLuma = true;
+                }
+            }
         }
     }
-    float currNorm = (sumW > 1e-5f) ? clamp(sumD / sumW, 0.0f, 1.0f) : 0.5f;
+    float bilatD = (sumW > 1e-5f) ? clamp(sumD / sumW, 0.0f, 1.0f) : 0.5f;
+    float soft5x5 = (softSumW > 1e-5f) ? clamp(softSumD / softSumW, 0.0f, 1.0f) : bilatD;
+
+    // Gentle foreground-aware edge dilation + soft-clamping over ~1.5-2 texels at steep depth cliffs
+    float localSpan = max(0.0f, fg3x3Max - bg3x3Min);
+    float cliffStrength = smoothstep(0.10f, 0.35f, localSpan);
+
+    float conditionedD = bilatD;
+    if (hasNearLuma && nearLumaMax > conditionedD) {
+        conditionedD = mix(conditionedD, nearLumaMax, 0.28f * cliffStrength);
+    }
+    float softMix = ((conditionedD >= soft5x5) ? 0.18f : 0.26f) * cliffStrength;
+    conditionedD = mix(conditionedD, soft5x5, softMix);
+    float maxStep = mix(0.45f, 0.28f, cliffStrength);
+    float currNorm = clamp(conditionedD, max(0.0f, soft5x5 - maxStep), min(1.0f, soft5x5 + maxStep));
 
     if (p.sceneCut > 0.5f) {
         outSmooth.write(half4(half(currNorm), 0.0h, 0.0h, 1.0h), gid);
@@ -186,6 +223,12 @@ inline float l3d_shaped_rel(float d, float convergence) {
     return (rel > 0.0f) ? (rel * 0.72f) : rel;
 }
 
+inline float l3d_sample_depth(texture2d<half, access::sample> depthTex, float2 uv, float fallback) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float d = float(depthTex.sample(s, uv).r);
+    return isfinite(d) ? clamp(d, 0.0f, 1.0f) : fallback;
+}
+
 kernel void l3d_dibr_sbs(
     texture2d<half, access::sample> inColor [[texture(0)]],
     texture2d<half, access::sample> depthTex [[texture(1)]],
@@ -215,39 +258,35 @@ kernel void l3d_dibr_sbs(
     float eyeDir = (isRightEye ? 1.0f : -1.0f) * p.swapSign;
     float halfDisp = p.maxDisparity * 0.5f * eyeDir;
 
-    // Occlusion-aware ray search along foreground-to-background displacement ray:
-    // 1) Scan from near (t = 1.0) to far (t = 0.0) and take max foreground depth projecting onto uv.x.
-    // 2) Reject stretched back-facing depth cliffs (disocclusion holes where sampled depth jumps upward).
-    // 3) Fill true disocclusion holes strictly from the background side using min depth along the ray.
-    constexpr int kSteps = 12;
+    // High-precision occlusion-aware ray march (24 steps + 2-step safeguarded secant/binary refinement)
+    // with continuous disocclusion blending and multi-tap background-side hole filling.
+    constexpr int kSteps = 24;
     const float dt = 1.0f / float(kSteps);
 
-    bool foundHit = false;
+    bool hasCandidate = false;
     float hitD = p.convergence;
+    float hitDisocc = 1.0f;
 
     float prevT = 1.0f;
     float prevShift = l3d_shaped_rel(prevT, p.convergence) * halfDisp;
     float prevX = clamp(uv.x + prevShift, 0.0f, 1.0f);
-    float prevD = float(depthTex.sample(s, float2(prevX, uv.y)).r);
-    if (!isfinite(prevD)) prevD = p.convergence;
-    prevD = clamp(prevD, 0.0f, 1.0f);
+    float prevD = l3d_sample_depth(depthTex, float2(prevX, uv.y), p.convergence);
     float prevDiff = prevD - prevT;
 
     float minDepth = prevD;
     float minDepthX = prevX;
 
-    if (prevDiff >= -0.02f) {
-        foundHit = true;
+    if (prevDiff >= -0.015f) {
+        hasCandidate = true;
         hitD = prevD;
+        hitDisocc = 0.0f;
     }
 
-    for (int i = 1; i <= kSteps && !foundHit; i++) {
+    for (int i = 1; i <= kSteps && !hasCandidate; i++) {
         float currT = 1.0f - float(i) * dt;
         float currShift = l3d_shaped_rel(currT, p.convergence) * halfDisp;
         float currX = clamp(uv.x + currShift, 0.0f, 1.0f);
-        float currD = float(depthTex.sample(s, float2(currX, uv.y)).r);
-        if (!isfinite(currD)) currD = prevD;
-        currD = clamp(currD, 0.0f, 1.0f);
+        float currD = l3d_sample_depth(depthTex, float2(currX, uv.y), prevD);
         float currDiff = currD - currT;
 
         if (currD < minDepth) {
@@ -259,14 +298,42 @@ kernel void l3d_dibr_sbs(
         }
 
         if (prevDiff <= 0.0f && currDiff >= 0.0f) {
-            // Reject steep upward depth jumps (disocclusion cliff) so foreground does not stretch into holes
-            float depthRise = currD - prevD;
-            if (depthRise <= 0.16f) {
-                float denom = prevDiff - currDiff;
-                float frac = (fabs(denom) > 1e-5f) ? clamp(prevDiff / denom, 0.0f, 1.0f) : 0.5f;
-                hitD = clamp(mix(prevT, currT, frac), 0.0f, 1.0f);
-                foundHit = true;
+            float stepRise = max(0.0f, currD - prevD);
+
+            // 2-step safeguarded secant/binary refinement inside [currT, prevT]
+            float loT = currT;
+            float hiT = prevT;
+            float loD = currD;
+            float hiD = prevD;
+            float loDiff = currDiff;
+            float hiDiff = prevDiff;
+            for (int r = 0; r < 2; r++) {
+                float denom = hiDiff - loDiff;
+                float secFrac = (fabs(denom) > 1e-5f) ? clamp(hiDiff / denom, 0.15f, 0.85f) : 0.5f;
+                float midT = mix(hiT, loT, secFrac);
+                float midX = clamp(uv.x + l3d_shaped_rel(midT, p.convergence) * halfDisp, 0.0f, 1.0f);
+                float midD = l3d_sample_depth(depthTex, float2(midX, uv.y), mix(hiD, loD, secFrac));
+                float midDiff = midD - midT;
+                if (midDiff >= 0.0f) {
+                    loT = midT;
+                    loD = midD;
+                    loDiff = midDiff;
+                } else {
+                    hiT = midT;
+                    hiD = midD;
+                    hiDiff = midDiff;
+                }
             }
+
+            float finalDenom = hiDiff - loDiff;
+            float finalFrac = (fabs(finalDenom) > 1e-5f) ? clamp(hiDiff / finalDenom, 0.0f, 1.0f) : 0.5f;
+            hitD = clamp(mix(hiT, loT, finalFrac), 0.0f, 1.0f);
+
+            // Continuous disocclusion weight based on coarse and refined cliff steepness
+            float refinedRise = max(0.0f, loD - hiD);
+            float cliffMetric = max(stepRise * 0.75f, refinedRise);
+            hitDisocc = smoothstep(0.06f, 0.20f, cliffMetric);
+            hasCandidate = true;
         }
 
         prevT = currT;
@@ -274,27 +341,58 @@ kernel void l3d_dibr_sbs(
         prevDiff = currDiff;
     }
 
-    float2 sampleUV;
-    if (foundHit) {
+    float disoccWeight = hasCandidate ? hitDisocc : 1.0f;
+    float hitX = uv.x;
+    if (hasCandidate) {
         float hitShift = l3d_shaped_rel(hitD, p.convergence) * halfDisp;
-        float refinedX = clamp(uv.x + hitShift, 0.0f, 1.0f);
-        float refinedD = float(depthTex.sample(s, float2(refinedX, uv.y)).r);
-        if (isfinite(refinedD) && fabs(refinedD - hitD) <= 0.12f) {
-            hitD = clamp(mix(hitD, clamp(refinedD, 0.0f, 1.0f), 0.5f), 0.0f, 1.0f);
-        }
-        float finalShift = l3d_shaped_rel(hitD, p.convergence) * halfDisp;
-        sampleUV = float2(clamp(uv.x + finalShift, 0.0f, 1.0f), uv.y);
-    } else {
-        // True disocclusion hole: fill strictly from background side using min depth
-        float bgShift = l3d_shaped_rel(minDepth, p.convergence) * halfDisp;
-        float bgX = clamp(uv.x + bgShift, 0.0f, 1.0f);
-        float bgCheckD = float(depthTex.sample(s, float2(bgX, uv.y)).r);
-        float finalX = (isfinite(bgCheckD) && bgCheckD <= minDepth + 0.10f) ? bgX : minDepthX;
-        sampleUV = float2(finalX, uv.y);
+        hitX = clamp(uv.x + hitShift, 0.0f, 1.0f);
+        float hitCheckD = l3d_sample_depth(depthTex, float2(hitX, uv.y), hitD);
+        float edgeMismatch = smoothstep(0.05f, 0.18f, fabs(hitCheckD - hitD));
+        disoccWeight = clamp(max(disoccWeight, edgeMismatch), 0.0f, 1.0f);
     }
 
-    half4 col = inColor.sample(s, sampleUV);
-    half3 rgb = l3d_apply_brightness(col.rgb, p.brightnessBoost, p.encodeSRGB);
+    half3 rawRGB;
+    if (disoccWeight < 0.005f) {
+        rawRGB = inColor.sample(s, float2(hitX, uv.y)).rgb;
+    } else {
+        // Multi-tap background-side weighted fill: step further into the background side
+        // (direction +sign(halfDisp), away from foreground cliff) and weight 3 taps by d <= minDepth + 0.05
+        float bgShift = l3d_shaped_rel(minDepth, p.convergence) * halfDisp;
+        float bgCandX = clamp(uv.x + bgShift, 0.0f, 1.0f);
+        float bgCheckD = l3d_sample_depth(depthTex, float2(bgCandX, uv.y), minDepth + 0.1f);
+        float bgBaseX = (bgCheckD <= minDepth + 0.06f) ? bgCandX : minDepthX;
+
+        float bgDir = (halfDisp >= 0.0f) ? -1.0f : 1.0f;
+        float depthTexelX = 1.0f / float(max(1u, depthTex.get_width()));
+        float bgStep = max(depthTexelX * 1.25f, fabs(halfDisp) * 0.14f);
+
+        float3 bgSum = float3(0.0f);
+        float bgW = 0.0f;
+        for (int k = 0; k < 3; k++) {
+            float offsetMul = (k == 0) ? 0.5f : ((k == 1) ? 1.5f : 2.75f);
+            float spatialW  = (k == 0) ? 1.0f : ((k == 1) ? 0.75f : 0.50f);
+            float tapX = clamp(bgBaseX + bgDir * bgStep * offsetMul, 0.0f, 1.0f);
+            float tapD = l3d_sample_depth(depthTex, float2(tapX, uv.y), minDepth + 0.1f);
+            float wDepth = 1.0f - smoothstep(0.015f, 0.055f, max(0.0f, tapD - minDepth));
+            float w = spatialW * wDepth;
+            if (w > 1e-4f) {
+                bgSum += float3(inColor.sample(s, float2(tapX, uv.y)).rgb) * w;
+                bgW += w;
+            }
+        }
+        half3 bgColor = (bgW > 1e-4f)
+            ? half3(bgSum / bgW)
+            : inColor.sample(s, float2(bgBaseX, uv.y)).rgb;
+
+        if (disoccWeight >= 0.995f) {
+            rawRGB = bgColor;
+        } else {
+            half3 hitColor = inColor.sample(s, float2(hitX, uv.y)).rgb;
+            rawRGB = mix(hitColor, bgColor, half(disoccWeight));
+        }
+    }
+
+    half3 rgb = l3d_apply_brightness(rawRGB, p.brightnessBoost, p.encodeSRGB);
     outSBS.write(half4(rgb, half(1.0)), gid);
 }
 )MSL";
@@ -1528,11 +1626,13 @@ static inline MTLSize L3DMakeThreadgroupGrid(NSUInteger width, NSUInteger height
     } else {
         // 4. GPU DIBR Stereo Synthesis (~0.15ms on A18 GPU!)
         float clampedStrength = fmaxf(0.5f, fminf(5.0f, depthStrength));
+        float rawDisparity = 0.0055f * clampedStrength * (plusMode ? 1.15f : 1.0f);
+        const float kSoftMaxDisparity = 0.030f;
         L3DDIBRParamsCPU dp;
-        dp.maxDisparity    = fminf(0.032f, 0.0055f * clampedStrength * (plusMode ? 1.15f : 1.0f));
+        dp.maxDisparity    = kSoftMaxDisparity * tanhf(rawDisparity / kSoftMaxDisparity);
         dp.convergence     = 0.70f;
         dp.swapSign        = swapEyes ? -1.0f : 1.0f;
-        dp.edgeMargin      = fminf(0.015f, dp.maxDisparity * 0.42f);
+        dp.edgeMargin      = fminf(0.015f, dp.maxDisparity * 0.45f);
         dp.brightnessBoost = clampedBoost;
         dp.encodeSRGB      = encodeSRGB;
 

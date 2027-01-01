@@ -10,7 +10,9 @@
 
 static const void *kL3DOwnLayerKey = &kL3DOwnLayerKey;
 static const void *kL3DCaptureTextureKey = &kL3DCaptureTextureKey;
+static const void *kL3DNativeSrcRingKey = &kL3DNativeSrcRingKey;
 static const void *kL3DPendingProxyKey = &kL3DPendingProxyKey;
+static const void *kL3DEncoderProxyKey = &kL3DEncoderProxyKey;
 static const void *kL3DMetalGeomCacheKey = &kL3DMetalGeomCacheKey;
 static const void *kL3DMetalOverlayKey = &kL3DMetalOverlayKey;
 static const void *kL3DMetalCropTexKey = &kL3DMetalCropTexKey;
@@ -21,8 +23,128 @@ static std::atomic<double> gMetalRenderStartTime{0.0};
 static NSHashTable<CAMetalLayer *> *gTrackedHostMetalLayers = nil;
 static NSLock *gTrackedMetalLock = nil;
 static NSLock *gCaptureRingLock = nil;
+static os_unfair_lock gActiveCaptureMapLock = OS_UNFAIR_LOCK_INIT;
+static NSMapTable<id<MTLTexture>, id> *gActiveCaptureMap = nil;
+static os_unfair_lock gHookedEncoderLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableSet<NSString *> *gHookedEncoderClasses = nil;
 static dispatch_queue_t gMetal3DRenderQueue = nil;
 static id<MTLCommandQueue> gFallbackBlitQueue = nil;
+
+typedef NS_ENUM(NSInteger, L3DVideoSrcKind) {
+    L3DVideoSrcNone = 0,
+    L3DVideoSrcNV12 = 1,
+    L3DVideoSrcYUV420P = 2,
+    L3DVideoSrcRGB = 3,
+};
+
+// Lightweight Metal compute shaders to convert native decoded video textures (NV12/P010/YUV420P/RGB)
+// captured directly from player render encoders into clean BGRA8Unorm at exact original video resolution.
+static const char *const kL3DMetalSrcConvertMSL = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+static inline float3 l3d_bt709_video_to_rgb(float y, float cb, float cr) {
+    float yf = (y - (16.0f / 255.0f)) * (255.0f / 219.0f);
+    float u = cb - 0.5f;
+    float v = cr - 0.5f;
+    float r = yf + 1.5748f * v;
+    float g = yf - 0.187324f * u - 0.468124f * v;
+    float b = yf + 1.8556f * u;
+    return clamp(float3(r, g, b), 0.0f, 1.0f);
+}
+
+static inline float3 l3d_src_linear_to_srgb(float3 c) {
+    c = clamp(c, 0.0f, 1.0f);
+    float3 lo = c * 12.92f;
+    float3 hi = 1.055f * pow(max(c, float3(1e-6f)), float3(1.0f / 2.4f)) - 0.055f;
+    return select(hi, lo, c <= 0.0031308f);
+}
+
+kernel void l3d_nv12_to_bgra(
+    texture2d<float, access::sample> yTex   [[texture(0)]],
+    texture2d<float, access::sample> uvTex  [[texture(1)]],
+    texture2d<float, access::write>  outTex [[texture(2)]],
+    uint2                            gid    [[thread_position_in_grid]])
+{
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    float y = yTex.sample(s, uv).r;
+    float2 cbcr = uvTex.sample(s, uv).rg;
+    float3 rgb = l3d_bt709_video_to_rgb(y, cbcr.x, cbcr.y);
+    outTex.write(float4(rgb, 1.0f), gid);
+}
+
+kernel void l3d_yuv420p_to_bgra(
+    texture2d<float, access::sample> yTex   [[texture(0)]],
+    texture2d<float, access::sample> uTex   [[texture(1)]],
+    texture2d<float, access::sample> vTex   [[texture(2)]],
+    texture2d<float, access::write>  outTex [[texture(3)]],
+    uint2                            gid    [[thread_position_in_grid]])
+{
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    float y = yTex.sample(s, uv).r;
+    float cb = uTex.sample(s, uv).r;
+    float cr = vTex.sample(s, uv).r;
+    float3 rgb = l3d_bt709_video_to_rgb(y, cb, cr);
+    outTex.write(float4(rgb, 1.0f), gid);
+}
+
+kernel void l3d_rgb_to_bgra(
+    texture2d<float, access::sample> inTex  [[texture(0)]],
+    texture2d<float, access::write>  outTex [[texture(1)]],
+    constant uint&                   isSRGB [[buffer(0)]],
+    uint2                            gid    [[thread_position_in_grid]])
+{
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    float4 c = inTex.sample(s, uv);
+    float3 rgb = clamp(c.rgb, 0.0f, 1.0f);
+    if (isSRGB != 0u) {
+        rgb = l3d_src_linear_to_srgb(rgb);
+    }
+    outTex.write(float4(rgb, 1.0f), gid);
+}
+)";
+
+static os_unfair_lock gSrcConvPSOLock = OS_UNFAIR_LOCK_INIT;
+static id<MTLDevice> gSrcConvDevice = nil;
+static id<MTLComputePipelineState> gSrcNV12PSO = nil;
+static id<MTLComputePipelineState> gSrcYUV420PSO = nil;
+static id<MTLComputePipelineState> gSrcRGBPSO = nil;
+
+static BOOL L3DEnsureSrcConvertPipelines(id<MTLDevice> device) {
+    if (!device) return NO;
+    os_unfair_lock_lock(&gSrcConvPSOLock);
+    if (gSrcConvDevice == device && gSrcNV12PSO && gSrcYUV420PSO && gSrcRGBPSO) {
+        os_unfair_lock_unlock(&gSrcConvPSOLock);
+        return YES;
+    }
+    NSError *err = nil;
+    NSString *src = [NSString stringWithUTF8String:kL3DMetalSrcConvertMSL];
+    id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
+    if (lib) {
+        id<MTLFunction> f1 = [lib newFunctionWithName:@"l3d_nv12_to_bgra"];
+        id<MTLFunction> f2 = [lib newFunctionWithName:@"l3d_yuv420p_to_bgra"];
+        id<MTLFunction> f3 = [lib newFunctionWithName:@"l3d_rgb_to_bgra"];
+        if (f1) gSrcNV12PSO = [device newComputePipelineStateWithFunction:f1 error:nil];
+        if (f2) gSrcYUV420PSO = [device newComputePipelineStateWithFunction:f2 error:nil];
+        if (f3) gSrcRGBPSO = [device newComputePipelineStateWithFunction:f3 error:nil];
+        gSrcConvDevice = device;
+    }
+    BOOL ok = (gSrcNV12PSO && gSrcYUV420PSO && gSrcRGBPSO);
+    os_unfair_lock_unlock(&gSrcConvPSOLock);
+    return ok;
+}
 
 static CGColorSpaceRef L3DGetDisplayP3ColorSpace(void) {
     static CGColorSpaceRef cs = NULL;
@@ -273,7 +395,8 @@ static CAMetalLayer *L3DSyncAlignedOverlayOnMain(CAMetalLayer *hostLayer,
         ov.allowsNextDrawableTimeout = YES;
         ov.magnificationFilter = kCAFilterNearest;
         ov.minificationFilter = kCAFilterNearest;
-        ov.zPosition = 9999.0;
+        // Keep zPosition=0 inside hostLayer so sibling danmaku & player UI layers stay cleanly ABOVE the 3D video!
+        ov.zPosition = 0.0;
         L3DMarkOwnMetalLayer(ov);
         objc_setAssociatedObject(hostLayer, kL3DMetalOverlayKey, ov, OBJC_ASSOCIATION_RETAIN);
     }
@@ -313,6 +436,28 @@ static id<MTLCommandQueue> L3DGetFallbackBlitQueue(id<MTLDevice> dev) {
     return gFallbackBlitQueue;
 }
 
+static id<MTLTexture> L3DGetNativeSrcTextureForLayer(CAMetalLayer *layer, id<MTLDevice> dev, NSUInteger w, NSUInteger h);
+
+static inline BOOL L3DIsSingleChannelFmt(MTLPixelFormat f) {
+    return (f == MTLPixelFormatR8Unorm || f == MTLPixelFormatR16Unorm || f == MTLPixelFormatR16Float);
+}
+
+static inline BOOL L3DIsTwoChannelFmt(MTLPixelFormat f) {
+    return (f == MTLPixelFormatRG8Unorm || f == MTLPixelFormatRG16Unorm || f == MTLPixelFormatRG16Float);
+}
+
+static inline BOOL L3DIsColorRGBFmt(MTLPixelFormat f) {
+    return (f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatRGBA8Unorm ||
+            f == MTLPixelFormatBGRA8Unorm_sRGB || f == MTLPixelFormatRGBA8Unorm_sRGB ||
+            f == MTLPixelFormatRGBA16Float || f == MTLPixelFormatBGR10A2Unorm ||
+            f == MTLPixelFormatRGB10A2Unorm);
+}
+
+static inline BOOL L3DIsHalfDim(NSUInteger sub, NSUInteger full) {
+    NSUInteger half = (full + 1) / 2;
+    return (sub + 2 >= half && sub <= half + 2);
+}
+
 void L3DMarkOwnMetalLayer(CAMetalLayer *layer) {
     if (!layer) return;
     objc_setAssociatedObject(layer, kL3DOwnLayerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -332,6 +477,12 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
 @property (nonatomic, weak, nullable) CAMetalLayer *hostLayer;
 @property (nonatomic, strong, nullable) CAMetalLayer *alignedOverlay;
 @property (nonatomic, strong) id<MTLTexture> captureTexture;
+@property (nonatomic, strong, nullable) id<MTLTexture> nativeVideoTexture;
+@property (nonatomic, strong, nullable) id<MTLTexture> rawSrcYOrRGB;
+@property (nonatomic, strong, nullable) id<MTLTexture> rawSrcUOrUV;
+@property (nonatomic, strong, nullable) id<MTLTexture> rawSrcV;
+@property (nonatomic, assign) L3DVideoSrcKind rawSrcKind;
+@property (nonatomic, assign) BOOL rawSrcLocked;
 @property (nonatomic, assign) L3DMetalGeomSnapshot capturedGeom;
 @property (nonatomic, assign) BOOL useAlignedOverlay;
 @property (nonatomic, assign) BOOL capturedIsLandscape;
@@ -342,8 +493,16 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
                                 geom:(const L3DMetalGeomSnapshot &)geom
                    useAlignedOverlay:(BOOL)useAlignedOverlay
                          isLandscape:(BOOL)isLandscape;
+- (void)recordFragmentSourceTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)index;
+- (void)encodeNativeSourceExtractionIntoCommandBuffer:(id<MTLCommandBuffer>)cmdBuf;
 - (void)blitFallbackAndPresent;
 - (void)renderAndPresentOnBackgroundQueue;
+@end
+
+@interface L3DWeakProxyBox : NSObject
+@property (nonatomic, weak, nullable) L3DProxyDrawable *proxy;
+@end
+@implementation L3DWeakProxyBox
 @end
 
 @implementation L3DProxyDrawable
@@ -431,9 +590,9 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
     [cb commit];
 }
 
-- (nullable id<MTLTexture>)croppedVisibleCaptureTextureForGeom:(const L3DMetalGeomSnapshot &)geom
-                                                        device:(id<MTLDevice>)device {
-    id<MTLTexture> src = self.captureTexture;
+- (nullable id<MTLTexture>)croppedVisibleTexture:(id<MTLTexture>)src
+                                         forGeom:(const L3DMetalGeomSnapshot &)geom
+                                          device:(id<MTLDevice>)device {
     if (!src || !device || !geom.isValid ||
         geom.rectInWin.size.width < 1.0 || geom.rectInWin.size.height < 1.0) {
         return src;
@@ -545,8 +704,10 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
                     if (ovDrawable && ovDrawable.texture &&
                         fabs((double)ovDrawable.texture.width - targetSz.width) < 1.0 &&
                         fabs((double)ovDrawable.texture.height - targetSz.height) < 1.0) {
-                        id<MTLTexture> croppedInput = [self croppedVisibleCaptureTextureForGeom:self.capturedGeom
-                                                                                         device:ovDrawable.texture.device];
+                        id<MTLTexture> baseInput = self.nativeVideoTexture ?: self.captureTexture;
+                        id<MTLTexture> croppedInput = [self croppedVisibleTexture:baseInput
+                                                                          forGeom:self.capturedGeom
+                                                                           device:ovDrawable.texture.device];
                         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
                         rpd.colorAttachments[0].texture = ovDrawable.texture;
                         rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -560,10 +721,12 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
                                                    isLandscape:self.capturedIsLandscape
                                                 overrideSource:[L3DEngine shared].sourceFormat
                                                   forCalibMode:NO
-                                                       backend:@"Metal"];
+                                                       backend:self.nativeVideoTexture ? @"MetalSrc" : @"Metal"];
                     }
                 } else {
-                    // Direct 1:1 physical pixel fast path (e.g. Bilibili 1170x658 / 2532x1170)
+                    // Direct 1:1 physical pixel fast path (e.g. Bilibili 1170x658 / 2532x1170).
+                    // Prefer native decoded video source texture (zero black bars, zero danmaku clipping)!
+                    id<MTLTexture> baseInput = self.nativeVideoTexture ?: self.captureTexture;
                     CGRect rectPx = self.capturedGeom.isValid
                                         ? self.capturedGeom.snappedRectPx
                                         : CGRectMake(0, 0, (CGFloat)realDstTex.width, (CGFloat)realDstTex.height);
@@ -573,14 +736,14 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
                     rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
                     rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
 
-                    ok = [[L3DEngine shared] renderTexture:self.captureTexture
+                    ok = [[L3DEngine shared] renderTexture:baseInput
                                                 toDrawable:self.realDrawable
                                       renderPassDescriptor:rpd
                                                 viewRectPx:rectPx
                                                isLandscape:self.capturedIsLandscape
                                             overrideSource:[L3DEngine shared].sourceFormat
                                               forCalibMode:NO
-                                                   backend:@"Metal"];
+                                                   backend:self.nativeVideoTexture ? @"MetalSrc" : @"Metal"];
                 }
             }
             if (!ok) {
@@ -590,6 +753,142 @@ BOOL L3DIsOwnMetalLayer(CAMetalLayer *layer) {
             gMetalRenderInFlight.store(false, std::memory_order_release);
         }
     });
+}
+
+- (void)recordFragmentSourceTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)index {
+    if (self.rawSrcLocked || !tex || index >= 3) return;
+    if (tex == self.captureTexture || tex.textureType != MTLTextureType2D) return;
+    NSUInteger w = tex.width;
+    NSUInteger h = tex.height;
+    if (w < 160 || h < 90) return;
+    MTLPixelFormat pf = tex.pixelFormat;
+
+    if (L3DIsSingleChannelFmt(pf)) {
+        if (!self.rawSrcYOrRGB || self.rawSrcKind == L3DVideoSrcRGB || w > self.rawSrcYOrRGB.width) {
+            // Full-res luma Y plane
+            if (self.rawSrcYOrRGB && L3DIsSingleChannelFmt(self.rawSrcYOrRGB.pixelFormat) &&
+                L3DIsHalfDim(self.rawSrcYOrRGB.width, w) && L3DIsHalfDim(self.rawSrcYOrRGB.height, h)) {
+                self.rawSrcUOrUV = self.rawSrcYOrRGB;
+            }
+            self.rawSrcYOrRGB = tex;
+            if (self.rawSrcUOrUV && L3DIsTwoChannelFmt(self.rawSrcUOrUV.pixelFormat) &&
+                L3DIsHalfDim(self.rawSrcUOrUV.width, w) && L3DIsHalfDim(self.rawSrcUOrUV.height, h)) {
+                self.rawSrcKind = L3DVideoSrcNV12;
+                self.rawSrcLocked = YES;
+            } else if (self.rawSrcUOrUV && self.rawSrcV) {
+                self.rawSrcKind = L3DVideoSrcYUV420P;
+                self.rawSrcLocked = YES;
+            }
+        } else if (self.rawSrcYOrRGB && L3DIsSingleChannelFmt(self.rawSrcYOrRGB.pixelFormat) &&
+                   L3DIsHalfDim(w, self.rawSrcYOrRGB.width) && L3DIsHalfDim(h, self.rawSrcYOrRGB.height)) {
+            // Half-res U or V plane (YUV420P)
+            if (!self.rawSrcUOrUV || !L3DIsSingleChannelFmt(self.rawSrcUOrUV.pixelFormat)) {
+                self.rawSrcUOrUV = tex;
+            } else if (self.rawSrcUOrUV != tex && !self.rawSrcV) {
+                self.rawSrcV = tex;
+                self.rawSrcKind = L3DVideoSrcYUV420P;
+                self.rawSrcLocked = YES;
+            }
+        }
+        return;
+    }
+
+    if (L3DIsTwoChannelFmt(pf)) {
+        // Half-res interleaved CbCr UV plane (NV12 / P010)
+        self.rawSrcUOrUV = tex;
+        if (self.rawSrcYOrRGB && L3DIsSingleChannelFmt(self.rawSrcYOrRGB.pixelFormat) &&
+            L3DIsHalfDim(w, self.rawSrcYOrRGB.width) && L3DIsHalfDim(h, self.rawSrcYOrRGB.height)) {
+            self.rawSrcKind = L3DVideoSrcNV12;
+            self.rawSrcLocked = YES;
+        }
+        return;
+    }
+
+    if (L3DIsColorRGBFmt(pf) && self.rawSrcKind == L3DVideoSrcNone && index == 0 && w >= 240 && h >= 135) {
+        // Native RGB/BGRA video source texture (ignore if already captured YUV)
+        if (!self.rawSrcYOrRGB || (w * h > self.rawSrcYOrRGB.width * self.rawSrcYOrRGB.height)) {
+            self.rawSrcYOrRGB = tex;
+            self.rawSrcKind = L3DVideoSrcRGB;
+        }
+    }
+}
+
+- (void)encodeNativeSourceExtractionIntoCommandBuffer:(id<MTLCommandBuffer>)cmdBuf {
+    if (!cmdBuf || self.rawSrcKind == L3DVideoSrcNone || !self.rawSrcYOrRGB) return;
+    id<MTLTexture> yOrRGB = self.rawSrcYOrRGB;
+    NSUInteger srcW = yOrRGB.width;
+    NSUInteger srcH = yOrRGB.height;
+    if (srcW < 160 || srcH < 90 || !cmdBuf.device) return;
+
+    // Safety: if video texture is coded 90-deg rotated relative to captureTexture, keep captureTexture
+    // so we never display a sideways video when the player rotates in its vertex shader.
+    NSUInteger capW = self.captureTexture.width;
+    NSUInteger capH = self.captureTexture.height;
+    double srcRatio = (double)MAX(srcW, srcH) / (double)MAX((NSUInteger)1, MIN(srcW, srcH));
+    double capRatio = (double)MAX(capW, capH) / (double)MAX((NSUInteger)1, MIN(capW, capH));
+    if (srcRatio > 1.15 && capRatio > 1.15 && ((srcW > srcH) != (capW > capH))) {
+        return;
+    }
+
+    // For RGB source that already has identical dimensions to captureTexture, no extra copy needed
+    if (self.rawSrcKind == L3DVideoSrcRGB && srcW == capW && srcH == capH) {
+        return;
+    }
+
+    if (!L3DEnsureSrcConvertPipelines(cmdBuf.device)) return;
+    CAMetalLayer *host = self.hostLayer;
+    id<MTLTexture> dstTex = L3DGetNativeSrcTextureForLayer(host, cmdBuf.device, srcW, srcH);
+    if (!dstTex) return;
+
+    id<MTLComputePipelineState> pso = nil;
+    if (self.rawSrcKind == L3DVideoSrcNV12 && self.rawSrcUOrUV) {
+        pso = gSrcNV12PSO;
+    } else if (self.rawSrcKind == L3DVideoSrcYUV420P && self.rawSrcUOrUV && self.rawSrcV) {
+        pso = gSrcYUV420PSO;
+    } else if (self.rawSrcKind == L3DVideoSrcRGB) {
+        pso = gSrcRGBPSO;
+    }
+    if (!pso) return;
+
+    id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
+    if (!enc) return;
+    [enc setComputePipelineState:pso];
+    if (self.rawSrcKind == L3DVideoSrcNV12) {
+        [enc setTexture:yOrRGB atIndex:0];
+        [enc setTexture:self.rawSrcUOrUV atIndex:1];
+        [enc setTexture:dstTex atIndex:2];
+    } else if (self.rawSrcKind == L3DVideoSrcYUV420P) {
+        [enc setTexture:yOrRGB atIndex:0];
+        [enc setTexture:self.rawSrcUOrUV atIndex:1];
+        [enc setTexture:self.rawSrcV atIndex:2];
+        [enc setTexture:dstTex atIndex:3];
+    } else {
+        uint32_t isSRGB = (yOrRGB.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
+                           yOrRGB.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB) ? 1u : 0u;
+        [enc setTexture:yOrRGB atIndex:0];
+        [enc setTexture:dstTex atIndex:1];
+        [enc setBytes:&isSRGB length:sizeof(isSRGB) atIndex:0];
+    }
+    NSUInteger tw = MIN((NSUInteger)16, MAX((NSUInteger)1, pso.threadExecutionWidth));
+    NSUInteger th = MAX((NSUInteger)1, MIN((NSUInteger)16, pso.maxTotalThreadsPerThreadgroup / tw));
+    MTLSize tg = MTLSizeMake(tw, th, 1);
+    MTLSize grid = MTLSizeMake((srcW + tw - 1) / tw, (srcH + th - 1) / th, 1);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    [enc endEncoding];
+
+    self.nativeVideoTexture = dstTex;
+
+    static NSInteger sLastLogKind = -1;
+    static NSUInteger sLastLogW = 0, sLastLogH = 0, sLastCapW = 0, sLastCapH = 0;
+    if (sLastLogKind != self.rawSrcKind || sLastLogW != srcW || sLastLogH != srcH ||
+        sLastCapW != capW || sLastCapH != capH) {
+        sLastLogKind = self.rawSrcKind;
+        sLastLogW = srcW; sLastLogH = srcH;
+        sLastCapW = capW; sLastCapH = capH;
+        L3DDiagLog(@"MetalHook captured native video source: kind=%ld src=%lux%lu fmt=%lu cap=%lux%lu",
+                   (long)self.rawSrcKind, (unsigned long)srcW, (unsigned long)srcH,
+                   (unsigned long)yOrRGB.pixelFormat, (unsigned long)capW, (unsigned long)capH);
+    }
 }
 
 - (void)present {
@@ -678,6 +977,109 @@ static id<MTLTexture> L3DGetCaptureTextureForLayer(CAMetalLayer *layer, id<MTLTe
     }
     if (gCaptureRingLock) [gCaptureRingLock unlock];
     return tex;
+}
+
+static id<MTLTexture> L3DGetNativeSrcTextureForLayer(CAMetalLayer *layer, id<MTLDevice> dev, NSUInteger w, NSUInteger h) {
+    if (!layer || !dev || w < 16 || h < 16) return nil;
+    if (gCaptureRingLock) [gCaptureRingLock lock];
+    L3DCaptureRing *ring = objc_getAssociatedObject(layer, kL3DNativeSrcRingKey);
+    if (!ring ||
+        ring.width != w ||
+        ring.height != h ||
+        ring.pixelFormat != MTLPixelFormatBGRA8Unorm ||
+        ring.device != dev ||
+        ring.textures.count < 3) {
+        ring = [[L3DCaptureRing alloc] init];
+        ring.textures = [NSMutableArray arrayWithCapacity:3];
+        ring.width = w;
+        ring.height = h;
+        ring.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        ring.device = dev;
+        ring.nextIndex = 0;
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                        width:w
+                                                                                       height:h
+                                                                                    mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        desc.storageMode = MTLStorageModePrivate;
+        for (int i = 0; i < 3; i++) {
+            id<MTLTexture> t = [dev newTextureWithDescriptor:desc];
+            if (t) [ring.textures addObject:t];
+        }
+        objc_setAssociatedObject(layer, kL3DNativeSrcRingKey, ring, OBJC_ASSOCIATION_RETAIN);
+    }
+    id<MTLTexture> tex = nil;
+    if (ring.textures.count > 0) {
+        tex = ring.textures[ring.nextIndex % ring.textures.count];
+        ring.nextIndex = (ring.nextIndex + 1) % ring.textures.count;
+    }
+    if (gCaptureRingLock) [gCaptureRingLock unlock];
+    return tex;
+}
+
+static void L3DHookRenderEncoderClass(Class encCls) {
+    if (!encCls) return;
+    NSString *clsName = NSStringFromClass(encCls);
+    os_unfair_lock_lock(&gHookedEncoderLock);
+    if (!gHookedEncoderClasses) gHookedEncoderClasses = [NSMutableSet set];
+    if ([gHookedEncoderClasses containsObject:clsName]) {
+        os_unfair_lock_unlock(&gHookedEncoderLock);
+        return;
+    }
+    [gHookedEncoderClasses addObject:clsName];
+    os_unfair_lock_unlock(&gHookedEncoderLock);
+
+    // Hook setFragmentTexture:atIndex:
+    {
+        SEL sel = @selector(setFragmentTexture:atIndex:);
+        Method m = class_getInstanceMethod(encCls, sel);
+        if (m) {
+            __block IMP orig = method_getImplementation(m);
+            id block = ^(id self, id<MTLTexture> tex, NSUInteger idx) {
+                if (tex && idx < 3) {
+                    L3DWeakProxyBox *box = objc_getAssociatedObject(self, kL3DEncoderProxyKey);
+                    L3DProxyDrawable *proxy = box.proxy;
+                    if (proxy) {
+                        [proxy recordFragmentSourceTexture:tex atIndex:idx];
+                    }
+                }
+                if (orig) ((void (*)(id, SEL, id<MTLTexture>, NSUInteger))orig)(self, sel, tex, idx);
+            };
+            IMP tramp = imp_implementationWithBlock(block);
+            if (!class_addMethod(encCls, sel, tramp, method_getTypeEncoding(m))) {
+                orig = method_setImplementation(m, tramp);
+            }
+        }
+    }
+
+    // Hook setFragmentTextures:withRange:
+    {
+        SEL sel = @selector(setFragmentTextures:withRange:);
+        Method m = class_getInstanceMethod(encCls, sel);
+        if (m) {
+            __block IMP orig = method_getImplementation(m);
+            id block = ^(id self, const id<MTLTexture> *textures, NSRange range) {
+                if (textures && range.length > 0 && range.location < 3) {
+                    L3DWeakProxyBox *box = objc_getAssociatedObject(self, kL3DEncoderProxyKey);
+                    L3DProxyDrawable *proxy = box.proxy;
+                    if (proxy) {
+                        NSUInteger end = MIN((NSUInteger)3, range.location + range.length);
+                        for (NSUInteger i = range.location; i < end; i++) {
+                            id<MTLTexture> tex = textures[i - range.location];
+                            if (tex) [proxy recordFragmentSourceTexture:tex atIndex:i];
+                        }
+                    }
+                }
+                if (orig) ((void (*)(id, SEL, const id<MTLTexture> *, NSRange))orig)(self, sel, textures, range);
+            };
+            IMP tramp = imp_implementationWithBlock(block);
+            if (!class_addMethod(encCls, sel, tramp, method_getTypeEncoding(m))) {
+                orig = method_setImplementation(m, tramp);
+            }
+        }
+    }
+
+    L3DDiagLog(@"MetalHook hooked renderEncoder class %@", clsName);
 }
 
 // MARK: - Swizzled CAMetalLayer & MTLCommandBuffer Methods
@@ -792,13 +1194,18 @@ static id<CAMetalDrawable> swizzled_nextDrawable(CAMetalLayer *self, SEL _cmd) {
     }
     BOOL isLandscape = L3DCurrentScreenIsLandscape(realTex.width, realTex.height);
 
-    return [[L3DProxyDrawable alloc] initWithRealDrawable:real
-                                                hostLayer:self
-                                           alignedOverlay:alignedOverlay
-                                           captureTexture:capTex
-                                                     geom:geom
-                                        useAlignedOverlay:useAlignedOverlay
-                                              isLandscape:isLandscape];
+    L3DProxyDrawable *proxy = [[L3DProxyDrawable alloc] initWithRealDrawable:real
+                                                                   hostLayer:self
+                                                              alignedOverlay:alignedOverlay
+                                                              captureTexture:capTex
+                                                                        geom:geom
+                                                           useAlignedOverlay:useAlignedOverlay
+                                                                 isLandscape:isLandscape];
+    os_unfair_lock_lock(&gActiveCaptureMapLock);
+    if (!gActiveCaptureMap) gActiveCaptureMap = [NSMapTable weakToWeakObjectsMapTable];
+    [gActiveCaptureMap setObject:proxy forKey:capTex];
+    os_unfair_lock_unlock(&gActiveCaptureMapLock);
+    return proxy;
 }
 
 // Per-class trampoline hooks via imp_implementationWithBlock:
@@ -870,7 +1277,39 @@ static void L3DHookCommandBufferClass(Class cbCls, NSMutableSet<NSString *> *hoo
         }
     }
 
-    // 4. commit
+    // 4. renderCommandEncoderWithDescriptor: (intercepts native decoded video source textures!)
+    {
+        SEL sel = @selector(renderCommandEncoderWithDescriptor:);
+        Method m = class_getInstanceMethod(cbCls, sel);
+        if (m) {
+            __block IMP orig = method_getImplementation(m);
+            id block = ^id<MTLRenderCommandEncoder>(id<MTLCommandBuffer> self, MTLRenderPassDescriptor *desc) {
+                id<MTLRenderCommandEncoder> enc = orig ? ((id<MTLRenderCommandEncoder>(*)(id, SEL, MTLRenderPassDescriptor *))orig)(self, sel, desc) : nil;
+                if (enc && desc && [L3DEngine shared].isActive) {
+                    id<MTLTexture> colorTex = desc.colorAttachments[0].texture;
+                    if (colorTex) {
+                        L3DProxyDrawable *proxy = nil;
+                        os_unfair_lock_lock(&gActiveCaptureMapLock);
+                        proxy = gActiveCaptureMap ? [gActiveCaptureMap objectForKey:colorTex] : nil;
+                        os_unfair_lock_unlock(&gActiveCaptureMapLock);
+                        if (proxy) {
+                            L3DHookRenderEncoderClass(object_getClass(enc));
+                            L3DWeakProxyBox *box = [[L3DWeakProxyBox alloc] init];
+                            box.proxy = proxy;
+                            objc_setAssociatedObject(enc, kL3DEncoderProxyKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        }
+                    }
+                }
+                return enc;
+            };
+            IMP tramp = imp_implementationWithBlock(block);
+            if (!class_addMethod(cbCls, sel, tramp, method_getTypeEncoding(m))) {
+                orig = method_setImplementation(m, tramp);
+            }
+        }
+    }
+
+    // 5. commit
     {
         SEL sel = @selector(commit);
         Method m = class_getInstanceMethod(cbCls, sel);
@@ -880,6 +1319,9 @@ static void L3DHookCommandBufferClass(Class cbCls, NSMutableSet<NSString *> *hoo
                 L3DProxyDrawable *proxy = objc_getAssociatedObject(self, kL3DPendingProxyKey);
                 if (proxy) {
                     objc_setAssociatedObject(self, kL3DPendingProxyKey, nil, OBJC_ASSOCIATION_ASSIGN);
+                    // Extract native decoded video source on this same command buffer BEFORE commit
+                    // so source YUV/RGB textures are 100% live and synchronized without any CPU stall!
+                    [proxy encodeNativeSourceExtractionIntoCommandBuffer:self];
                     [self addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completedCB) {
                         [proxy renderAndPresentOnBackgroundQueue];
                     }];

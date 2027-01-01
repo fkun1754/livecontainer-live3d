@@ -119,35 +119,6 @@ kernel void l3d_boost_brightness(
     }
     outTex.write(float4(c, raw.a), gid);
 }
-
-// Fast 2px-precision active-video bounding box scan for SBS/TB black pillarbox/letterbox removal.
-// Dispatched as (max(w,h)/2, 24): y in [0..11] scans 12 interior rows; y in [12..23] scans 12 interior cols.
-kernel void l3d_detect_content_bounds(
-    texture2d<float, access::read> inTex  [[texture(0)]],
-    device atomic_uint*            bounds [[buffer(0)]],
-    uint2                          gid    [[thread_position_in_grid]])
-{
-    uint w = inTex.get_width();
-    uint h = inTex.get_height();
-    uint x = 0;
-    uint y = 0;
-    if (gid.y < 12u) {
-        x = gid.x * 2u;
-        y = ((gid.y + 1u) * h) / 13u;
-    } else {
-        x = ((gid.y - 11u) * w) / 13u;
-        y = gid.x * 2u;
-    }
-    if (x >= w || y >= h) return;
-    float4 px = inTex.read(uint2(x, y));
-    float lum = max(px.r, max(px.g, px.b));
-    if (lum > 0.035f) {
-        atomic_fetch_min_explicit(&bounds[0], x, memory_order_relaxed);
-        atomic_fetch_max_explicit(&bounds[1], x, memory_order_relaxed);
-        atomic_fetch_min_explicit(&bounds[2], y, memory_order_relaxed);
-        atomic_fetch_max_explicit(&bounds[3], y, memory_order_relaxed);
-    }
-}
 )";
 
 // Forward declaration for kernel-level video-only keep-awake player (works in LiveContainer even when front camera blocks Attention Awareness!)
@@ -485,9 +456,6 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 @property (nonatomic, strong, nullable) id<MTLTexture> swapTexture;
 @property (nonatomic, strong, nullable) id<MTLComputePipelineState> boostPipeline;
 @property (nonatomic, strong, nullable) id<MTLTexture> boostTexture;
-@property (nonatomic, strong, nullable) id<MTLComputePipelineState> cropBoundsPipeline;
-@property (nonatomic, strong, nullable) id<MTLBuffer> cropBoundsBuffer;
-@property (nonatomic, strong, nullable) id<MTLTexture> cropTexture;
 @property (nonatomic, strong) NSLock *renderLock;
 @property (nonatomic, strong) dispatch_queue_t eyeTrackQueue;
 @property (nonatomic, assign) BOOL isS3DReady;
@@ -532,15 +500,6 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     CGFloat _savedScreenBrightness;
     BOOL _loggedMissingCameraUsageDesc;
     BOOL _loggedDepthWarmupSkip;
-    NSUInteger _cropLastSrcW;
-    NSUInteger _cropLastSrcH;
-    NSUInteger _cropPadX;
-    NSUInteger _cropPadY;
-    int _cropShrinkStreakX;
-    int _cropShrinkStreakY;
-    CFTimeInterval _cropLastValidTime;
-    NSUInteger _cropLastLoggedW;
-    NSUInteger _cropLastLoggedH;
 }
 
 + (instancetype)shared {
@@ -850,6 +809,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 - (void)reloadSharedPreferences {
     NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:[self prefsFilePath]];
     if (!dict) return;
+    NSInteger prefsVersion = [dict[@"prefsVersion"] integerValue];
     if (dict[@"sourceFormat"]) _sourceFormat = (L3DSourceFormat)[dict[@"sourceFormat"] integerValue];
     if (dict[@"scaleMode"]) _scaleMode = (L3DScaleMode)[dict[@"scaleMode"] integerValue];
     if (dict[@"swapEyes"]) _swapEyes = [dict[@"swapEyes"] boolValue];
@@ -857,7 +817,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     if (dict[@"eyeTrackingEnabled"]) _eyeTrackingEnabled = [dict[@"eyeTrackingEnabled"] boolValue];
     if (dict[@"showEyeDistance"]) _showEyeDistance = [dict[@"showEyeDistance"] boolValue];
     if (dict[@"showEyeDistanceAlert"]) _showEyeDistanceAlert = [dict[@"showEyeDistanceAlert"] boolValue];
-    if (dict[@"plusModeEnabled"] != nil) _plusModeEnabled = [dict[@"plusModeEnabled"] boolValue];
+    if (prefsVersion < 2) {
+        // One-time migration: ensure Depth PLUS defaults to OFF when upgrading from legacy prefs
+        _plusModeEnabled = NO;
+    } else if (dict[@"plusModeEnabled"] != nil) {
+        _plusModeEnabled = [dict[@"plusModeEnabled"] boolValue];
+    }
     if (dict[@"aiDepthStrength"]) {
         float s = MAX(0.5f, MIN(5.0f, [dict[@"aiDepthStrength"] floatValue]));
         _aiDepthStrength = s;
@@ -871,10 +836,14 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     if (dict[@"autoBrightnessEnabled"] != nil) {
         _autoBrightnessEnabled = [dict[@"autoBrightnessEnabled"] boolValue];
     }
+    if (prefsVersion < 2) {
+        [self saveSharedPreferences];
+    }
 }
 
 - (void)saveSharedPreferences {
     NSDictionary *dict = @{
+        @"prefsVersion": @(2),
         @"sourceFormat": @(self.sourceFormat),
         @"scaleMode": @(self.scaleMode),
         @"swapEyes": @(self.swapEyes),
@@ -1112,187 +1081,6 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     return self.swapTexture;
 }
 
-// Auto-detect and crop symmetric black pillarbox/letterbox bars for SBS/TB inputs rendered inside
-// screen-sized framebuffers (e.g. 16:9 SBS video inside 2532x1170 Metal framebuffer has 226px black
-// bars on left/right, which shifts Left/Right eyes apart by 226px if S3dapi splits at u=0.5!).
-- (id<MTLTexture>)cropBlackBarsIfNeeded:(id<MTLTexture>)srcTex
-                                 device:(id<MTLDevice>)device
-                              sourceFmt:(L3DSourceFormat)sourceFmt {
-    if (!srcTex || !device) return srcTex;
-    if (sourceFmt != L3DSourceFormatLR && sourceFmt != L3DSourceFormatTB) return srcTex;
-    if (!(srcTex.usage & MTLTextureUsageShaderRead)) return srcTex;
-
-    NSUInteger w = srcTex.width;
-    NSUInteger h = srcTex.height;
-    if (w < 64 || h < 64) return srcTex;
-
-    if (!self.swapBlitQueue || self.swapBlitQueue.device != device) {
-        self.swapBlitQueue = [device newCommandQueue];
-    }
-    if (!self.swapBlitQueue) return srcTex;
-
-    if (!self.cropBoundsPipeline || self.cropBoundsPipeline.device != device) {
-        NSError *err = nil;
-        NSString *srcStr = [NSString stringWithUTF8String:kL3DBrightnessBoostMSL];
-        id<MTLLibrary> lib = [device newLibraryWithSource:srcStr options:nil error:&err];
-        if (!lib) return srcTex;
-        id<MTLFunction> fn = [lib newFunctionWithName:@"l3d_detect_content_bounds"];
-        if (!fn) return srcTex;
-        self.cropBoundsPipeline = [device newComputePipelineStateWithFunction:fn error:&err];
-        if (!self.cropBoundsPipeline) return srcTex;
-    }
-
-    if (!self.cropBoundsBuffer || self.cropBoundsBuffer.device != device) {
-        self.cropBoundsBuffer = [device newBufferWithLength:sizeof(uint32_t) * 4 options:MTLResourceStorageModeShared];
-    }
-    if (!self.cropBoundsBuffer) return srcTex;
-
-    uint32_t *boundsPtr = (uint32_t *)self.cropBoundsBuffer.contents;
-    boundsPtr[0] = (uint32_t)w; // minX
-    boundsPtr[1] = 0u;          // maxX
-    boundsPtr[2] = (uint32_t)h; // minY
-    boundsPtr[3] = 0u;          // maxY
-
-    id<MTLCommandBuffer> scanCB = [self.swapBlitQueue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [scanCB computeCommandEncoder];
-    if (!scanCB || !enc) return srcTex;
-    [enc setComputePipelineState:self.cropBoundsPipeline];
-    [enc setTexture:srcTex atIndex:0];
-    [enc setBuffer:self.cropBoundsBuffer offset:0 atIndex:0];
-    NSUInteger maxDimHalf = (MAX(w, h) + 1) / 2;
-    NSUInteger tw = MIN((NSUInteger)32, MAX((NSUInteger)1, self.cropBoundsPipeline.threadExecutionWidth));
-    NSUInteger th = 4;
-    MTLSize tg = MTLSizeMake(tw, th, 1);
-    MTLSize grid = MTLSizeMake((maxDimHalf + tw - 1) / tw, (24 + th - 1) / th, 1);
-    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-    [enc endEncoding];
-    [scanCB commit];
-    [scanCB waitUntilCompleted];
-
-    uint32_t rawMinX = boundsPtr[0];
-    uint32_t rawMaxX = boundsPtr[1];
-    uint32_t rawMinY = boundsPtr[2];
-    uint32_t rawMaxY = boundsPtr[3];
-
-    CFTimeInterval now = CACurrentMediaTime();
-    if (_cropLastSrcW != w || _cropLastSrcH != h) {
-        _cropLastSrcW = w;
-        _cropLastSrcH = h;
-        _cropPadX = 0;
-        _cropPadY = 0;
-        _cropShrinkStreakX = 0;
-        _cropShrinkStreakY = 0;
-        _cropLastValidTime = 0.0;
-    }
-
-    BOOL hasContent = (rawMaxX > rawMinX + 32 && rawMaxY > rawMinY + 32);
-    if (hasContent) {
-        NSUInteger leftBar   = (NSUInteger)rawMinX;
-        NSUInteger rightBar  = (rawMaxX + 1 < w) ? (w - 1 - rawMaxX) : 0;
-        NSUInteger topBar    = (NSUInteger)rawMinY;
-        NSUInteger bottomBar = (rawMaxY + 1 < h) ? (h - 1 - rawMaxY) : 0;
-
-        NSUInteger detPadX = 0;
-        if (leftBar >= 12 && rightBar >= 12 &&
-            labs((long)leftBar - (long)rightBar) <= 40) {
-            NSUInteger p = MIN(leftBar, rightBar) & ~(NSUInteger)1;
-            if (w > 2 * p && (w - 2 * p) * 100 >= w * 35) {
-                detPadX = p;
-            }
-        }
-        NSUInteger detPadY = 0;
-        if (topBar >= 12 && bottomBar >= 12 &&
-            labs((long)topBar - (long)bottomBar) <= 40) {
-            NSUInteger p = MIN(topBar, bottomBar) & ~(NSUInteger)1;
-            if (h > 2 * p && (h - 2 * p) * 100 >= h * 35) {
-                detPadY = p;
-            }
-        }
-
-        // Hysteresis: expand active content immediately (smaller pad), shrink only after 10 stable frames
-        if (detPadX <= _cropPadX + 4) {
-            _cropPadX = detPadX;
-            _cropShrinkStreakX = 0;
-        } else {
-            _cropShrinkStreakX++;
-            if (_cropShrinkStreakX >= 10) {
-                _cropPadX = detPadX;
-                _cropShrinkStreakX = 0;
-            }
-        }
-        if (detPadY <= _cropPadY + 4) {
-            _cropPadY = detPadY;
-            _cropShrinkStreakY = 0;
-        } else {
-            _cropShrinkStreakY++;
-            if (_cropShrinkStreakY >= 10) {
-                _cropPadY = detPadY;
-                _cropShrinkStreakY = 0;
-            }
-        }
-        _cropLastValidTime = now;
-    } else if (now - _cropLastValidTime > 3.0) {
-        _cropPadX = 0;
-        _cropPadY = 0;
-    }
-
-    if (_cropPadX == 0 && _cropPadY == 0) {
-        return srcTex;
-    }
-
-    NSUInteger cropX = _cropPadX;
-    NSUInteger cropY = _cropPadY;
-    NSUInteger cropW = w - 2 * cropX;
-    NSUInteger cropH = h - 2 * cropY;
-    if (cropW < 32 || cropH < 32) return srcTex;
-
-    if (!self.cropTexture ||
-        self.cropTexture.width != cropW ||
-        self.cropTexture.height != cropH ||
-        self.cropTexture.pixelFormat != srcTex.pixelFormat ||
-        self.cropTexture.device != device) {
-        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:srcTex.pixelFormat
-                                                                                        width:cropW
-                                                                                       height:cropH
-                                                                                    mipmapped:NO];
-        MTLTextureUsage u = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-        if (srcTex.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
-            srcTex.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB) {
-            u |= MTLTextureUsagePixelFormatView;
-        }
-        desc.usage = u;
-        desc.storageMode = MTLStorageModePrivate;
-        self.cropTexture = [device newTextureWithDescriptor:desc];
-    }
-    if (!self.cropTexture) return srcTex;
-
-    id<MTLCommandBuffer> blitCB = [self.swapBlitQueue commandBuffer];
-    id<MTLBlitCommandEncoder> blit = [blitCB blitCommandEncoder];
-    if (!blitCB || !blit) return srcTex;
-    [blit copyFromTexture:srcTex
-              sourceSlice:0
-              sourceLevel:0
-             sourceOrigin:MTLOriginMake(cropX, cropY, 0)
-               sourceSize:MTLSizeMake(cropW, cropH, 1)
-                toTexture:self.cropTexture
-         destinationSlice:0
-         destinationLevel:0
-        destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [blit endEncoding];
-    [blitCB commit];
-    [blitCB waitUntilCompleted];
-
-    if (_cropLastLoggedW != cropW || _cropLastLoggedH != cropH) {
-        _cropLastLoggedW = cropW;
-        _cropLastLoggedH = cropH;
-        L3DDiagLog(@"SBS/TB auto-crop black bars: %lux%lu -> (%lu,%lu %lux%lu) aspect=%.2f",
-                   (unsigned long)w, (unsigned long)h,
-                   (unsigned long)cropX, (unsigned long)cropY,
-                   (unsigned long)cropW, (unsigned long)cropH,
-                   (double)cropW / (double)cropH);
-    }
-    return self.cropTexture;
-}
 
 // Pre-3D GPU brightness soft-shoulder boost & sRGB double-gamma fix for non-DepthEngine inputs (SBS/TB/VR)
 - (id<MTLTexture>)preprocessTextureForBrightnessAndSRGB:(id<MTLTexture>)srcTex
@@ -1575,16 +1363,13 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         }
     }
 
-    // Auto-crop black pillarbox/letterbox bars for SBS/TB inputs so Left/Right or Top/Bottom eyes align 1:1
-    id<MTLTexture> croppedInputTex = inputTexture;
-    if (!forCalibMode && !depthSBSTex && (sourceFmt == L3DSourceFormatLR || sourceFmt == L3DSourceFormatTB)) {
-        croppedInputTex = [self cropBlackBarsIfNeeded:inputTexture device:dev sourceFmt:sourceFmt];
-        if (sourceFmt == L3DSourceFormatLR && scaleType == L3DScaleModeStandard && croppedInputTex.height > 0) {
-            double croppedAspect = (double)croppedInputTex.width / (double)croppedInputTex.height;
-            if (croppedAspect >= 2.6) {
-                // Full-SBS (32:9): map 标准(1)->3D全宽(2) so S3dapi preserves true single-eye aspect ratio!
-                mixScaleType = L3DScaleModeFullWidth;
-            }
+    // For native Full-SBS (32:9, aspect >= 2.6) captured directly from video source, map 标准(1)->3D全宽(2)
+    // so S3dapi preserves true single-eye aspect ratio without 2x horizontal squeeze.
+    if (!forCalibMode && !depthSBSTex && sourceFmt == L3DSourceFormatLR &&
+        scaleType == L3DScaleModeStandard && inputTexture.height > 0) {
+        double srcAspect = (double)inputTexture.width / (double)inputTexture.height;
+        if (srcAspect >= 2.6) {
+            mixScaleType = L3DScaleModeFullWidth;
         }
     }
 
@@ -1611,9 +1396,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
                                      outscaleType:mixScaleType
                                       orientation:orientation
                                  colorPixelFormat:fmt];
-        L3DDiagLog(@"SetTextureMixParam ret=%d backend=%@ in=%dx%d crop=%lux%lu drw=%dx%d scr=%dx%d view=(%d,%d,%dx%d) fmt=%lu ori=%d sc=%d inType=%d swap=%d boost=%.2f",
+        L3DDiagLog(@"SetTextureMixParam ret=%d backend=%@ in=%dx%d drw=%dx%d scr=%dx%d view=(%d,%d,%dx%d) fmt=%lu ori=%d sc=%d inType=%d swap=%d boost=%.2f",
                    mixRet, backendName, inW, inH,
-                   (unsigned long)croppedInputTex.width, (unsigned long)croppedInputTex.height,
                    drawW, drawH, screenW, screenH,
                    viewX, viewY, viewW, viewH, (unsigned long)fmt, orientation, mixScaleType, inType, (int)self.swapEyes, boost);
         self.lastDrawW = drawW;
@@ -1642,12 +1426,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         renderViewW = MAX(2, viewW - 2);
     }
 
-    id<MTLTexture> texToRender = croppedInputTex;
+    id<MTLTexture> texToRender = inputTexture;
     if (depthSBSTex) {
         // Depth Anything V2 DIBR shader already applied swapEyes + brightnessBoost + sRGB fix
         texToRender = depthSBSTex;
     } else if (!forCalibMode) {
-        texToRender = [self swapEyesTextureIfNeeded:croppedInputTex device:dev sourceFmt:sourceFmt];
+        texToRender = [self swapEyesTextureIfNeeded:inputTexture device:dev sourceFmt:sourceFmt];
         texToRender = [self preprocessTextureForBrightnessAndSRGB:texToRender device:dev boost:boost];
     }
 
