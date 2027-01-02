@@ -1053,23 +1053,17 @@ static float sL3DVrFov = 80.0f;
 }
 
 - (void)onShowOpticalReport {
-    // Collect optical report asynchronously off main thread so UI NEVER freezes while 3D renders!
-    __weak L3DControlSheetVC *weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *report = [[L3DEngine shared] opticalParamsReport] ?: @"无法读取光学参数";
-        dispatch_async(dispatch_get_main_queue(), ^{
-            L3DControlSheetVC *strongSelf = weakSelf;
-            if (!strongSelf || !strongSelf.view.window || strongSelf.isBeingDismissed) return;
-            UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"底层光栅光学参数"
-                                                                        message:report
-                                                                 preferredStyle:UIAlertControllerStyleAlert];
-            [ac addAction:[UIAlertAction actionWithTitle:@"复制报告" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-                [UIPasteboard generalPasteboard].string = report;
-            }]];
-            [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
-            [strongSelf presentViewController:ac animated:YES completion:nil];
-        });
-    });
+    if (!self.view.window || self.isBeingDismissed || self.presentedViewController != nil) return;
+    // opticalParamsReport is 100% pure local JSON/property read (<2ms, zero locks, zero S3dapi calls)
+    NSString *report = [[L3DEngine shared] opticalParamsReport] ?: @"无法读取光学参数";
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"底层光栅光学参数"
+                                                                message:report
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"复制报告" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [UIPasteboard generalPasteboard].string = report;
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)onResetCalib {

@@ -16,6 +16,7 @@
 #import <exception>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <sys/utsname.h>
 #import <unistd.h>
 
 NSNotificationName const L3DEngineStateDidChangeNotification = @"L3DEngineStateDidChangeNotification";
@@ -93,23 +94,57 @@ static void swizzled_setActiveVideoMaxFrameDuration(AVCaptureDevice *self, SEL _
 // mirrored selfie. EyeLocation coordinates are kept untouched; paired with S3DParam calibration symmetry in
 // syncReverseLandscapeCalibration:screenW:screenH: so lenticular interlacing stays 100% untouched.
 static IMP orig_VIDetectEyes_captureOutput = NULL;
+static std::atomic<int> gVIDetectEyesExceptionCount{0};
 static void swizzled_VIDetectEyes_captureOutput(id self, SEL _cmd, AVCaptureOutput *output, CMSampleBufferRef sampleBuffer, AVCaptureConnection *connection) {
+    if (!sampleBuffer) return;
     BOOL reverseLand = L3DIsReverseLandscape();
     if (connection && connection.isVideoOrientationSupported) {
         AVCaptureVideoOrientation desired = reverseLand
             ? AVCaptureVideoOrientationLandscapeLeft
             : AVCaptureVideoOrientationLandscapeRight;
         if (connection.videoOrientation != desired) {
+            BOOL wasMirrored = connection.isVideoMirroringSupported ? connection.isVideoMirrored : NO;
             connection.videoOrientation = desired;
-            if (connection.isVideoMirroringSupported && !connection.isVideoMirrored) {
-                connection.videoMirrored = YES;
+            if (connection.isVideoMirroringSupported) {
+                if (connection.automaticallyAdjustsVideoMirroring) {
+                    connection.automaticallyAdjustsVideoMirroring = NO;
+                }
+                connection.videoMirrored = wasMirrored;
             }
-            L3DDiagLog(@"VIDetectEyes connection orientation -> %@ (reverseLandscape=%d)",
-                       reverseLand ? @"LandscapeLeft(180deg)" : @"LandscapeRight(0deg)", (int)reverseLand);
+            L3DDiagLog(@"VIDetectEyes connection orientation -> %@ (reverseLandscape=%d mirrored=%d)",
+                       reverseLand ? @"LandscapeLeft(180deg)" : @"LandscapeRight(0deg)", (int)reverseLand, (int)wasMirrored);
             return; // Skip single transition frame
         }
     }
-    ((void (*)(id, SEL, id, CMSampleBufferRef, id))orig_VIDetectEyes_captureOutput)(self, _cmd, output, sampleBuffer, connection);
+    // Guard against portrait/invalid transition frames that trigger cv::warpAffine crash inside DetectEyes2::DetectProcess
+    CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (pb) {
+        size_t w = CVPixelBufferGetWidth(pb);
+        size_t h = CVPixelBufferGetHeight(pb);
+        if (w < 160 || h < 120 || w < h) {
+            return;
+        }
+    }
+    @try {
+        try {
+            ((void (*)(id, SEL, id, CMSampleBufferRef, id))orig_VIDetectEyes_captureOutput)(self, _cmd, output, sampleBuffer, connection);
+        } catch (const std::exception &e) {
+            int n = gVIDetectEyesExceptionCount.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 5) {
+                L3DDiagLog(@"VIDetectEyes C++ exception caught (#%d): %s", n, e.what());
+            }
+        } catch (...) {
+            int n = gVIDetectEyesExceptionCount.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 5) {
+                L3DDiagLog(@"VIDetectEyes unknown C++ exception caught (#%d)", n);
+            }
+        }
+    } @catch (NSException *ex) {
+        int n = gVIDetectEyesExceptionCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 5) {
+            L3DDiagLog(@"VIDetectEyes NSException caught (#%d): %@ (%@)", n, ex.name, ex.reason);
+        }
+    }
 }
 
 static void L3DInstallVIDetectEyesOrientationHook(void) {
@@ -551,6 +586,9 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     CGFloat _savedScreenBrightness;
     BOOL _loggedMissingCameraUsageDesc;
     BOOL _loggedDepthWarmupSkip;
+    BOOL _eyeTrackingRunning;
+    __weak id _eyeTrackingApi;
+    BOOL _loggedEyeFirstLock;
     // Reverse-landscape S3DParam eye-tracking & phase calibration snapshot
     void *_revCalibParamPtr;
     double _origCameraX;
@@ -1159,6 +1197,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
             L3DEngine *strongSelf = weakSelf;
             if (!strongSelf) return;
             strongSelf.eyeTrackStatus = status;
+            if (status > 0 && !strongSelf->_loggedEyeFirstLock) {
+                strongSelf->_loggedEyeFirstLock = YES;
+                L3DDiagLog(@"EyeTracking locked: %dmm", status);
+            }
             int prevNotified = strongSelf.lastNotifiedEyeStatus;
             BOOL lockChanged = ((prevNotified <= 0) != (status <= 0));
             BOOL alertCrossed = ((prevNotified > 0 && prevNotified < 300) != (status > 0 && status < 300));
@@ -1186,6 +1228,9 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         self.lastOrientation = -1;
         self.lastInType = -1;
         self.eyeTrackStatus = 0;
+        self->_eyeTrackingRunning = NO;
+        self->_eyeTrackingApi = nil;
+        self->_loggedEyeFirstLock = NO;
         self->_revCalibParamPtr = NULL;
         self->_appliedReverseCalib = NO;
         self->_atomicMixDirty.store(true);
@@ -2008,6 +2053,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         [self.renderLock unlock];
         if (oldApi) {
             dispatch_async(self.eyeTrackQueue, ^{
+                if (self->_eyeTrackingApi == oldApi) {
+                    self->_eyeTrackingRunning = NO;
+                    self->_eyeTrackingApi = nil;
+                }
                 @try {
                     if ([oldApi respondsToSelector:@selector(closeDetectEyes)]) [oldApi closeDetectEyes];
                     usleep(150000); // Allow VIDetectEyes async stopRunning & in-flight Metal CB to drain
@@ -2401,18 +2450,30 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
                 }];
                 return;
             }
-            if (auth != AVAuthorizationStatusAuthorized) return;
+            if (auth != AVAuthorizationStatusAuthorized) {
+                L3DDiagLog(@"EyeTracking skipped: camera auth=%ld", (long)auth);
+                return;
+            }
         }
 
         // Run AVCaptureSession start/stop OFF main thread and without holding renderLock during camera startup!
         id<L3DMS3DApiProtocol> api = self.api;
-        if (!api) return;
+        if (!api) {
+            self->_eyeTrackingRunning = NO;
+            self->_eyeTrackingApi = nil;
+            return;
+        }
         if (shouldRun) {
+            if (self->_eyeTrackingRunning && self->_eyeTrackingApi == api) {
+                return; // Already running on this MS3DApi instance; avoid double openDetectEyes!
+            }
             if ([api respondsToSelector:@selector(openDetectEyes)]) {
                 tlsInOpenDetectEyes = YES;
+                BOOL openedOk = NO;
                 @try {
                     try {
                         [api openDetectEyes];
+                        openedOk = YES;
                     } catch (const std::exception &e) {
                         L3DDiagLog(@"openDetectEyes C++ exception: %s", e.what());
                     } catch (...) {
@@ -2422,18 +2483,28 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
                     L3DDiagLog(@"openDetectEyes NSException: %@ (%@)", ex.name, ex.reason);
                 }
                 tlsInOpenDetectEyes = NO;
+                if (openedOk) {
+                    self->_eyeTrackingRunning = YES;
+                    self->_eyeTrackingApi = api;
+                    L3DDiagLog(@"EyeTracking -> OPENED (api=%p)", (__bridge void *)api);
+                }
             }
         } else {
-            if ([api respondsToSelector:@selector(closeDetectEyes)]) {
-                @try {
-                    try {
-                        [api closeDetectEyes];
-                    } catch (...) {
-                        L3DDiagLog(@"closeDetectEyes C++ exception");
+            if (self->_eyeTrackingRunning && self->_eyeTrackingApi == api) {
+                if ([api respondsToSelector:@selector(closeDetectEyes)]) {
+                    @try {
+                        try {
+                            [api closeDetectEyes];
+                        } catch (...) {
+                            L3DDiagLog(@"closeDetectEyes C++ exception");
+                        }
+                    } @catch (NSException *ex) {
+                        L3DDiagLog(@"closeDetectEyes NSException: %@ (%@)", ex.name, ex.reason);
                     }
-                } @catch (NSException *ex) {
-                    L3DDiagLog(@"closeDetectEyes NSException: %@ (%@)", ex.name, ex.reason);
                 }
+                self->_eyeTrackingRunning = NO;
+                self->_eyeTrackingApi = nil;
+                L3DDiagLog(@"EyeTracking -> CLOSED");
             }
             self.eyeTrackStatus = 0;
         }
@@ -2523,78 +2594,105 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 - (NSString *)opticalParamsReport {
+    // 100% pure Foundation/JSON report: NEVER calls S3dapi/S3DUtil getters or acquires renderLock,
+    // eliminating every possible crash or main-thread stall when viewing optical parameters.
     NSMutableString *s = [NSMutableString string];
-    [s appendFormat:@"宿主App: %@\n", [NSBundle mainBundle].bundleIdentifier ?: @"?"];
-    [s appendFormat:@"当前膜品牌: %@\n", [L3DEngine nameForFilmBrand:self.filmBrand]];
+    @try {
+        struct utsname sysInfo;
+        NSString *hwModel = (uname(&sysInfo) == 0)
+            ? [NSString stringWithCString:sysInfo.machine encoding:NSUTF8StringEncoding]
+            : @"?";
+        [s appendFormat:@"版本: %@ | 宿主: %@
+", L3D_MODULE_VERSION, [NSBundle mainBundle].bundleIdentifier ?: @"?"];
+        [s appendFormat:@"当前膜品牌: %@ | 硬件: %@
+", [L3DEngine nameForFilmBrand:self.filmBrand], hwModel ?: @"?"];
 
-    if (self.filmBrand == L3DFilmBrandShenAI) {
-        BOOL ptLoaded = (L3DGetPtCoreObjCClass() != nil);
-        NSDictionary *pt = [self readShenAIParamsDict];
-        [s appendFormat:@"SDK: ptcore.framework (%@)\n", ptLoaded ? @"已加载" : @"待开启3D加载"];
-        [s appendFormat:@"校准: %@ | 画面源=%@ (%dx%d %.0ffps)\n",
-         (pt != nil) ? @"已同步" : @"未同步",
-         self.lastRenderBackend, self.lastInputWidth, self.lastInputHeight, self.renderFPS];
-        if (pt) {
-            [s appendString:@"\n--- 深AI幻境 光学参数 (ptcore) ---\n"];
-            for (NSString *k in @[@"cot", @"pitch", @"xoff", @"xoffAdd", @"pitchAdd", @"decross", @"idxPower", @"t0", @"toff", @"f", @"zmin", @"zmax", @"rgbOrder", @"rgbHor", @"oledoff", @"rotationCalib"]) {
-                if (pt[k] != nil) {
-                    [s appendFormat:@"%@: %@\n", k, pt[k]];
+        if (self.filmBrand == L3DFilmBrandShenAI) {
+            BOOL ptLoaded = (L3DGetPtCoreObjCClass() != nil);
+            NSDictionary *pt = [self readShenAIParamsDict];
+            [s appendFormat:@"SDK: ptcore.framework (%@)
+", ptLoaded ? @"已加载" : @"待开启3D加载"];
+            [s appendFormat:@"校准: %@ | 画面源=%@ (%dx%d %.0ffps)
+",
+             (pt != nil) ? @"已同步" : @"未同步",
+             self.lastRenderBackend ?: @"Idle", self.lastInputWidth, self.lastInputHeight, self.renderFPS];
+            if (pt) {
+                [s appendString:@"\n--- 深AI幻境 光学参数 (ptcore) ---\n"];
+                for (NSString *k in @[@"cot", @"pitch", @"xoff", @"xoffAdd", @"pitchAdd", @"decross", @"idxPower", @"t0", @"toff", @"f", @"zmin", @"zmax", @"rgbOrder", @"rgbHor", @"oledoff", @"rotationCalib"]) {
+                    if (pt[k] != nil) {
+                        [s appendFormat:@"%@: %@
+", k, pt[k]];
+                    }
+                }
+            } else {
+                [s appendString:@"\n尚未同步深AI幻境校准参数。请先在 深AI幻境 App 内完成校准，然后点击「官方同步」或「粘贴参数」。\n"];
+            }
+            return s;
+        }
+
+        NSString *cfgDir = L3DGetSharedConfigDir();
+        NSDictionary *showData = nil;
+        NSDictionary *paraData = nil;
+        NSData *sd = [NSData dataWithContentsOfFile:[cfgDir stringByAppendingPathComponent:@"showpara.json"]];
+        if (sd) {
+            id obj = [NSJSONSerialization JSONObjectWithData:sd options:0 error:nil];
+            if ([obj isKindOfClass:[NSDictionary class]] && [obj[@"Data"] isKindOfClass:[NSDictionary class]]) {
+                showData = obj[@"Data"];
+            }
+        }
+        NSData *pd = [NSData dataWithContentsOfFile:[cfgDir stringByAppendingPathComponent:@"para.json"]];
+        if (pd) {
+            id obj = [NSJSONSerialization JSONObjectWithData:pd options:0 error:nil];
+            if ([obj isKindOfClass:[NSDictionary class]] && [obj[@"Data"] isKindOfClass:[NSDictionary class]]) {
+                paraData = obj[@"Data"];
+            }
+        }
+
+        NSString *mpName = [paraData[@"mpName"] isKindOfClass:[NSString class]] ? paraData[@"mpName"] : hwModel;
+        NSString *sdkVer = [showData[@"SDKVer"] isKindOfClass:[NSString class]] ? showData[@"SDKVer"] : @"?";
+        NSString *eyeStr = !self.eyeTrackingEnabled ? @"关"
+            : (self.eyeTrackStatus > 0 ? [NSString stringWithFormat:@"已锁定 %dmm", self.eyeTrackStatus] : @"搜索中");
+        [s appendFormat:@"机型: %@ | 参数版本: %@
+", mpName ?: @"?", sdkVer ?: @"?"];
+        [s appendFormat:@"校准: %@ | InitRet=%d | 眼追: %@
+",
+         self.isCalibrated ? @"已校准" : @"未校准", self.initReturnCode, eyeStr];
+        [s appendFormat:@"画面源: %@ (%dx%d %.0ffps)
+",
+         self.lastRenderBackend ?: @"Idle", self.lastInputWidth, self.lastInputHeight, self.renderFPS];
+        [s appendFormat:@"UUID: %@
+", [self readUUIDFromLocalConfig] ?: @"(未绑定)"];
+
+        if (showData) {
+            [s appendString:@"
+--- 光栅校准参数 (showpara) ---
+"];
+            for (NSString *k in @[@"BaseLcdCover", @"LcdCot", @"ShowD", @"ShowUserMove", @"CalibrationDistance", @"modxy0", @"PortraitFixMove"]) {
+                if (showData[k] != nil) {
+                    [s appendFormat:@"%@: %@
+", k, showData[k]];
                 }
             }
-        } else {
-            [s appendString:@"\n尚未同步深AI幻境校准参数。请先在 深AI幻境 App 内完成校准，然后点击「官方同步」或「粘贴参数」。\n"];
         }
-        return s;
-    }
-
-    Class apiCls = L3DGetMS3DApiClass();
-    Class utilCls = L3DGetS3DUtilClass();
-    NSString *ver = (apiCls && [apiCls respondsToSelector:@selector(getVer)]) ? [(id)apiCls getVer] : @"?";
-    NSString *dev = (utilCls && [utilCls respondsToSelector:@selector(getDeviceName)]) ? [(id)utilCls getDeviceName] : @"?";
-    BOOL sup = (utilCls && [utilCls respondsToSelector:@selector(isSupportDevice)]) ? [(id)utilCls isSupportDevice] : NO;
-    [s appendFormat:@"SDK版本: %@ | 机型: %@ (支持=%@)\n", ver ?: @"?", dev ?: @"?", sup ? @"YES" : @"NO"];
-    [s appendFormat:@"校准: %@ | InitRet=%d | 画面源=%@ (%dx%d %.0ffps)\n",
-     self.isCalibrated ? @"已校准" : @"未校准", self.initReturnCode,
-     self.lastRenderBackend, self.lastInputWidth, self.lastInputHeight, self.renderFPS];
-    [s appendFormat:@"UUID: %@\n", [self readUUIDFromLocalConfig] ?: @"(未绑定)"];
-
-    BOOL gotLive = NO;
-    if ([self.renderLock lockBeforeDate:[NSDate dateWithTimeIntervalSinceNow:0.25]]) {
-        id<L3DMS3DApiProtocol> api = self.api;
-        if (api && self.isS3DReady && self.initReturnCode > 0 && self.isCalibrated) {
-            gotLive = YES;
-            [s appendString:@"\n--- 光栅光学参数 ---\n"];
-            if ([api respondsToSelector:@selector(getLcdCurrL)])     [s appendFormat:@"CurrL: %.2f mm\n", [api getLcdCurrL]];
-            if ([api respondsToSelector:@selector(getLcdBestL)])     [s appendFormat:@"BestL: %.2f mm\n", [api getLcdBestL]];
-            if ([api respondsToSelector:@selector(getLcdCotA)])      [s appendFormat:@"CotA: %.6f\n", [api getLcdCotA]];
-            if ([api respondsToSelector:@selector(getLcdCotB)])      [s appendFormat:@"CotB: %.6f\n", [api getLcdCotB]];
-            if ([api respondsToSelector:@selector(getLcdD)])         [s appendFormat:@"LcdD: %.6f\n", [api getLcdD]];
-            if ([api respondsToSelector:@selector(getLcdWp)])        [s appendFormat:@"LcdWp: %.6f\n", [api getLcdWp]];
-            if ([api respondsToSelector:@selector(getLcdLineWidth)]) [s appendFormat:@"LineWidth: %.6f\n", [api getLcdLineWidth]];
-            if ([api respondsToSelector:@selector(getLcdCover)])     [s appendFormat:@"LcdCover: %.6f\n", [api getLcdCover]];
-            if ([api respondsToSelector:@selector(getUserRotate)])   [s appendFormat:@"UserRotate: %.6f\n", [api getUserRotate]];
-            if ([api respondsToSelector:@selector(getUserMove)])     [s appendFormat:@"UserMove: %.6f\n", [api getUserMove]];
-            if ([api respondsToSelector:@selector(getUserWpFix)])    [s appendFormat:@"UserWpFix: %.6f\n", [api getUserWpFix]];
-            if ([api respondsToSelector:@selector(getUserDFix)])     [s appendFormat:@"UserDFix: %.6f\n", [api getUserDFix]];
-        }
-        [self.renderLock unlock];
-    }
-
-    if (!gotLive && self.isCalibrated) {
-        NSString *showPath = [L3DGetSharedConfigDir() stringByAppendingPathComponent:@"showpara.json"];
-        NSData *d = [NSData dataWithContentsOfFile:showPath];
-        NSDictionary *json = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-        NSDictionary *data = ([json isKindOfClass:[NSDictionary class]] && [json[@"Data"] isKindOfClass:[NSDictionary class]]) ? json[@"Data"] : nil;
-        if (data) {
-            [s appendString:@"\n--- 已保存光学参数 (磁盘缓存) ---\n"];
-            for (NSString *k in @[@"LensW", @"LensR", @"LcdD", @"LcdWp", @"Rotate", @"Move", @"WpFix", @"DFix", @"BestL"]) {
-                if (data[k] != nil) {
-                    [s appendFormat:@"%@: %@\n", k, data[k]];
+        if (paraData) {
+            [s appendString:@"
+--- 屏幕与相机参数 (para) ---
+"];
+            for (NSString *k in @[@"LcdWp", @"LensW", @"LensR", @"CameraX", @"CameraY", @"FovVGA", @"HDistMvFix"]) {
+                if (paraData[k] != nil) {
+                    [s appendFormat:@"%@: %@
+", k, paraData[k]];
                 }
             }
-        } else if (!self.isS3DReady) {
-            [s appendString:@"\n(3D 引擎尚未启动，开启一次 3D 合成后可读取实时光学参数)\n"];
         }
+        if (!showData && !paraData) {
+            [s appendString:@"
+尚未检测到 3D饭 光学参数文件，请先点击「官方同步」或完成校准。
+"];
+        }
+    } @catch (NSException *ex) {
+        [s appendFormat:@"
+读取异常: %@", ex.reason ?: ex.name];
     }
     return s;
 }

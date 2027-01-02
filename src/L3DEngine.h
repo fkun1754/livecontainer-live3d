@@ -7,7 +7,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-#define L3D_MODULE_VERSION @"v1.0.4"
+#define L3D_MODULE_VERSION @"v1.0.5"
 
 // Supported naked-eye 3D film / SDK brands (select brand first before calibration/sync)
 typedef NS_ENUM(NSInteger, L3DFilmBrand) {
