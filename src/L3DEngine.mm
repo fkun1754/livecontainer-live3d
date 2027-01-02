@@ -2602,26 +2602,21 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         NSString *hwModel = (uname(&sysInfo) == 0)
             ? [NSString stringWithCString:sysInfo.machine encoding:NSUTF8StringEncoding]
             : @"?";
-        [s appendFormat:@"版本: %@ | 宿主: %@
-", L3D_MODULE_VERSION, [NSBundle mainBundle].bundleIdentifier ?: @"?"];
-        [s appendFormat:@"当前膜品牌: %@ | 硬件: %@
-", [L3DEngine nameForFilmBrand:self.filmBrand], hwModel ?: @"?"];
+        [s appendFormat:@"版本: %@ | 宿主: %@\n", L3D_MODULE_VERSION, [NSBundle mainBundle].bundleIdentifier ?: @"?"];
+        [s appendFormat:@"当前膜品牌: %@ | 硬件: %@\n", [L3DEngine nameForFilmBrand:self.filmBrand], hwModel ?: @"?"];
 
         if (self.filmBrand == L3DFilmBrandShenAI) {
             BOOL ptLoaded = (L3DGetPtCoreObjCClass() != nil);
             NSDictionary *pt = [self readShenAIParamsDict];
-            [s appendFormat:@"SDK: ptcore.framework (%@)
-", ptLoaded ? @"已加载" : @"待开启3D加载"];
-            [s appendFormat:@"校准: %@ | 画面源=%@ (%dx%d %.0ffps)
-",
+            [s appendFormat:@"SDK: ptcore.framework (%@)\n", ptLoaded ? @"已加载" : @"待开启3D加载"];
+            [s appendFormat:@"校准: %@ | 画面源=%@ (%dx%d %.0ffps)\n",
              (pt != nil) ? @"已同步" : @"未同步",
              self.lastRenderBackend ?: @"Idle", self.lastInputWidth, self.lastInputHeight, self.renderFPS];
             if (pt) {
                 [s appendString:@"\n--- 深AI幻境 光学参数 (ptcore) ---\n"];
                 for (NSString *k in @[@"cot", @"pitch", @"xoff", @"xoffAdd", @"pitchAdd", @"decross", @"idxPower", @"t0", @"toff", @"f", @"zmin", @"zmax", @"rgbOrder", @"rgbHor", @"oledoff", @"rotationCalib"]) {
                     if (pt[k] != nil) {
-                        [s appendFormat:@"%@: %@
-", k, pt[k]];
+                        [s appendFormat:@"%@: %@\n", k, pt[k]];
                     }
                 }
             } else {
@@ -2652,47 +2647,34 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         NSString *sdkVer = [showData[@"SDKVer"] isKindOfClass:[NSString class]] ? showData[@"SDKVer"] : @"?";
         NSString *eyeStr = !self.eyeTrackingEnabled ? @"关"
             : (self.eyeTrackStatus > 0 ? [NSString stringWithFormat:@"已锁定 %dmm", self.eyeTrackStatus] : @"搜索中");
-        [s appendFormat:@"机型: %@ | 参数版本: %@
-", mpName ?: @"?", sdkVer ?: @"?"];
-        [s appendFormat:@"校准: %@ | InitRet=%d | 眼追: %@
-",
+        [s appendFormat:@"机型: %@ | 参数版本: %@\n", mpName ?: @"?", sdkVer ?: @"?"];
+        [s appendFormat:@"校准: %@ | InitRet=%d | 眼追: %@\n",
          self.isCalibrated ? @"已校准" : @"未校准", self.initReturnCode, eyeStr];
-        [s appendFormat:@"画面源: %@ (%dx%d %.0ffps)
-",
+        [s appendFormat:@"画面源: %@ (%dx%d %.0ffps)\n",
          self.lastRenderBackend ?: @"Idle", self.lastInputWidth, self.lastInputHeight, self.renderFPS];
-        [s appendFormat:@"UUID: %@
-", [self readUUIDFromLocalConfig] ?: @"(未绑定)"];
+        [s appendFormat:@"UUID: %@\n", [self readUUIDFromLocalConfig] ?: @"(未绑定)"];
 
         if (showData) {
-            [s appendString:@"
---- 光栅校准参数 (showpara) ---
-"];
+            [s appendString:@"\n--- 光栅校准参数 (showpara) ---\n"];
             for (NSString *k in @[@"BaseLcdCover", @"LcdCot", @"ShowD", @"ShowUserMove", @"CalibrationDistance", @"modxy0", @"PortraitFixMove"]) {
                 if (showData[k] != nil) {
-                    [s appendFormat:@"%@: %@
-", k, showData[k]];
+                    [s appendFormat:@"%@: %@\n", k, showData[k]];
                 }
             }
         }
         if (paraData) {
-            [s appendString:@"
---- 屏幕与相机参数 (para) ---
-"];
+            [s appendString:@"\n--- 屏幕与相机参数 (para) ---\n"];
             for (NSString *k in @[@"LcdWp", @"LensW", @"LensR", @"CameraX", @"CameraY", @"FovVGA", @"HDistMvFix"]) {
                 if (paraData[k] != nil) {
-                    [s appendFormat:@"%@: %@
-", k, paraData[k]];
+                    [s appendFormat:@"%@: %@\n", k, paraData[k]];
                 }
             }
         }
         if (!showData && !paraData) {
-            [s appendString:@"
-尚未检测到 3D饭 光学参数文件，请先点击「官方同步」或完成校准。
-"];
+            [s appendString:@"\n尚未检测到 3D饭 光学参数文件，请先点击「官方同步」或完成校准。\n"];
         }
     } @catch (NSException *ex) {
-        [s appendFormat:@"
-读取异常: %@", ex.reason ?: ex.name];
+        [s appendFormat:@"\n读取异常: %@", ex.reason ?: ex.name];
     }
     return s;
 }
