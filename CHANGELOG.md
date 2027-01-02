@@ -1,5 +1,41 @@
 # 更新日志 / Changelog
 
+## v1.0.8 (2027-01-02)
+
+### 中文
+- **多厂家裸眼 3D 膜统一架构（v1.0.4 ~ v1.0.8 演进）**：
+  - 完整适配 **深AI幻境 / 深艾视界（`com.zj.live3d` / `ptcore.framework`）** 与 **3D饭 / 立体通（`com.vstar3d.ddd` / `S3dapi.framework`）** 双膜厂引擎，两套方案均支持内置自动/手动校准、官方参数一键同步及 CoreML ANE 实时 2D→3D。
+- **双 SDK 物理隔离与独立冷切换**：
+  - 将 `ptcore.framework`（含 `Frameworks/FaceMeshIOSLib.framework/`）移至 `LiveContainer/Live3DShared/` 隔离目录，彻底避免 LiveContainer 递归自动加载 `Tweaks/` 导致的 TFLite / Eigen / OpenCV 弱符号冲突。
+  - 修复 `L3DMetalHook` 因 `PtCoreObjC` 误判导致无法进行 3D 合成的问题。
+- **膜厂选择交互重构**：
+  - 移除主面板常驻膜厂切换条，改为初次打开控制面板自动弹出二级菜单选择并全局保存；后续可通过校准区二级菜单（`3D 膜厂家：xxx ›`）切换并提示重启宿主 App 冷切换生效。
+- **反向横屏 180° 光学对称眼追与 AI 深度上限提升**：
+  - 新增 **180° 反向横屏光学对称眼追与相位校正**，正横屏与反横屏均可无缝观看与校准。
+  - AI 2D→3D 深度强度上限由 `5.0x` 提升至 **`10.0x`**，配合 32 步精细光线步进（Ray Marching）有效防止高强度下的前景边缘撕裂。
+- **稳定性与校准体验修复**：
+  - 修复点击「光学参数报告」偶发卡死/闪退的问题。
+  - 修复打开手动校准时未正确读取上次保存参数的问题。
+  - 修复长颈鹿校准页被 LiveContainer 强制旋转导致画面错位的问题。
+
+### English
+- **Universal Multi-Brand Glasses-Free 3D Architecture (v1.0.4 – v1.0.8 milestones)**:
+  - Full adaptation for both **ShenAI Huanjing / ShenAI Vision (`com.zj.live3d` / `ptcore.framework`)** and **3DFan / Lititong (`com.vstar3d.ddd` / `S3dapi.framework`)**, with built-in auto/manual calibration, official one-tap parameter sync, and CoreML ANE real-time 2D→3D.
+- **Physical SDK Isolation & Cold-Switching**:
+  - Moved `ptcore.framework` (with `Frameworks/FaceMeshIOSLib.framework/`) to `LiveContainer/Live3DShared/` to prevent LiveContainer from recursively auto-loading both SDKs and triggering TFLite / Eigen / OpenCV weak-symbol collisions.
+  - Fixed an `L3DMetalHook` issue where `PtCoreObjC` misdetection prevented 3D synthesis.
+- **Film Brand Selection UX Refactor**:
+  - Removed the persistent switcher bar from the main panel; replaced with an automatic first-launch secondary menu (saved globally) and a calibration-section secondary menu (`3D 膜厂家：xxx ›`) that prompts restarting the host app to cold-switch.
+- **180° Reverse-Landscape Symmetric Eye Tracking & 10.0x AI Depth**:
+  - Added exact **180° reverse-landscape symmetric eye tracking and phase calibration**, enabling seamless viewing and calibration in both landscape orientations.
+  - Raised AI 2D-to-3D depth strength ceiling from `5.0x` to **`10.0x`** with 32-step fine ray marching to prevent foreground edge tearing.
+- **Stability & Calibration Fixes**:
+  - Fixed hangs/crashes when opening the Optical Parameters Report.
+  - Fixed manual calibration failing to load previously saved parameters on open.
+  - Fixed the giraffe calibration screen being force-rotated by LiveContainer.
+
+---
+
 ## v1.0.3 (2027-01-02)
 
 ### 中文
