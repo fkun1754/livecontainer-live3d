@@ -1734,8 +1734,16 @@ static id<CAMetalDrawable> swizzled_nextDrawable(CAMetalLayer *self, SEL _cmd) {
         return real;
     }
 
-    // Never double-intercept com.zj.live3d (PtCoreObjC hook handles its MTKView directly!)
-    if (NSClassFromString(@"PtCoreObjC") != nil) {
+    // Never double-intercept com.zj.live3d (PtCoreObjC hook handles its MTKView directly!).
+    // CRITICAL: Check host bundleIdentifier, NOT NSClassFromString(@"PtCoreObjC"), because
+    // when Live3D loads ptcore.framework in ShenAI mode inside another app (e.g. Bilibili),
+    // PtCoreObjC exists in-process and we MUST still intercept CAMetalLayer!
+    static BOOL sIsShenAIHostApp = NO;
+    static dispatch_once_t hostCheckOnce;
+    dispatch_once(&hostCheckOnce, ^{
+        sIsShenAIHostApp = [[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.zj.live3d"];
+    });
+    if (sIsShenAIHostApp) {
         return real;
     }
 

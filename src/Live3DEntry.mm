@@ -11,7 +11,9 @@ static void Live3DEntryInit(void) {
     @autoreleasepool {
         NSLog(@"[Live3D] Initializing LiveContainer 3D Tweak (Route B: S3dapi.framework)");
         L3DInstallConnectSyncHooks();
-        L3DInstallPtCoreHooks();
+        if ([[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.zj.live3d"]) {
+            L3DInstallPtCoreHooks();
+        }
         L3DInstallMetalHooks();
         L3DInstallVideoHooks();
         [[L3DFloatingUI shared] install];

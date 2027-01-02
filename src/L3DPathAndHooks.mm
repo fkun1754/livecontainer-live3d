@@ -289,16 +289,22 @@ BOOL L3DLoadPtCoreFramework(void) {
     }
 
     NSFileManager *fm = [NSFileManager defaultManager];
-    // Prefer Live3DResources/ptcore.framework (with FaceMeshIOSLib.framework nested under
-    // ptcore.framework/Frameworks/ to match ptcore's LC_RPATH @loader_path/Frameworks).
-    // Keeping ptcore + FaceMeshIOSLib outside the top-level Live3D/ tweak folder prevents
-    // LiveContainer from auto-dlopening them at launch, which both fixes the startup
-    // "@rpath/FaceMeshIOSLib" dlopen error AND avoids dyld weak-symbol coalescing between
-    // FaceMeshIOSLib's TFLite/Eigen/Abseil symbols and S3dapi's eye-tracking TFLite runtime.
-    NSArray<NSString *> *ptDirs = @[
-        [L3DGetResourceDir() stringByAppendingPathComponent:@"ptcore.framework"],
-        [L3DGetTweakRootDir() stringByAppendingPathComponent:@"ptcore.framework"],
-    ];
+    // Resolve LiveContainer's top-level Documents/ directory so we can load ptcore.framework
+    // from Documents/Live3DShared/ptcore.framework — completely OUTSIDE Documents/Tweaks/Live3D/!
+    // LiveContainer recursively scans Documents/Tweaks/<tweak>/ for *.framework and auto-loads them
+    // at launch, which caused S3dapi + ptcore/FaceMeshIOSLib (TFLite/Eigen/OpenCV) to collide in
+    // the same process. Placing ptcore.framework in Documents/Live3DShared/ guarantees true isolation.
+    NSMutableArray<NSString *> *ptDirs = [NSMutableArray array];
+    NSString *cur = L3DGetTweakRootDir();
+    for (int i = 0; i < 6 && cur.length > 1; i++) {
+        if ([cur.lastPathComponent isEqualToString:@"Documents"]) {
+            [ptDirs addObject:[cur stringByAppendingPathComponent:@"Live3DShared/ptcore.framework"]];
+            break;
+        }
+        cur = [cur stringByDeletingLastPathComponent];
+    }
+    [ptDirs addObject:[L3DGetResourceDir() stringByAppendingPathComponent:@"ptcore.framework"]];
+    [ptDirs addObject:[L3DGetTweakRootDir() stringByAppendingPathComponent:@"ptcore.framework"]];
 
     if (gPtCoreHandle == NULL) {
         for (NSString *ptDir in ptDirs) {
@@ -309,7 +315,9 @@ BOOL L3DLoadPtCoreFramework(void) {
             // fall back to preloading a sibling copy with RTLD_LOCAL (never RTLD_GLOBAL).
             NSString *nestedFM = [ptDir stringByAppendingPathComponent:@"Frameworks/FaceMeshIOSLib.framework/FaceMeshIOSLib"];
             if (![fm fileExistsAtPath:nestedFM] && gFaceMeshHandle == NULL) {
+                NSString *parentDir = [ptDir stringByDeletingLastPathComponent];
                 NSArray<NSString *> *fmFallbacks = @[
+                    [[parentDir stringByAppendingPathComponent:@"FaceMeshIOSLib.framework"] stringByAppendingPathComponent:@"FaceMeshIOSLib"],
                     [[L3DGetResourceDir() stringByAppendingPathComponent:@"FaceMeshIOSLib.framework"] stringByAppendingPathComponent:@"FaceMeshIOSLib"],
                     [[L3DGetTweakRootDir() stringByAppendingPathComponent:@"FaceMeshIOSLib.framework"] stringByAppendingPathComponent:@"FaceMeshIOSLib"],
                 ];

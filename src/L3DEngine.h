@@ -7,7 +7,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-#define L3D_MODULE_VERSION @"v1.0.7"
+#define L3D_MODULE_VERSION @"v1.0.8"
 
 // Supported naked-eye 3D film / SDK brands (select brand first before calibration/sync)
 typedef NS_ENUM(NSInteger, L3DFilmBrand) {
@@ -56,6 +56,9 @@ BOOL L3DOpenDetectEyesSafely(id _Nullable api);
 + (instancetype)shared;
 
 @property (nonatomic, assign) L3DFilmBrand filmBrand;
+@property (nonatomic, assign, readonly) BOOL filmBrandConfirmed;
+@property (nonatomic, assign, readonly) L3DFilmBrand activeSessionFilmBrand;
+@property (nonatomic, assign, readonly) BOOL filmBrandRestartPending;
 @property (nonatomic, assign) L3DDisplayFormat displayFormat;
 @property (nonatomic, assign) L3DSourceFormat sourceFormat;
 @property (nonatomic, assign) L3DScaleMode scaleMode;
@@ -92,6 +95,7 @@ BOOL L3DOpenDetectEyesSafely(id _Nullable api);
 + (NSString *)nameForSourceFormat:(L3DSourceFormat)fmt;
 - (BOOL)isPanoramaFormat;
 - (BOOL)isCalibratedForBrand:(L3DFilmBrand)brand;
+- (BOOL)selectFilmBrand:(L3DFilmBrand)brand needsRestart:(BOOL * _Nullable)outNeedsRestart;
 
 - (BOOL)ensureInitializedWithDevice:(id<MTLDevice>)device;
 - (void)reloadAfterCalibrationSync;

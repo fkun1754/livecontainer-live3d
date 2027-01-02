@@ -607,6 +607,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 @property (nonatomic, strong) dispatch_queue_t eyeTrackQueue;
 @property (nonatomic, assign) BOOL isS3DReady;
 @property (nonatomic, assign) BOOL isPtCoreReady;
+@property (nonatomic, assign, readwrite) BOOL filmBrandConfirmed;
+@property (nonatomic, assign, readwrite) L3DFilmBrand activeSessionFilmBrand;
 @property (nonatomic, assign) int initReturnCode;
 @property (nonatomic, assign) int eyeTrackStatus;
 @property (nonatomic, assign) int lastNotifiedEyeStatus;
@@ -703,6 +705,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         dispatch_queue_attr_t eyeAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
         _eyeTrackQueue = dispatch_queue_create("com.live3d.eyetrack", eyeAttr);
         _filmBrand = L3DFilmBrand3DFan;
+        _filmBrandConfirmed = NO;
+        _activeSessionFilmBrand = L3DFilmBrand3DFan;
         _ptRenderer = NULL;
         _ptLastRotation = -1;
         _ptLastStereoFmt = -1;
@@ -733,6 +737,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _lastSurfaceActivityTime.store(0.0);
         _activeStartTime.store(0.0);
         [self reloadSharedPreferences];
+        _activeSessionFilmBrand = _filmBrand;
 
         static dispatch_once_t appHookOnce;
         dispatch_once(&appHookOnce, ^{
@@ -1067,6 +1072,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     if ([[NSFileManager defaultManager] fileExistsAtPath:showPath]) {
         return YES;
     }
+    // Never dlopen S3dapi.framework when the current process is isolated for ShenAI!
+    if (self.activeSessionFilmBrand != L3DFilmBrand3DFan) return NO;
     if (!L3DLoadS3DApiAndInstallResourceHooks()) return NO;
     Class apiCls = L3DGetMS3DApiClass();
     if (apiCls && [apiCls respondsToSelector:@selector(checkADJustData)]) {
@@ -1110,6 +1117,9 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         NSInteger b = [dict[@"filmBrand"] integerValue];
         _filmBrand = (b == (NSInteger)L3DFilmBrandShenAI) ? L3DFilmBrandShenAI : L3DFilmBrand3DFan;
     }
+    if (dict[@"filmBrandConfirmed"] != nil) {
+        _filmBrandConfirmed = [dict[@"filmBrandConfirmed"] boolValue];
+    }
     if (dict[@"sourceFormat"]) _sourceFormat = (L3DSourceFormat)[dict[@"sourceFormat"] integerValue];
     if (dict[@"scaleMode"]) _scaleMode = (L3DScaleMode)[dict[@"scaleMode"] integerValue];
     if (dict[@"fullWidthZoom2x"] != nil) {
@@ -1150,6 +1160,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     NSDictionary *dict = @{
         @"prefsVersion": @(2),
         @"filmBrand": @(self.filmBrand),
+        @"filmBrandConfirmed": @(self.filmBrandConfirmed),
         @"sourceFormat": @(self.sourceFormat),
         @"scaleMode": @(self.scaleMode),
         @"fullWidthZoom2x": @(self.fullWidthZoom2x),
@@ -1938,8 +1949,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     if (!inputTexture || !drawable || !renderPassDescriptor) return NO;
     if (!forCalibMode && !self.isActive) return NO;
 
-    // Route to 深AI幻境 (ptcore.framework) backend when selected
-    if (!forCalibMode && self.filmBrand == L3DFilmBrandShenAI) {
+    // Route to 深AI幻境 (ptcore.framework) backend strictly based on session-latched brand
+    if (!forCalibMode && self.activeSessionFilmBrand == L3DFilmBrandShenAI) {
         return [self renderTextureWithPtCore:inputTexture
                                   toDrawable:drawable
                         renderPassDescriptor:renderPassDescriptor
@@ -2311,7 +2322,13 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         [[L3DDepthEngine shared] resetTemporalHistory];
         dispatch_async(self.eyeTrackQueue, ^{
             id<MTLDevice> dev = self.device ?: MTLCreateSystemDefaultDevice();
-            [self ensureInitializedWithDevice:dev];
+            if (self.activeSessionFilmBrand == L3DFilmBrandShenAI) {
+                [self.renderLock lock];
+                [self ensurePtCoreInitializedLocked];
+                [self.renderLock unlock];
+            } else {
+                [self ensureInitializedWithDevice:dev];
+            }
             if (self.sourceFormat == L3DSourceFormat2D && dev) {
                 [[L3DDepthEngine shared] prepareWithDevice:dev];
             }
@@ -2328,16 +2345,51 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     });
 }
 
-- (void)setFilmBrand:(L3DFilmBrand)filmBrand {
-    if (_filmBrand == filmBrand) return;
-    _filmBrand = filmBrand;
+- (BOOL)filmBrandRestartPending {
+    return (self.filmBrand != self.activeSessionFilmBrand);
+}
+
+- (BOOL)selectFilmBrand:(L3DFilmBrand)brand needsRestart:(BOOL * _Nullable)outNeedsRestart {
+    BOOL changed = (_filmBrand != brand);
+    BOOL firstConfirm = !_filmBrandConfirmed;
+    _filmBrand = brand;
+    _filmBrandConfirmed = YES;
+
+    // S3dapi.framework and ptcore.framework/FaceMeshIOSLib.framework share colliding
+    // TFLite/Eigen/OpenCV symbols and cannot safely hot-switch inside the same process.
+    BOOL sdkAlreadyLoaded = (self.isS3DReady || self.api != nil ||
+                             self.isPtCoreReady || _ptRenderer != NULL);
+    BOOL needsRestart = NO;
+    if (!sdkAlreadyLoaded) {
+        _activeSessionFilmBrand = brand;
+    } else if (brand != _activeSessionFilmBrand) {
+        needsRestart = YES;
+        if (self.displayFormat != L3DDisplayFormat2D) {
+            self.displayFormat = L3DDisplayFormat2D;
+        }
+    }
+
+    if (outNeedsRestart) {
+        *outNeedsRestart = needsRestart;
+    }
     _atomicMixDirty.store(true, std::memory_order_release);
     [self saveSharedPreferences];
-    [self updateEyeTrackingState];
-    L3DDiagLog(@"FilmBrand switched -> %ld (%@)", (long)filmBrand, [L3DEngine nameForFilmBrand:filmBrand]);
+    if (!needsRestart) {
+        [self updateEyeTrackingState];
+    }
+    if (changed || firstConfirm) {
+        L3DDiagLog(@"FilmBrand selected -> %ld (%@), activeSession=%ld, confirmed=1, needsRestart=%d",
+                   (long)brand, [L3DEngine nameForFilmBrand:brand],
+                   (long)_activeSessionFilmBrand, (int)needsRestart);
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
     });
+    return YES;
+}
+
+- (void)setFilmBrand:(L3DFilmBrand)filmBrand {
+    [self selectFilmBrand:filmBrand needsRestart:NULL];
 }
 
 - (void)setSourceFormat:(L3DSourceFormat)sourceFormat {
@@ -2489,7 +2541,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 - (void)updateEyeTrackingState {
-    BOOL shouldRun = (self.filmBrand == L3DFilmBrand3DFan &&
+    BOOL shouldRun = (self.activeSessionFilmBrand == L3DFilmBrand3DFan &&
                       self.eyeTrackingEnabled &&
                       self.displayFormat == L3DDisplayFormat3D &&
                       !self.isCalibrating);

@@ -170,7 +170,8 @@ static float sL3DVrFov = 80.0f;
 @property (nonatomic, strong) UISwitch *eyeTrackSwitch;
 @property (nonatomic, strong) UISwitch *eyeDistSwitch;
 @property (nonatomic, strong) UISwitch *eyeAlertSwitch;
-@property (nonatomic, strong) UISegmentedControl *filmBrandSeg;
+@property (nonatomic, strong) UIButton *filmBrandMenuBtn;
+@property (nonatomic, assign) BOOL didPromptInitialFilmBrand;
 @property (nonatomic, strong) UILabel *filmBrandHintLabel;
 @property (nonatomic, strong) UIButton *autoCalibBtn;
 @property (nonatomic, strong) UIButton *manualCalibBtn;
@@ -330,6 +331,10 @@ static float sL3DVrFov = 80.0f;
     [super viewDidAppear:animated];
     if (self.presentedViewController == nil && self.prevHostKeyWindow != nil) {
         [self restorePrevHostKeyWindowIfNeeded];
+    }
+    if (![L3DEngine shared].filmBrandConfirmed && !self.didPromptInitialFilmBrand && self.presentedViewController == nil) {
+        self.didPromptInitialFilmBrand = YES;
+        [self presentFilmBrandMenuForFirstTime:YES];
     }
 }
 
@@ -663,10 +668,13 @@ static float sL3DVrFov = 80.0f;
     UIStackView *s4 = nil;
     [self makeCardWithStack:&s4];
 
-    self.filmBrandSeg = [self addSegmentedTo:s4
-                                       title:@"选择裸眼 3D 膜 / 应用品牌（先选品牌再校准）"
-                                       items:@[@"3D饭 (立体通)", @"深AI幻境"]
-                                      action:@selector(onFilmBrandChanged:)];
+    self.filmBrandMenuBtn = [self makePillButton:@"3D 膜厂家：3D饭 (立体通)  ›"
+                                           color:[UIColor colorWithWhite:1.0 alpha:0.16]
+                                             tag:0
+                                          action:@selector(onOpenFilmBrandMenu)];
+    self.filmBrandMenuBtn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    self.filmBrandMenuBtn.titleLabel.minimumScaleFactor = 0.85;
+    [s4 addArrangedSubview:self.filmBrandMenuBtn];
 
     self.filmBrandHintLabel = [[UILabel alloc] init];
     self.filmBrandHintLabel.font = [UIFont systemFontOfSize:11];
@@ -714,21 +722,32 @@ static float sL3DVrFov = 80.0f;
 - (void)refreshFilmBrandUI {
     L3DEngine *e = [L3DEngine shared];
     BOOL isShenAI = (e.filmBrand == L3DFilmBrandShenAI);
-    if (self.filmBrandSeg.selectedSegmentIndex != (NSInteger)e.filmBrand) {
-        self.filmBrandSeg.selectedSegmentIndex = (NSInteger)e.filmBrand;
-    }
-    [self.manualCalibBtn setTitle:(isShenAI ? @"手动微调" : @"手动校准") forState:UIControlStateNormal];
-    self.autoCalibBtn.alpha = isShenAI ? 0.55 : 1.0;
-    if (isShenAI) {
-        BOOL hasParams = [e isCalibratedForBrand:L3DFilmBrandShenAI];
-        self.filmBrandHintLabel.text = hasParams
-            ? @"当前已选深AI幻境 (ptcore)：已同步官方校准参数，可点「手动微调」微调 xoffAdd/pitchAdd/decross。"
-            : @"当前已选深AI幻境 (ptcore)：请先在 深AI幻境 App 内完成官方校准，再点「官方同步」一键读取容器内参数。";
+    NSString *brandName = [L3DEngine nameForFilmBrand:e.filmBrand];
+    NSString *btnTitle = e.filmBrandRestartPending
+        ? [NSString stringWithFormat:@"3D 膜厂家：%@（需重启生效） ›", brandName]
+        : [NSString stringWithFormat:@"3D 膜厂家：%@  ›", brandName];
+    [self.filmBrandMenuBtn setTitle:btnTitle forState:UIControlStateNormal];
+
+    [self.manualCalibBtn setTitle:@"手动校准" forState:UIControlStateNormal];
+    self.autoCalibBtn.alpha = 1.0;
+
+    if (e.filmBrandRestartPending) {
+        self.filmBrandHintLabel.textColor = [UIColor colorWithRed:1.0 green:0.78 blue:0.32 alpha:1.0];
+        self.filmBrandHintLabel.text = [NSString stringWithFormat:@"已切换目标膜厂为 %@，当前进程仍运行 %@，请重启当前 App 使新膜厂生效。",
+                                        brandName, [L3DEngine nameForFilmBrand:e.activeSessionFilmBrand]];
     } else {
-        BOOL hasParams = [e isCalibratedForBrand:L3DFilmBrand3DFan];
-        self.filmBrandHintLabel.text = hasParams
-            ? @"当前已选 3D饭 (S3dapi)：已校准，支持内置自动/手动校准与官方 3D饭 同步。"
-            : @"当前已选 3D饭 (S3dapi)：未校准，可点「官方同步」拉取 3D饭 参数或直接内置校准。";
+        self.filmBrandHintLabel.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
+        if (isShenAI) {
+            BOOL hasParams = [e isCalibratedForBrand:L3DFilmBrandShenAI];
+            self.filmBrandHintLabel.text = hasParams
+                ? @"当前已选深AI幻境 (ptcore)：已校准，支持内置自动/手动校准与官方 深AI幻境 同步。"
+                : @"当前已选深AI幻境 (ptcore)：未校准，支持内置自动/手动校准，也可点「官方同步」读取官方参数。";
+        } else {
+            BOOL hasParams = [e isCalibratedForBrand:L3DFilmBrand3DFan];
+            self.filmBrandHintLabel.text = hasParams
+                ? @"当前已选 3D饭 (S3dapi)：已校准，支持内置自动/手动校准与官方 3D饭 同步。"
+                : @"当前已选 3D饭 (S3dapi)：未校准，可点「官方同步」拉取 3D饭 参数或直接内置校准。";
+        }
     }
 }
 
@@ -806,9 +825,11 @@ static float sL3DVrFov = 80.0f;
         self.vrControlsStack.hidden = !isPano;
     }
     [self refreshFilmBrandUI];
-    NSString *brandStr = [L3DEngine nameForFilmBrand:e.filmBrand];
+    NSString *brandStr = e.filmBrandRestartPending
+        ? [NSString stringWithFormat:@"%@(待重启)", [L3DEngine nameForFilmBrand:e.filmBrand]]
+        : [L3DEngine nameForFilmBrand:e.filmBrand];
     NSString *calibStr = e.isCalibrated ? @"已校准" : @"未校准";
-    NSString *eyeStr = (e.filmBrand == L3DFilmBrandShenAI)
+    NSString *eyeStr = (e.activeSessionFilmBrand == L3DFilmBrandShenAI)
         ? @"ptcore"
         : (!e.eyeTrackingEnabled ? @"关" : (e.eyeTrackStatus > 0 ? [NSString stringWithFormat:@"%dmm", e.eyeTrackStatus] : @"搜索中"));
     NSString *resStr = (e.lastInputWidth > 0)
@@ -992,11 +1013,53 @@ static float sL3DVrFov = 80.0f;
     }
 }
 
-- (void)onFilmBrandChanged:(UISegmentedControl *)seg {
-    L3DFilmBrand brand = (seg.selectedSegmentIndex == 1) ? L3DFilmBrandShenAI : L3DFilmBrand3DFan;
-    [L3DEngine shared].filmBrand = brand;
-    [self refreshFilmBrandUI];
-    [self refreshStatus];
+- (void)onOpenFilmBrandMenu {
+    [self presentFilmBrandMenuForFirstTime:NO];
+}
+
+- (void)presentFilmBrandMenuForFirstTime:(BOOL)isFirstTime {
+    if (!self.view.window || self.isBeingDismissed || self.presentedViewController != nil) return;
+    L3DEngine *e = [L3DEngine shared];
+    NSString *title = isFirstTime ? @"首次使用：选择 3D 膜厂家" : @"切换 3D 膜厂家";
+    NSString *message = isFirstTime
+        ? @"不同 3D 膜厂家使用独立的底层光栅与眼追 SDK，确定后将全局记住，后续可在校准区二级菜单切换。"
+        : @"不同 3D 膜厂家的底层 SDK 无法在同一进程内热切换；切换后需重启当前 App 生效。";
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
+                                                                message:message
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+
+    __weak L3DControlSheetVC *weakSelf = self;
+    void (^handlePick)(L3DFilmBrand) = ^(L3DFilmBrand chosen) {
+        BOOL needsRestart = NO;
+        [[L3DEngine shared] selectFilmBrand:chosen needsRestart:&needsRestart];
+        L3DControlSheetVC *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf syncFromEngine];
+        [strongSelf refreshStatus];
+        if (needsRestart) {
+            [strongSelf showAlert:@"已保存新 3D 膜配置"
+                          message:[NSString stringWithFormat:@"已切换为 %@。\n因不同膜厂底层 SDK 不能热切换，请重启当前 App 后生效。",
+                                   [L3DEngine nameForFilmBrand:chosen]]];
+        }
+    };
+
+    NSString *title3DFan = (!isFirstTime && e.filmBrand == L3DFilmBrand3DFan)
+        ? @"3D饭 / 立体通 (S3dapi) ✓"
+        : @"3D饭 / 立体通 (S3dapi)";
+    NSString *titleShenAI = (!isFirstTime && e.filmBrand == L3DFilmBrandShenAI)
+        ? @"深AI幻境 (ptcore) ✓"
+        : @"深AI幻境 (ptcore)";
+
+    [ac addAction:[UIAlertAction actionWithTitle:title3DFan style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        handlePick(L3DFilmBrand3DFan);
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:titleShenAI style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        handlePick(L3DFilmBrandShenAI);
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:(isFirstTime ? @"稍后再选" : @"取消")
+                                           style:UIAlertActionStyleCancel
+                                         handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)onOfficialSync {
@@ -1151,6 +1214,11 @@ static float sL3DVrFov = 80.0f;
 }
 
 - (void)onOpenAutoCalib {
+    if ([L3DEngine shared].filmBrandRestartPending) {
+        [self showAlert:@"请先重启当前 App"
+                message:@"您刚刚切换了 3D 膜厂家，请先完全关闭并重新打开当前 App 后再进入新膜厂校准，以避免底层库冲突。"];
+        return;
+    }
     if ([L3DEngine shared].filmBrand == L3DFilmBrandShenAI) {
         __weak L3DControlSheetVC *weakSelf = self;
         [self launchCalibrationSafelyWithBuilder:^UIViewController *{
@@ -1171,6 +1239,11 @@ static float sL3DVrFov = 80.0f;
 }
 
 - (void)onOpenManualCalib {
+    if ([L3DEngine shared].filmBrandRestartPending) {
+        [self showAlert:@"请先重启当前 App"
+                message:@"您刚刚切换了 3D 膜厂家，请先完全关闭并重新打开当前 App 后再进入新膜厂校准，以避免底层库冲突。"];
+        return;
+    }
     if ([L3DEngine shared].filmBrand == L3DFilmBrandShenAI) {
         __weak L3DControlSheetVC *weakSelf = self;
         [self launchCalibrationSafelyWithBuilder:^UIViewController *{
