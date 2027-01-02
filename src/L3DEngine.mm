@@ -87,14 +87,11 @@ static void swizzled_setActiveVideoMaxFrameDuration(AVCaptureDevice *self, SEL _
     ((void (*)(id, SEL, CMTime))orig_setActiveVideoMaxFrameDuration)(self, _cmd, dur);
 }
 
-// Reverse-landscape (UIInterfaceOrientationLandscapeLeft, front camera on RIGHT) exact 180-deg conjugation hook:
-// 1. Switch connection.videoOrientation to LandscapeLeft (4) with videoMirrored = YES so BlazeFace sees an upright face.
-// 2. Right after orig_VIDetectEyes_captureOutput updates EyeLocation, map (eyeX, eyeY, lx, ly, rx, ry) back by 180 deg
-//    into the physical LandscapeRight sensor frame (camW - x, camH - y) so S3DParam computes the exact physical
-//    lenticular phase on the 180-deg rotated OLED panel (paired with pre/post 180-deg conjugation in renderTexture:).
+// Reverse-landscape (UIInterfaceOrientationLandscapeLeft, front camera on RIGHT) camera orientation hook:
+// Switch connection.videoOrientation to LandscapeLeft (4) with videoMirrored = YES so BlazeFace sees an upright
+// mirrored selfie. EyeLocation coordinates are kept untouched; paired with S3DParam calibration symmetry in
+// syncReverseLandscapeCalibration:screenW:screenH: so lenticular interlacing stays 100% untouched.
 static IMP orig_VIDetectEyes_captureOutput = NULL;
-static double gLastTransformedEyeX = -1e9;
-static double gLastTransformedEyeY = -1e9;
 static void swizzled_VIDetectEyes_captureOutput(id self, SEL _cmd, AVCaptureOutput *output, CMSampleBufferRef sampleBuffer, AVCaptureConnection *connection) {
     BOOL reverseLand = L3DIsReverseLandscape();
     if (connection && connection.isVideoOrientationSupported) {
@@ -106,50 +103,12 @@ static void swizzled_VIDetectEyes_captureOutput(id self, SEL _cmd, AVCaptureOutp
             if (connection.isVideoMirroringSupported && !connection.isVideoMirrored) {
                 connection.videoMirrored = YES;
             }
-            gLastTransformedEyeX = -1e9;
-            gLastTransformedEyeY = -1e9;
             L3DDiagLog(@"VIDetectEyes connection orientation -> %@ (reverseLandscape=%d)",
                        reverseLand ? @"LandscapeLeft(180deg)" : @"LandscapeRight(0deg)", (int)reverseLand);
             return; // Skip single transition frame
         }
     }
     ((void (*)(id, SEL, id, CMSampleBufferRef, id))orig_VIDetectEyes_captureOutput)(self, _cmd, output, sampleBuffer, connection);
-
-    if (!reverseLand) {
-        gLastTransformedEyeX = -1e9;
-        gLastTransformedEyeY = -1e9;
-        return;
-    }
-    static Ivar eyeLocIvar = NULL;
-    static dispatch_once_t eyeLocIvarOnce;
-    dispatch_once(&eyeLocIvarOnce, ^{
-        eyeLocIvar = class_getInstanceVariable([self class], "_eyelocation");
-    });
-    if (!eyeLocIvar) return;
-    uint8_t *eyeLoc = *(uint8_t **)((uint8_t *)(__bridge void *)self + ivar_getOffset(eyeLocIvar));
-    if (!eyeLoc) return;
-    int32_t camH    = *(int32_t *)(eyeLoc + 0x40);
-    int32_t camW    = *(int32_t *)(eyeLoc + 0x44);
-    int32_t hasFace = *(int32_t *)(eyeLoc + 0x48);
-    if (hasFace >= 1 && camW > 0 && camH > 0 && camW <= 4096 && camH <= 4096) {
-        double *eyeX = (double *)(eyeLoc + 0x00);
-        double *eyeY = (double *)(eyeLoc + 0x08);
-        if (*eyeX != gLastTransformedEyeX || *eyeY != gLastTransformedEyeY) {
-            double *lx = (double *)(eyeLoc + 0x10);
-            double *ly = (double *)(eyeLoc + 0x18);
-            double *rx = (double *)(eyeLoc + 0x20);
-            double *ry = (double *)(eyeLoc + 0x28);
-            double oldLx = *lx, oldLy = *ly, oldRx = *rx, oldRy = *ry;
-            *eyeX = (double)camW - *eyeX;
-            *eyeY = (double)camH - *eyeY;
-            *lx   = (double)camW - oldRx;
-            *ly   = (double)camH - oldRy;
-            *rx   = (double)camW - oldLx;
-            *ry   = (double)camH - oldLy;
-            gLastTransformedEyeX = *eyeX;
-            gLastTransformedEyeY = *eyeY;
-        }
-    }
 }
 
 static void L3DInstallVIDetectEyesOrientationHook(void) {
@@ -207,46 +166,6 @@ kernel void l3d_boost_brightness(
 }
 )";
 
-// Exact 180-degree conjugation shaders for reverse landscape (UIInterfaceOrientationLandscapeLeft):
-// 1. l3d_rotate180: rotates full SBS/TB input 180 deg (simultaneously swaps L<->R or T<->B AND rotates each eye 180 deg).
-// 2. l3d_fullscreen_vert + l3d_flip180_frag: bit-exact integer-read 180 deg flip from offscreen woven texture to drawable.
-static const char *const kL3DReverseLandscapeMSL = R"(
-#include <metal_stdlib>
-using namespace metal;
-
-kernel void l3d_rotate180(
-    texture2d<float, access::read>  inTex  [[texture(0)]],
-    texture2d<float, access::write> outTex [[texture(1)]],
-    uint2                           gid    [[thread_position_in_grid]])
-{
-    uint w = outTex.get_width();
-    uint h = outTex.get_height();
-    if (gid.x >= w || gid.y >= h) return;
-    uint sx = min(inTex.get_width() - 1u, w - 1u - gid.x);
-    uint sy = min(inTex.get_height() - 1u, h - 1u - gid.y);
-    outTex.write(inTex.read(uint2(sx, sy)), gid);
-}
-
-vertex float4 l3d_fullscreen_vert(uint vid [[vertex_id]]) {
-    float2 pos[3] = {
-        float2(-1.0f, -1.0f),
-        float2( 3.0f, -1.0f),
-        float2(-1.0f,  3.0f)
-    };
-    return float4(pos[vid], 0.0f, 1.0f);
-}
-
-fragment float4 l3d_flip180_frag(
-    float4 pos [[position]],
-    texture2d<float, access::read> inTex [[texture(0)]])
-{
-    uint w = inTex.get_width();
-    uint h = inTex.get_height();
-    uint x = min(w - 1u, (uint)pos.x);
-    uint y = min(h - 1u, (uint)pos.y);
-    return inTex.read(uint2(w - 1u - x, h - 1u - y));
-}
-)";
 
 // Forward declaration for kernel-level video-only keep-awake player (works in LiveContainer even when front camera blocks Attention Awareness!)
 static void L3DSyncKeepAwakeMediaAssertion(BOOL wantActive);
@@ -585,12 +504,6 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 @property (nonatomic, strong, nullable) id<MTLTexture> zoom2xTexture;
 @property (nonatomic, strong, nullable) id<MTLComputePipelineState> boostPipeline;
 @property (nonatomic, strong, nullable) id<MTLTexture> boostTexture;
-@property (nonatomic, strong, nullable) id<MTLLibrary> reverseLibrary;
-@property (nonatomic, strong, nullable) id<MTLComputePipelineState> reverseRotatePipeline;
-@property (nonatomic, strong, nullable) id<MTLRenderPipelineState> reverseFlipPipeline;
-@property (nonatomic, assign) MTLPixelFormat reverseFlipPipelineFormat;
-@property (nonatomic, strong, nullable) id<MTLTexture> reverseInTexture;
-@property (nonatomic, strong, nullable) id<MTLTexture> reverseOutTexture;
 @property (nonatomic, assign) float lastAppliedScaleFactor;
 @property (nonatomic, strong) NSLock *renderLock;
 @property (nonatomic, strong) dispatch_queue_t eyeTrackQueue;
@@ -636,6 +549,14 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     CGFloat _savedScreenBrightness;
     BOOL _loggedMissingCameraUsageDesc;
     BOOL _loggedDepthWarmupSkip;
+    // Reverse-landscape S3DParam eye-tracking & phase calibration snapshot
+    void *_revCalibParamPtr;
+    double _origCameraX;
+    double _origCameraY;
+    double _origHDistMvFix;
+    double _origUserMove;
+    int32_t _origModxy0;
+    BOOL _appliedReverseCalib;
 }
 
 + (instancetype)shared {
@@ -1129,6 +1050,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         self.lastOrientation = -1;
         self.lastInType = -1;
         self.eyeTrackStatus = 0;
+        self->_revCalibParamPtr = NULL;
+        self->_appliedReverseCalib = NO;
         self->_atomicMixDirty.store(true);
         if (oldApi) {
             if ([oldApi respondsToSelector:@selector(closeDetectEyes)]) {
@@ -1408,118 +1331,143 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     return self.boostTexture;
 }
 
-- (nullable id<MTLCommandQueue>)s3dapiCommandQueue {
-    if (!self.api) return nil;
-    Ivar m3dIvar = class_getInstanceVariable([self.api class], "_iOSMetal3D");
-    if (!m3dIvar) return nil;
-    id m3d = object_getIvar(self.api, m3dIvar);
-    if (!m3d) return nil;
-    Ivar drawIvar = class_getInstanceVariable([m3d class], "_MetalDraw");
-    if (!drawIvar) return nil;
-    id draw = object_getIvar(m3d, drawIvar);
-    if (!draw) return nil;
-    Ivar qIvar = class_getInstanceVariable([draw class], "_CommandQueue");
-    if (!qIvar) return nil;
-    id q = object_getIvar(draw, qIvar);
-    return [q conformsToProtocol:@protocol(MTLCommandQueue)] ? (id<MTLCommandQueue>)q : nil;
-}
+// Exact 180-deg reverse-landscape eye-tracking & calibration parameter symmetry (leaves lenticular interlacing 100% untouched).
+// Verified against S3dapi.framework (S3DParam::CalcTempPara / GetMovex) and v3dstar.metallib (Mould3DLEDNEW202502):
+//   offsetx_rev == -offsetx_norm + Delta_geom (mod P_curr)
+//   CameraX_rev = -CameraX, CameraY_rev = -CameraY, HDistMvFix_rev = -HDistMvFix
+//   UserMove_rev = frac(-UserMove_orig + Delta_geom / P_curr) + 1.0
+//   modxy0_rev = modxy0_orig ^ ((screenW - screenH) & 1)
+- (void)syncReverseLandscapeCalibration:(BOOL)reverseActive
+                                screenW:(int)screenW
+                                screenH:(int)screenH {
+    if (!self.api) return;
+    static Ivar s3dParamIvar = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        s3dParamIvar = class_getInstanceVariable([self.api class], "_s3dParam");
+    });
+    if (!s3dParamIvar) return;
+    uint8_t *p = *(uint8_t **)((uint8_t *)(__bridge void *)self.api + ivar_getOffset(s3dParamIvar));
+    if (!p) return;
 
-- (BOOL)ensureReverseLandscapePipelinesForDevice:(id<MTLDevice>)device pixelFormat:(MTLPixelFormat)fmt {
-    if (!device) return NO;
-    if (!self.reverseLibrary || self.reverseLibrary.device != device) {
-        NSError *err = nil;
-        NSString *srcStr = [NSString stringWithUTF8String:kL3DReverseLandscapeMSL];
-        self.reverseLibrary = [device newLibraryWithSource:srcStr options:nil error:&err];
-        self.reverseRotatePipeline = nil;
-        self.reverseFlipPipeline = nil;
-        self.reverseFlipPipelineFormat = MTLPixelFormatInvalid;
-        if (!self.reverseLibrary) {
-            L3DDiagLog(@"Failed to compile reverse-landscape MSL: %@", err.localizedDescription);
-            return NO;
+    uint8_t *s3dPhone  = *(uint8_t **)(p + 0xd8);
+    uint8_t *showPhone = *(uint8_t **)(p + 0xe0);
+    double  *camXPtr   = (double *)(p + 0x70);
+    double  *camYPtr   = (double *)(p + 0x78);
+    double  *hdistPtr  = (double *)(p + 0x88);
+    double  *uMovePtr  = (double *)(p + 0x220);
+    double  *eyeMvPtr  = (double *)(p + 0x250);
+    int32_t *modxyPtr  = s3dPhone ? (int32_t *)(s3dPhone + 0x1c0) : (int32_t *)(p + 0x48);
+
+    if (p != _revCalibParamPtr) {
+        double cx = *camXPtr, cy = *camYPtr, hd = *hdistPtr, um = *uMovePtr;
+        if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(hd) || !std::isfinite(um)) return;
+        if (fabs(cx) > 300.0 || fabs(cy) > 300.0) return;
+        _revCalibParamPtr    = p;
+        _origCameraX         = cx;
+        _origCameraY         = cy;
+        _origHDistMvFix      = hd;
+        _origUserMove        = um;
+        _origModxy0          = *modxyPtr;
+        _appliedReverseCalib = NO;
+    }
+
+    if (!reverseActive) {
+        if (_appliedReverseCalib) {
+            *camXPtr  = _origCameraX;
+            *camYPtr  = _origCameraY;
+            *hdistPtr = _origHDistMvFix;
+            *uMovePtr = _origUserMove;
+            *modxyPtr = _origModxy0;
+            *eyeMvPtr = 0.0; // Clear stale reverse mEyeMoveX & bypass 0.05px deadzone
+            _appliedReverseCalib = NO;
+            L3DDiagLog(@"Reverse-landscape eye-tracking calibration -> RESTORED (camX=%.2f camY=%.2f um=%.5f)",
+                       _origCameraX, _origCameraY, _origUserMove);
+        } else {
+            _origCameraX    = *camXPtr;
+            _origCameraY    = *camYPtr;
+            _origHDistMvFix = *hdistPtr;
+            _origUserMove   = *uMovePtr;
+            _origModxy0     = *modxyPtr;
+        }
+        return;
+    }
+
+    // 1. Predict exact P_curr that S3DParam::CalcTempPara will compute on this frame
+    double mCover0 = *(double *)(p + 0x1d8);
+    double mD      = *(double *)(p + 0x40);
+    double mBestL  = *(double *)(p + 0x298);
+    double mIPD    = *(double *)(p + 0x170);
+    double mFovVGA = *(double *)(p + 0x80);
+    double mCurrL  = *(double *)(p + 0x180);
+    if (mCover0 < 0.5 || mBestL < 10.0) return;
+
+    double currL = (mCurrL > 10.0) ? mCurrL : mBestL;
+    uint8_t *el = *(uint8_t **)(p + 0x118);
+    if (el) {
+        int32_t hasFace  = *(int32_t *)(el + 0x48);
+        uint8_t isAdjust = *(uint8_t *)(el + 0x4c);
+        double  eyeDist  = *(double *)(el + 0x30);
+        if (hasFace >= 1) {
+            if (isAdjust == 1) {
+                currL = mBestL;
+            } else if (eyeDist > 1e-3 && mFovVGA > 1e-6) {
+                currL = (mIPD * (640.0 / eyeDist)) / mFovVGA;
+            }
         }
     }
-    if (!self.reverseRotatePipeline) {
-        NSError *err = nil;
-        id<MTLFunction> rotFn = [self.reverseLibrary newFunctionWithName:@"l3d_rotate180"];
-        if (!rotFn) return NO;
-        self.reverseRotatePipeline = [device newComputePipelineStateWithFunction:rotFn error:&err];
-        if (!self.reverseRotatePipeline) {
-            L3DDiagLog(@"Failed to build reverseRotatePipeline: %@", err.localizedDescription);
-            return NO;
+    double pBest = mCover0 * (mBestL + mD) / mBestL;
+    double pCurr = (currL > 1.0) ? (mCover0 * (currL + mD) / currL) : pBest;
+    if (pCurr < 0.1) pCurr = pBest;
+
+    // 2. Exact shader cotB = 3.0 * (mCot + mCotFix / 3.0)
+    double mCot    = *(double *)(p + 0x1c0);
+    double mCotFix = *(double *)(p + 0x190);
+    double cotB    = 3.0 * mCot + mCotFix;
+
+    // 3. Exact geometric phase offset Delta_geom (in pixels) for full physical screen (screenW x screenH)
+    const char *f0Code = s3dPhone ? *(const char **)(s3dPhone + 0x1e0)
+                                  : (showPhone ? *(const char **)(showPhone + 0x78) : NULL);
+    BOOL isOldLEDNew = (f0Code && strcmp(f0Code, "Mould3DLEDNEW") == 0);
+    double deltaGeom = 0.0;
+    if (!isOldLEDNew) {
+        deltaGeom = (cotB >= 1.0)
+            ? (cotB * (double)(screenH - 1) - (double)(screenW - 1) - 0.5 * cotB)
+            : (cotB * (double)(screenH - 1) - (double)(screenW - 1) + 0.5);
+    } else {
+        int32_t plusMode = *(int32_t *)(p + 0x234);
+        double ratio = *(double *)(p + 0x50);
+        if (plusMode >= 1) {
+            float dL = (float)(currL - mBestL);
+            if (dL > 500.0f) dL = 500.0f;
+            if (dL < 0.0f)   dL = 0.0f;
+            double rMax = *(double *)(p + 0x58);
+            double rMin = *(double *)(p + 0x60);
+            ratio = rMin + (rMax - rMin) * ((double)dL / 500.0);
         }
+        deltaGeom = (cotB >= 1.0)
+            ? (cotB * (double)(screenH - 1) - (double)(screenW - 1) - 2.0 * cotB + 1.5 * cotB * ratio)
+            : (cotB * (double)(screenH - 1) - (double)(screenW - 1) - (2.0 / cotB) * (1.0 - ratio) + 0.5 * ratio);
     }
-    if (!self.reverseFlipPipeline || self.reverseFlipPipelineFormat != fmt) {
-        NSError *err = nil;
-        id<MTLFunction> vertFn = [self.reverseLibrary newFunctionWithName:@"l3d_fullscreen_vert"];
-        id<MTLFunction> fragFn = [self.reverseLibrary newFunctionWithName:@"l3d_flip180_frag"];
-        if (!vertFn || !fragFn) return NO;
-        MTLRenderPipelineDescriptor *rpDesc = [[MTLRenderPipelineDescriptor alloc] init];
-        rpDesc.vertexFunction = vertFn;
-        rpDesc.fragmentFunction = fragFn;
-        rpDesc.colorAttachments[0].pixelFormat = fmt;
-        self.reverseFlipPipeline = [device newRenderPipelineStateWithDescriptor:rpDesc error:&err];
-        if (!self.reverseFlipPipeline) {
-            L3DDiagLog(@"Failed to build reverseFlipPipeline (fmt=%lu): %@", (unsigned long)fmt, err.localizedDescription);
-            return NO;
-        }
-        self.reverseFlipPipelineFormat = fmt;
+
+    // 4. Wrap UserMove into [1.0, 2.0) so ParaUniforms.offsetx stays strictly positive
+    double rawUM = -_origUserMove + deltaGeom / pCurr;
+    double revUM = (rawUM - floor(rawUM)) + 1.0;
+
+    // 5. Apply exact reverse-landscape S3DParam eye-tracking & phase calibration
+    *camXPtr  = -_origCameraX;
+    *camYPtr  = -_origCameraY;
+    *hdistPtr = -_origHDistMvFix;
+    *uMovePtr = revUM;
+    if (((screenW - screenH) & 1) != 0) {
+        *modxyPtr = _origModxy0 ^ 1;
     }
-    return YES;
-}
-
-- (nullable id<MTLTexture>)rotate180InputTexture:(id<MTLTexture>)srcTex
-                                          device:(id<MTLDevice>)device
-                                           queue:(nullable id<MTLCommandQueue>)s3dQueue {
-    if (!srcTex || !device || !self.reverseRotatePipeline) return nil;
-    if (!(srcTex.usage & MTLTextureUsageShaderRead)) return nil;
-    NSUInteger w = srcTex.width;
-    NSUInteger h = srcTex.height;
-    if (w < 2 || h < 2) return nil;
-
-    MTLPixelFormat outFmt = srcTex.pixelFormat;
-    if (outFmt == MTLPixelFormatBGRA8Unorm_sRGB) outFmt = MTLPixelFormatBGRA8Unorm;
-    else if (outFmt == MTLPixelFormatRGBA8Unorm_sRGB) outFmt = MTLPixelFormatRGBA8Unorm;
-
-    if (!self.reverseInTexture ||
-        self.reverseInTexture.width != w ||
-        self.reverseInTexture.height != h ||
-        self.reverseInTexture.pixelFormat != outFmt ||
-        self.reverseInTexture.device != device) {
-        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:outFmt
-                                                                                        width:w
-                                                                                       height:h
-                                                                                    mipmapped:NO];
-        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-        desc.storageMode = MTLStorageModePrivate;
-        self.reverseInTexture = [device newTextureWithDescriptor:desc];
+    if (!_appliedReverseCalib) {
+        *eyeMvPtr = 0.0;
+        _appliedReverseCalib = YES;
+        L3DDiagLog(@"Reverse-landscape eye-tracking calibration -> ACTIVE (camX=%.2f camY=%.2f hd=%.3f cotB=%.5f pCurr=%.5f revUM=%.5f)",
+                   *camXPtr, *camYPtr, *hdistPtr, cotB, pCurr, revUM);
     }
-    if (!self.reverseInTexture) return nil;
-
-    BOOL usingS3DQueue = (s3dQueue != nil && s3dQueue.device == device);
-    id<MTLCommandQueue> q = usingS3DQueue ? s3dQueue : self.swapBlitQueue;
-    if (!q || q.device != device) {
-        self.swapBlitQueue = [device newCommandQueue];
-        q = self.swapBlitQueue;
-        usingS3DQueue = NO;
-    }
-    if (!q) return nil;
-
-    id<MTLCommandBuffer> cb = [q commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    if (!cb || !enc) return nil;
-    [enc setComputePipelineState:self.reverseRotatePipeline];
-    [enc setTexture:srcTex atIndex:0];
-    [enc setTexture:self.reverseInTexture atIndex:1];
-    NSUInteger tw = MIN((NSUInteger)16, MAX((NSUInteger)1, self.reverseRotatePipeline.threadExecutionWidth));
-    NSUInteger th = MIN((NSUInteger)16, MAX((NSUInteger)1, self.reverseRotatePipeline.maxTotalThreadsPerThreadgroup / tw));
-    [enc dispatchThreadgroups:MTLSizeMake((w + tw - 1) / tw, (h + th - 1) / th, 1)
-        threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
-    [enc endEncoding];
-    [cb commit];
-    if (!usingS3DQueue) {
-        [cb waitUntilCompleted];
-    }
-    return self.reverseInTexture;
 }
 
 - (BOOL)renderTexture:(id<MTLTexture>)inputTexture
@@ -1694,6 +1642,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         self.isS3DReady = NO;
         self.mixParamsValid = NO;
         self.lastConfiguredPixelFormat = MTLPixelFormatInvalid;
+        _revCalibParamPtr = NULL;
+        _appliedReverseCalib = NO;
         [self.renderLock unlock];
         if (oldApi) {
             dispatch_async(self.eyeTrackQueue, ^{
@@ -1816,86 +1766,19 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     }
 
     id<MTLTexture> screenshotTex = texToRender;
-    BOOL useReverseConjugation = (!forCalibMode && isLandscape && L3DIsReverseLandscape());
+    BOOL reverseCalibActive = (!forCalibMode && isLandscape && L3DIsReverseLandscape());
+    [self syncReverseLandscapeCalibration:reverseCalibActive screenW:screenW screenH:screenH];
 
     int res = -1;
     @try {
-        if (useReverseConjugation && [self ensureReverseLandscapePipelinesForDevice:dev pixelFormat:fmt]) {
-            id<MTLCommandQueue> s3dQueue = [self s3dapiCommandQueue];
-            id<MTLTexture> rotIn = [self rotate180InputTexture:texToRender device:dev queue:s3dQueue];
-
-            if (!self.reverseOutTexture ||
-                self.reverseOutTexture.width != (NSUInteger)drawW ||
-                self.reverseOutTexture.height != (NSUInteger)drawH ||
-                self.reverseOutTexture.pixelFormat != fmt ||
-                self.reverseOutTexture.device != dev) {
-                MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
-                                                                                                width:(NSUInteger)drawW
-                                                                                               height:(NSUInteger)drawH
-                                                                                            mipmapped:NO];
-                desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-                desc.storageMode = MTLStorageModePrivate;
-                self.reverseOutTexture = [dev newTextureWithDescriptor:desc];
-            }
-
-            if (rotIn && self.reverseOutTexture) {
-                MTLRenderPassDescriptor *weaveRpd = [rpd copy];
-                weaveRpd.colorAttachments[0].texture = self.reverseOutTexture;
-                weaveRpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-                weaveRpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-                weaveRpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
-
-                int weaveViewX = MAX(0, drawW - (viewX + renderViewW));
-                int weaveViewY = MAX(0, drawH - (viewY + viewH));
-
-                // Pass drawable=nil so S3dapi weaves into reverseOutTexture without presenting prematurely.
-                [self.api setDrawable:nil renderPassDescriptor:weaveRpd];
-                res = [self.api RenderByTextureId:rotIn
-                                      inTextureType:inType
-                                              viewX:weaveViewX
-                                              viewY:weaveViewY
-                                              viewW:renderViewW
-                                              viewH:viewH];
-                [self.api setDrawable:nil renderPassDescriptor:nil];
-
-                if (res >= 0) {
-                    // Re-fetch S3dapi's own command queue (guaranteed initialized after RenderByTextureId:) for strict FIFO ordering.
-                    id<MTLCommandQueue> presentQueue = [self s3dapiCommandQueue] ?: self.swapBlitQueue;
-                    if (!presentQueue || presentQueue.device != dev) {
-                        self.swapBlitQueue = [dev newCommandQueue];
-                        presentQueue = self.swapBlitQueue;
-                    }
-                    MTLRenderPassDescriptor *presentRpd = [MTLRenderPassDescriptor renderPassDescriptor];
-                    presentRpd.colorAttachments[0].texture = rpd.colorAttachments[0].texture;
-                    presentRpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-                    presentRpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-
-                    id<MTLCommandBuffer> cb = [presentQueue commandBuffer];
-                    id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:presentRpd];
-                    if (cb && renc) {
-                        [renc setRenderPipelineState:self.reverseFlipPipeline];
-                        [renc setFragmentTexture:self.reverseOutTexture atIndex:0];
-                        [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                        [renc endEncoding];
-                        [cb presentDrawable:drawable];
-                        [cb commit];
-                    } else {
-                        res = -1;
-                    }
-                }
-            }
-        }
-
-        if (res < 0 && !useReverseConjugation) {
-            [self.api setDrawable:drawable renderPassDescriptor:rpd];
-            res = [self.api RenderByTextureId:texToRender
-                                  inTextureType:inType
-                                          viewX:viewX
-                                          viewY:viewY
-                                          viewW:renderViewW
-                                          viewH:viewH];
-            [self.api setDrawable:nil renderPassDescriptor:nil];
-        }
+        [self.api setDrawable:drawable renderPassDescriptor:rpd];
+        res = [self.api RenderByTextureId:texToRender
+                              inTextureType:inType
+                                      viewX:viewX
+                                      viewY:viewY
+                                      viewW:renderViewW
+                                      viewH:viewH];
+        [self.api setDrawable:nil renderPassDescriptor:nil];
     } @catch (NSException *ex) {
         L3DDiagLog(@"RenderByTextureId exception: %@ (%@)", ex.name, ex.reason);
         res = -1;
