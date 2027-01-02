@@ -702,8 +702,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         }
         if (auth != AVAuthorizationStatusAuthorized) return;
         id<L3DMS3DApiProtocol> api = self.calibApi;
-        if (api && [api respondsToSelector:@selector(openDetectEyes)]) {
-            [api openDetectEyes];
+        if (api && L3DOpenDetectEyesSafely(api)) {
             L3DDiagLog(@"ManualCalib live eye tracking started (openDetectEyes)");
         }
     });

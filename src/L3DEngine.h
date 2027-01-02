@@ -7,7 +7,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-#define L3D_MODULE_VERSION @"v1.0.5"
+#define L3D_MODULE_VERSION @"v1.0.6"
 
 // Supported naked-eye 3D film / SDK brands (select brand first before calibration/sync)
 typedef NS_ENUM(NSInteger, L3DFilmBrand) {
@@ -49,6 +49,7 @@ extern NSNotificationName const L3DEngineEyeStatusDidChangeNotification;
 // Thread-safe physical screen orientation query (uses UIWindowScene.interfaceOrientation cache)
 BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH);
 void L3DRefreshCachedScreenOrientation(void);
+BOOL L3DOpenDetectEyesSafely(id _Nullable api);
 
 @interface L3DEngine : NSObject
 

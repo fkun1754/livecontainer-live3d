@@ -1,6 +1,7 @@
 #import "L3DFloatingUI.h"
 #import "L3DEngine.h"
 #import "L3DCalibrationVC.h"
+#import "L3DShenAICalibrationVC.h"
 #import "L3DConnectSync.h"
 #import "L3DPathAndHooks.h"
 
@@ -1151,15 +1152,17 @@ static float sL3DVrFov = 80.0f;
 
 - (void)onOpenAutoCalib {
     if ([L3DEngine shared].filmBrand == L3DFilmBrandShenAI) {
-        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"深AI幻境需使用官方校准"
-                                                                    message:@"深AI幻境采用普天未来 ptcore 光栅模型及 ChArUco 镜面支架标定，与 3D饭 自动校准算法不通用。请先在 深AI幻境 App 内完成官方校准，再点「官方同步」读取参数。"
-                                                             preferredStyle:UIAlertControllerStyleAlert];
         __weak L3DControlSheetVC *weakSelf = self;
-        [ac addAction:[UIAlertAction actionWithTitle:@"立即官方同步" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-            [weakSelf onOfficialSync];
-        }]];
-        [ac addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleCancel handler:nil]];
-        [self presentViewController:ac animated:YES completion:nil];
+        [self launchCalibrationSafelyWithBuilder:^UIViewController *{
+            L3DShenAIAutoCalibVC *vc = [[L3DShenAIAutoCalibVC alloc] init];
+            vc.onFinished = ^(BOOL saved) {
+                L3DControlSheetVC *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf restorePrevHostKeyWindowIfNeeded];
+                [strongSelf refreshStatus];
+            };
+            return vc;
+        }];
         return;
     }
     [self launchCalibrationSafelyWithBuilder:^UIViewController *{
@@ -1169,44 +1172,17 @@ static float sL3DVrFov = 80.0f;
 
 - (void)onOpenManualCalib {
     if ([L3DEngine shared].filmBrand == L3DFilmBrandShenAI) {
-        NSDictionary *pt = [[L3DEngine shared] readShenAIParamsDict];
-        if (!pt) {
-            [self showAlert:@"尚未同步深AI幻境参数" message:@"请先点击「官方同步」读取深AI幻境基础光栅参数后，再进行手动微调。"];
-            return;
-        }
-        double curXoff = [pt[@"xoffAdd"] doubleValue];
-        double curPitch = [pt[@"pitchAdd"] doubleValue];
-        double curDecross = [pt[@"decross"] doubleValue];
-        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"深AI幻境 手动微调"
-                                                                    message:@"已读取当前已保存参数，可直接微调相位 (xoffAdd)、节距 (pitchAdd) 与去串扰 (decross 0~1)："
-                                                             preferredStyle:UIAlertControllerStyleAlert];
-        [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-            tf.placeholder = @"xoffAdd (相位微调，默认 0)";
-            tf.text = [NSString stringWithFormat:@"%.4f", curXoff];
-            tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
-        }];
-        [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-            tf.placeholder = @"pitchAdd (节距微调，默认 0)";
-            tf.text = [NSString stringWithFormat:@"%.6f", curPitch];
-            tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
-        }];
-        [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-            tf.placeholder = @"decross (去串扰 0.0~1.0)";
-            tf.text = [NSString stringWithFormat:@"%.3f", curDecross];
-            tf.keyboardType = UIKeyboardTypeDecimalPad;
-        }];
-        [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
         __weak L3DControlSheetVC *weakSelf = self;
-        [ac addAction:[UIAlertAction actionWithTitle:@"保存并生效" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-            double xoff = [ac.textFields[0].text doubleValue];
-            double pitch = [ac.textFields[1].text doubleValue];
-            double decross = [ac.textFields[2].text doubleValue];
-            BOOL ok = [[L3DEngine shared] updateShenAIFineTuneXoffAdd:xoff pitchAdd:pitch decross:decross];
-            [weakSelf refreshStatus];
-            [weakSelf showAlert:(ok ? @"微调已保存" : @"保存失败")
-                        message:(ok ? [NSString stringWithFormat:@"xoffAdd=%.4f, pitchAdd=%.6f, decross=%.3f", xoff, pitch, decross] : @"写入 ptcore_params.json 失败。")];
-        }]];
-        [self presentViewController:ac animated:YES completion:nil];
+        [self launchCalibrationSafelyWithBuilder:^UIViewController *{
+            L3DShenAIManualCalibVC *vc = [[L3DShenAIManualCalibVC alloc] init];
+            vc.onFinished = ^(BOOL saved) {
+                L3DControlSheetVC *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf restorePrevHostKeyWindowIfNeeded];
+                [strongSelf refreshStatus];
+            };
+            return vc;
+        }];
         return;
     }
     [self launchCalibrationSafelyWithBuilder:^UIViewController *{

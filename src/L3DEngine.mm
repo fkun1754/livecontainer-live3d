@@ -89,39 +89,75 @@ static void swizzled_setActiveVideoMaxFrameDuration(AVCaptureDevice *self, SEL _
     ((void (*)(id, SEL, CMTime))orig_setActiveVideoMaxFrameDuration)(self, _cmd, dur);
 }
 
+BOOL L3DOpenDetectEyesSafely(id _Nullable api) {
+    if (!api || ![api respondsToSelector:@selector(openDetectEyes)]) return NO;
+    tlsInOpenDetectEyes = YES;
+    BOOL openedOk = NO;
+    @try {
+        try {
+            [(id<L3DMS3DApiProtocol>)api openDetectEyes];
+            openedOk = YES;
+        } catch (const std::exception &e) {
+            L3DDiagLog(@"openDetectEyes C++ exception: %s", e.what());
+        } catch (...) {
+            L3DDiagLog(@"openDetectEyes unknown C++ exception");
+        }
+    } @catch (NSException *ex) {
+        L3DDiagLog(@"openDetectEyes NSException: %@ (%@)", ex.name, ex.reason);
+    }
+    tlsInOpenDetectEyes = NO;
+    return openedOk;
+}
+
 // Reverse-landscape (UIInterfaceOrientationLandscapeLeft, front camera on RIGHT) camera orientation hook:
-// Switch connection.videoOrientation to LandscapeLeft (4) with videoMirrored = YES so BlazeFace sees an upright
-// mirrored selfie. EyeLocation coordinates are kept untouched; paired with S3DParam calibration symmetry in
-// syncReverseLandscapeCalibration:screenW:screenH: so lenticular interlacing stays 100% untouched.
+// Only mutates connection.videoOrientation when entering reverse landscape (LandscapeLeft) or restoring
+// from a previous reverse-landscape switch (LandscapeRight), leaving normal landscape/portrait 100% untouched.
 static IMP orig_VIDetectEyes_captureOutput = NULL;
 static std::atomic<int> gVIDetectEyesExceptionCount{0};
+static std::atomic<uint64_t> gVIDetectEyesFrameCount{0};
+static std::atomic<bool> gVIDetectEyesOverrodeOrientation{false};
 static void swizzled_VIDetectEyes_captureOutput(id self, SEL _cmd, AVCaptureOutput *output, CMSampleBufferRef sampleBuffer, AVCaptureConnection *connection) {
     if (!sampleBuffer) return;
     BOOL reverseLand = L3DIsReverseLandscape();
     if (connection && connection.isVideoOrientationSupported) {
-        AVCaptureVideoOrientation desired = reverseLand
-            ? AVCaptureVideoOrientationLandscapeLeft
-            : AVCaptureVideoOrientationLandscapeRight;
-        if (connection.videoOrientation != desired) {
-            BOOL wasMirrored = connection.isVideoMirroringSupported ? connection.isVideoMirrored : NO;
-            connection.videoOrientation = desired;
-            if (connection.isVideoMirroringSupported) {
-                if (connection.automaticallyAdjustsVideoMirroring) {
-                    connection.automaticallyAdjustsVideoMirroring = NO;
+        if (reverseLand) {
+            if (connection.videoOrientation != AVCaptureVideoOrientationLandscapeLeft) {
+                BOOL wasMirrored = connection.isVideoMirroringSupported ? connection.isVideoMirrored : YES;
+                connection.videoOrientation = AVCaptureVideoOrientationLandscapeLeft;
+                if (connection.isVideoMirroringSupported) {
+                    if (connection.automaticallyAdjustsVideoMirroring) {
+                        connection.automaticallyAdjustsVideoMirroring = NO;
+                    }
+                    connection.videoMirrored = wasMirrored;
                 }
-                connection.videoMirrored = wasMirrored;
+                gVIDetectEyesOverrodeOrientation.store(true, std::memory_order_release);
+                L3DDiagLog(@"VIDetectEyes connection orientation -> LandscapeLeft(180deg) (mirrored=%d)", (int)wasMirrored);
+                return; // Skip single transition frame
             }
-            L3DDiagLog(@"VIDetectEyes connection orientation -> %@ (reverseLandscape=%d mirrored=%d)",
-                       reverseLand ? @"LandscapeLeft(180deg)" : @"LandscapeRight(0deg)", (int)reverseLand, (int)wasMirrored);
-            return; // Skip single transition frame
+        } else if (gVIDetectEyesOverrodeOrientation.load(std::memory_order_acquire)) {
+            if (connection.videoOrientation != AVCaptureVideoOrientationLandscapeRight) {
+                BOOL wasMirrored = connection.isVideoMirroringSupported ? connection.isVideoMirrored : YES;
+                connection.videoOrientation = AVCaptureVideoOrientationLandscapeRight;
+                if (connection.isVideoMirroringSupported) {
+                    if (connection.automaticallyAdjustsVideoMirroring) {
+                        connection.automaticallyAdjustsVideoMirroring = NO;
+                    }
+                    connection.videoMirrored = wasMirrored;
+                }
+                L3DDiagLog(@"VIDetectEyes connection orientation -> LandscapeRight(0deg) restored (mirrored=%d)", (int)wasMirrored);
+                gVIDetectEyesOverrodeOrientation.store(false, std::memory_order_release);
+                return; // Skip single transition frame
+            }
+            gVIDetectEyesOverrodeOrientation.store(false, std::memory_order_release);
         }
     }
-    // Guard against portrait/invalid transition frames that trigger cv::warpAffine crash inside DetectEyes2::DetectProcess
+    // Guard only against genuinely tiny/corrupt frames (never drop valid portrait or rotated frames)
     CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
+    size_t pbW = 0, pbH = 0;
     if (pb) {
-        size_t w = CVPixelBufferGetWidth(pb);
-        size_t h = CVPixelBufferGetHeight(pb);
-        if (w < 160 || h < 120 || w < h) {
+        pbW = CVPixelBufferGetWidth(pb);
+        pbH = CVPixelBufferGetHeight(pb);
+        if (pbW < 160 || pbH < 120) {
             return;
         }
     }
@@ -144,6 +180,32 @@ static void swizzled_VIDetectEyes_captureOutput(id self, SEL _cmd, AVCaptureOutp
         if (n <= 5) {
             L3DDiagLog(@"VIDetectEyes NSException caught (#%d): %@ (%@)", n, ex.name, ex.reason);
         }
+    }
+
+    uint64_t fc = gVIDetectEyesFrameCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (fc == 1 || fc == 45) {
+        static Ivar ivDetect = NULL, ivDev = NULL, ivOri = NULL, ivNoFind = NULL, ivEyeLoc = NULL;
+        static dispatch_once_t ivOnce;
+        dispatch_once(&ivOnce, ^{
+            Class c = [self class];
+            ivDetect = class_getInstanceVariable(c, "_detectEyes");
+            ivDev    = class_getInstanceVariable(c, "deviceF");
+            ivOri    = class_getInstanceVariable(c, "_oriention");
+            ivNoFind = class_getInstanceVariable(c, "_NoFindNum");
+            ivEyeLoc = class_getInstanceVariable(c, "_eyelocation");
+        });
+        uint8_t *base = (uint8_t *)(__bridge void *)self;
+        void *detPtr = ivDetect ? *(void **)(base + ivar_getOffset(ivDetect)) : NULL;
+        void *devPtr = ivDev ? *(void **)(base + ivar_getOffset(ivDev)) : NULL;
+        int viOri = ivOri ? *(int *)(base + ivar_getOffset(ivOri)) : -1;
+        int noFind = ivNoFind ? *(int *)(base + ivar_getOffset(ivNoFind)) : -1;
+        uint8_t *el = ivEyeLoc ? *(uint8_t **)(base + ivar_getOffset(ivEyeLoc)) : NULL;
+        int hasFace = el ? *(int32_t *)(el + 0x48) : -9;
+        L3DDiagLog(@"VIDetectEyes diag#%llu: pb=%zux%zu connOri=%ld mir=%d rev=%d viOri=%d detect=%d dev=%d noFind=%d hasFace=%d",
+                   (unsigned long long)fc, pbW, pbH,
+                   (long)(connection ? connection.videoOrientation : -1),
+                   (int)(connection && connection.isVideoMirroringSupported ? connection.isVideoMirrored : 0),
+                   (int)reverseLand, viOri, (int)(detPtr != NULL), (int)(devPtr != NULL), noFind, hasFace);
     }
 }
 
@@ -2468,24 +2530,12 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
                 return; // Already running on this MS3DApi instance; avoid double openDetectEyes!
             }
             if ([api respondsToSelector:@selector(openDetectEyes)]) {
-                tlsInOpenDetectEyes = YES;
-                BOOL openedOk = NO;
-                @try {
-                    try {
-                        [api openDetectEyes];
-                        openedOk = YES;
-                    } catch (const std::exception &e) {
-                        L3DDiagLog(@"openDetectEyes C++ exception: %s", e.what());
-                    } catch (...) {
-                        L3DDiagLog(@"openDetectEyes unknown C++ exception");
-                    }
-                } @catch (NSException *ex) {
-                    L3DDiagLog(@"openDetectEyes NSException: %@ (%@)", ex.name, ex.reason);
-                }
-                tlsInOpenDetectEyes = NO;
-                if (openedOk) {
+                gVIDetectEyesFrameCount.store(0, std::memory_order_relaxed);
+                gVIDetectEyesOverrodeOrientation.store(false, std::memory_order_release);
+                if (L3DOpenDetectEyesSafely(api)) {
                     self->_eyeTrackingRunning = YES;
                     self->_eyeTrackingApi = api;
+                    self->_loggedEyeFirstLock = NO;
                     L3DDiagLog(@"EyeTracking -> OPENED (api=%p)", (__bridge void *)api);
                 }
             }

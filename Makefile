@@ -11,6 +11,7 @@ SRCS := \
 	src/L3DPtCoreHook.mm \
 	src/L3DConnectSync.mm \
 	src/L3DCalibrationVC.mm \
+	src/L3DShenAICalibrationVC.mm \
 	src/L3DFloatingUI.mm \
 	src/Live3DEntry.mm
 
