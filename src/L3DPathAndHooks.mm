@@ -289,39 +289,47 @@ BOOL L3DLoadPtCoreFramework(void) {
     }
 
     NSFileManager *fm = [NSFileManager defaultManager];
-    // ptcore.framework hard-links @rpath/FaceMeshIOSLib.framework/FaceMeshIOSLib, so preload FaceMeshIOSLib globally first.
-    if (gFaceMeshHandle == NULL) {
-        NSArray<NSString *> *fmCandidates = @[
-            [[L3DGetTweakRootDir() stringByAppendingPathComponent:@"FaceMeshIOSLib.framework"] stringByAppendingPathComponent:@"FaceMeshIOSLib"],
-            [[L3DGetResourceDir() stringByAppendingPathComponent:@"FaceMeshIOSLib.framework"] stringByAppendingPathComponent:@"FaceMeshIOSLib"],
-        ];
-        for (NSString *p in fmCandidates) {
-            if ([fm fileExistsAtPath:p]) {
-                gFaceMeshHandle = dlopen(p.UTF8String, RTLD_NOW | RTLD_GLOBAL);
-                if (gFaceMeshHandle) {
-                    L3DDiagLog(@"Loaded FaceMeshIOSLib via dlopen(%@)", p);
-                    break;
-                } else {
-                    L3DDiagLog(@"dlopen FaceMeshIOSLib(%@) failed: %s", p, dlerror());
-                }
-            }
-        }
-    }
+    // Prefer Live3DResources/ptcore.framework (with FaceMeshIOSLib.framework nested under
+    // ptcore.framework/Frameworks/ to match ptcore's LC_RPATH @loader_path/Frameworks).
+    // Keeping ptcore + FaceMeshIOSLib outside the top-level Live3D/ tweak folder prevents
+    // LiveContainer from auto-dlopening them at launch, which both fixes the startup
+    // "@rpath/FaceMeshIOSLib" dlopen error AND avoids dyld weak-symbol coalescing between
+    // FaceMeshIOSLib's TFLite/Eigen/Abseil symbols and S3dapi's eye-tracking TFLite runtime.
+    NSArray<NSString *> *ptDirs = @[
+        [L3DGetResourceDir() stringByAppendingPathComponent:@"ptcore.framework"],
+        [L3DGetTweakRootDir() stringByAppendingPathComponent:@"ptcore.framework"],
+    ];
 
     if (gPtCoreHandle == NULL) {
-        NSArray<NSString *> *ptCandidates = @[
-            [[L3DGetTweakRootDir() stringByAppendingPathComponent:@"ptcore.framework"] stringByAppendingPathComponent:@"ptcore"],
-            [[L3DGetResourceDir() stringByAppendingPathComponent:@"ptcore.framework"] stringByAppendingPathComponent:@"ptcore"],
-        ];
-        for (NSString *p in ptCandidates) {
-            if ([fm fileExistsAtPath:p]) {
-                gPtCoreHandle = dlopen(p.UTF8String, RTLD_LAZY | RTLD_LOCAL);
-                if (gPtCoreHandle) {
-                    L3DDiagLog(@"Loaded ptcore via dlopen(%@)", p);
-                    break;
-                } else {
-                    L3DDiagLog(@"dlopen ptcore(%@) failed: %s", p, dlerror());
+        for (NSString *ptDir in ptDirs) {
+            NSString *ptBin = [ptDir stringByAppendingPathComponent:@"ptcore"];
+            if (![fm fileExistsAtPath:ptBin]) continue;
+
+            // If FaceMeshIOSLib is NOT nested at ptcore.framework/Frameworks/FaceMeshIOSLib.framework,
+            // fall back to preloading a sibling copy with RTLD_LOCAL (never RTLD_GLOBAL).
+            NSString *nestedFM = [ptDir stringByAppendingPathComponent:@"Frameworks/FaceMeshIOSLib.framework/FaceMeshIOSLib"];
+            if (![fm fileExistsAtPath:nestedFM] && gFaceMeshHandle == NULL) {
+                NSArray<NSString *> *fmFallbacks = @[
+                    [[L3DGetResourceDir() stringByAppendingPathComponent:@"FaceMeshIOSLib.framework"] stringByAppendingPathComponent:@"FaceMeshIOSLib"],
+                    [[L3DGetTweakRootDir() stringByAppendingPathComponent:@"FaceMeshIOSLib.framework"] stringByAppendingPathComponent:@"FaceMeshIOSLib"],
+                ];
+                for (NSString *fp in fmFallbacks) {
+                    if ([fm fileExistsAtPath:fp]) {
+                        gFaceMeshHandle = dlopen(fp.UTF8String, RTLD_LAZY | RTLD_LOCAL);
+                        if (gFaceMeshHandle) {
+                            L3DDiagLog(@"Loaded fallback FaceMeshIOSLib via dlopen(%@)", fp);
+                            break;
+                        }
+                    }
                 }
+            }
+
+            gPtCoreHandle = dlopen(ptBin.UTF8String, RTLD_LAZY | RTLD_LOCAL);
+            if (gPtCoreHandle) {
+                L3DDiagLog(@"Loaded ptcore via dlopen(%@)", ptBin);
+                break;
+            } else {
+                L3DDiagLog(@"dlopen ptcore(%@) failed: %s", ptBin, dlerror());
             }
         }
     }
