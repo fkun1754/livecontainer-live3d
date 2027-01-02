@@ -1,11 +1,15 @@
-# Live3D — 通用 iOS 裸眼 3D 膜全局增强模块
+# Live3D — 通用 iOS 裸眼立体 3D 合成插件
 
 [English](#english)
 
 > 纯AI构建项目（Gemini + Antigravity）  
 > 交流 QQ 群：`869206374`
 
-**Live3D** 是一个**通用 iOS 裸眼 3D 膜全局增强模块**（`Live3D.dylib`），支持多膜厂独立冷切换，适用于 **LiveContainer / 巨魔 TrollFools / 越狱设备**。它通过动态隔离加载对应膜厂的官方光栅渲染框架（`S3dapi.framework` 或 `ptcore.framework`），结合基于 Apple Neural Engine (CoreML) 的 **Depth Anything V2-Small** 实时 2D→3D 深度估计管线，实现一次校准、所有视频播放、串流及游戏 App 通用的实时裸眼 3D 合成。
+**Live3D** 是一个**通用 iOS 裸眼立体 3D 合成插件**（`Live3D.dylib`），支持多膜厂独立冷切换，适用于 **LiveContainer / 巨魔 TrollFools / 越狱设备**。它通过动态隔离加载对应膜厂的官方光栅渲染框架（`S3dapi.framework` 或 `ptcore.framework`），结合多渲染管线自动捕获（`AVPlayerLayer` / `AVSampleBufferDisplayLayer` / OpenGL ES / Metal）、跨 App 全局共享光栅校准与前置人眼追踪（含 180° 反向横屏对称校正），提供三大并列核心立体合成能力：
+
+1. **原生 3D 片源与游戏串流立体合成**：支持左右（SBS）/ 上下（TB）格式，适配 3D 电影、PC 游戏 3D 补丁 / SuperDepth3D + Moonlight 串流、原生分屏 3D 模拟器等。
+2. **VR 180° / 360° 全景视频裸眼 3D 合成**：支持全景视频裸眼立体呈现，以及视角旋转与 FOV 调节。
+3. **实时 AI 2D → 3D 深度合成**：基于 CoreML Apple Neural Engine 硬件加速的 Depth Anything V2-Small + 32 步 DIBR 视差重建，将普通 2D 视频、直播与游戏画面实时立体化。
 
 > **免责声明**：本仓库仅包含开源 Tweak 代码与 CoreML 模型导出脚本，**不包含**任何第三方闭源专有二进制或资源文件（如来自 `com.vstar3d.ddd` 的 `S3dapi.framework`、`TDBundle.bundle`、`.metallib`，或来自 `com.zj.live3d` 的 `ptcore.framework`、`FaceMeshIOSLib.framework` 等）。请从您合法持有的正版官方安装包中自行提取所需运行资源。
 
@@ -13,8 +17,8 @@
 
 | 品牌 / 方案 | 适配状态 | 说明 |
 | :--- | :--- | :--- |
-| **立体通 / 3D饭（VStar3D / `S3dapi.framework`）** | ✅ **已完整适配** | 光栅交织、前置人眼追踪含 180° 反向横屏对称校正、内置 3 步手动校准与自动校准、官方同步、CoreML ANE 实时 2D→3D |
-| **深AI幻境 / 深艾视界（`com.zj.live3d` / `ptcore.framework`）** | ✅ **已完整适配** | `Live3DShared` 物理隔离冷切换、内置手动/自动校准、官方参数同步、CoreML ANE 实时 2D→3D |
+| **立体通 / 3D饭（VStar3D / `S3dapi.framework`）** | ✅ **已完整适配（实机验证通过）** | 光栅交织、前置人眼追踪含 180° 反向横屏对称校正、内置 3 步手动校准与自动校准、官方同步、原生 3D / VR / CoreML ANE 实时 2D→3D |
+| **深AI幻境 / 深艾视界（`com.zj.live3d` / `ptcore.framework`）** | 🧪 **已适配（未实机测试验证）** | 已完成 `ptcore.framework` 隔离冷切换、内置自动/手动校准与官方参数同步代码适配，尚未经过实机完整验证，欢迎有该款 3D 膜的用户测试反馈 |
 | **立方盾（qbarmour 纳米陶瓷光学 3D 膜）** | ⬜ **暂未适配** | 欢迎提供适配样本或 PR |
 | **超多维（SuperD / 3D Box / 3D东东）** | ⬜ **暂未适配** | 独立/历史生态 |
 | **易维视（E-Vison / 3D视界）** | ⬜ **暂未适配** | 欢迎社区反馈与 PR |
@@ -30,19 +34,17 @@
 
 ## 核心功能
 
+- **三大核心裸眼立体 3D 合成能力**：
+  - **原生 3D 片源与游戏串流立体合成**：支持 **3D 左右 (SBS)**、**3D 上下 (TB)**，适配 3D 电影、PC 游戏 3D 补丁 / SuperDepth3D + Moonlight 串流、原生分屏 3D 模拟器等；提供 **满屏 / 标准 / 3D 全宽**（含 **画面放大两倍** 居中无拉伸放大）、GPU 硬件零延迟 **左右眼交换** 与 **3D 截屏**。
+  - **VR 180° / 360° 全景视频裸眼 3D 合成**：支持 **VR 180° 上下/左右** 与 **VR 360° 上下/左右** 裸眼立体观看，支持视角旋转与 FOV 调节。
+  - **实时 AI 2D → 3D 深度合成**：使用 CoreML `DepthAnythingV2Small.mlmodelc`（518×294 FP16，锁定 CPU + Apple Neural Engine 推理）+ GPU 双边时域平滑 + 32 步精细光线步进对称 DIBR 视差重建，将普通 2D 视频、直播与游戏实时立体化；支持 **0.5x ~ 10.0x** 深度强度实时调节、**亮度补偿（1.00 ~ 1.25，默认 1.15）**、**自动提亮背光** 及 **抑制串扰**（默认关闭）。
 - **多膜厂独立冷切换架构**：
-  - 首次打开 Live3D 控制面板时自动弹出二级菜单，选择当前贴合的 3D 膜品牌（**3D饭 / 立体通** 或 **深AI幻境**）并全局保存。
+  - 首次打开 Live3D 控制面板时自动弹出二级菜单，选择当前贴合的 3D 膜品牌（**3D饭 / 立体通**（实机验证通过）或 **深AI幻境**（已适配，待实机测试验证））并全局保存。
   - 后续可随时在校准区二级菜单（`3D 膜厂家：xxx ›`）切换品牌，重启宿主 App 后生效（冷切换），彻底避免不同 SDK 之间 TFLite / Eigen / OpenCV 符号冲突。
 - **多渲染管线自动捕获**：
   - 原生视频播放器：`AVPlayerLayer` / `AVPlayerItemVideoOutput`、`AVSampleBufferDisplayLayer`
   - OpenGL ES 2/3 视频与游戏画面：`CAEAGLLayer`（支持 ES3 → Metal 零拷贝直通、短视频信息流切换与状态完整保护）
   - Metal 游戏与播放器：`CAMetalLayer` / `MTLCommandBuffer`（适配 Moonlight、Unity、Unreal、PPSSPP、RetroArch、Dolphin、Infuse、mpv 等，支持跨 CommandBuffer 原生分辨率捕获）
-- **ANE 硬件加速 AI 实时 2D → 3D**：
-  - 使用 CoreML `DepthAnythingV2Small.mlmodelc`（518×294 FP16，锁定 CPU + Apple Neural Engine 推理）+ GPU 双边时域平滑 + 32 步精细光线步进对称 DIBR 视差合成，高深度强度下有效防止边缘撕裂。
-  - 支持 **0.5x ~ 10.0x** 深度强度实时调节，新增 **亮度补偿（1.00 ~ 1.25，默认 1.15）**、**自动提亮背光** 及 **抑制串扰**（默认关闭，兼顾基础亮度与纯净度）。
-- **全格式 3D / VR 片源支持**：
-  - 支持 **2D 转 3D**、**3D 左右 (SBS)**、**3D 上下 (TB)**、**VR 180° 上下/左右**、**VR 360° 上下/左右**。
-  - 支持 **满屏 / 标准 / 3D 全宽** 三种画面比例（3D 全宽支持 **画面放大两倍** 居中无拉伸放大）、GPU 硬件零延迟 **左右眼交换**、**3D 截屏**。
 - **全向前置人眼追踪与常亮保护**：
   - 实时追踪人眼位置与观看距离（mm），支持右上角距离指示与 `< 300mm` 过近提醒。
   - 完整支持 **180° 反向横屏对称眼追与相位校正**，正横屏与反横屏均可无缝使用，不再受限于前置摄像头方向。
@@ -95,12 +97,16 @@ make
 
 <a id="english"></a>
 
-# Live3D — Universal iOS Glasses-Free 3D Global Enhancement Tweak
+# Live3D — Universal iOS Glasses-Free Stereoscopic 3D Synthesis Tweak
 
 > Pure AI-built project (Gemini + Antigravity)  
 > Community QQ Group: `869206374`
 
-**Live3D** is a **universal iOS glasses-free 3D screen protector global enhancement tweak** (`Live3D.dylib`) supporting independent cold-switching across multiple film brands, compatible with **LiveContainer / TrollStore (TrollFools) / Jailbroken devices**. It dynamically loads the selected vendor's official lenticular rendering framework (`S3dapi.framework` or `ptcore.framework`) in isolation and pairs it with a CoreML Apple Neural Engine **Depth Anything V2-Small** real-time 2D-to-3D pipeline, bringing unified glasses-free 3D synthesis and shared optical calibration to video players, streaming clients, and games.
+**Live3D** is a **universal iOS glasses-free stereoscopic 3D synthesis tweak** (`Live3D.dylib`) supporting independent cold-switching across multiple film brands on **LiveContainer / TrollStore (TrollFools) / Jailbroken devices**. It dynamically loads the selected vendor's official lenticular rendering framework (`S3dapi.framework` or `ptcore.framework`) in isolation, combining multi-pipeline capture (`AVPlayerLayer` / `AVSampleBufferDisplayLayer` / OpenGL ES / Metal), cross-app shared optical calibration, and front-camera eye tracking (including 180° reverse-landscape symmetric correction) around three equal core capabilities:
+
+1. **Native 3D Media & Game Streaming Stereoscopic Synthesis**: Side-by-Side (SBS) / Top-Bottom (TB) support for 3D movies, PC game 3D patches / SuperDepth3D + Moonlight streaming, native split-screen 3D emulators, and more.
+2. **VR 180° / 360° Panoramic Video Glasses-Free 3D Synthesis**: Real-time glasses-free stereoscopic rendering for VR 180° / 360° videos with view rotation and FOV adjustment.
+3. **Real-Time AI 2D → 3D Depth Synthesis**: CoreML Apple Neural Engine–accelerated Depth Anything V2-Small + 32-step DIBR disparity reconstruction to turn everyday 2D videos, livestreams, and games into real-time stereoscopic 3D.
 
 > **Disclaimer**: This repository contains only open-source tweak source code and CoreML model export scripts. No proprietary third-party binaries or assets (`S3dapi.framework`, `TDBundle.bundle`, `.metallib` from `com.vstar3d.ddd`, or `ptcore.framework`, `FaceMeshIOSLib.framework` from `com.zj.live3d`) are distributed here. Users must extract required runtime resources from their own legally obtained official packages.
 
@@ -108,8 +114,8 @@ make
 
 | Brand / Solution | Status | Notes |
 | :--- | :--- | :--- |
-| **Lititong / 3DFan (立体通 / 3D饭, VStar3D / `S3dapi.framework`)** | ✅ **Fully Supported** | Lenticular weaving, front-camera eye tracking with 180° reverse-landscape symmetric correction, built-in 3-step manual & auto calibration, official sync, CoreML ANE real-time 2D→3D |
-| **ShenAI Huanjing / ShenAI Vision (深AI幻境 / 深艾视界, `com.zj.live3d` / `ptcore.framework`)** | ✅ **Fully Supported** | Physically isolated cold-switching via `Live3DShared`, built-in manual/auto calibration, official parameter sync, CoreML ANE real-time 2D→3D |
+| **Lititong / 3DFan (立体通 / 3D饭, VStar3D / `S3dapi.framework`)** | ✅ **Fully Supported (Verified on Device)** | Lenticular weaving, front-camera eye tracking with 180° reverse-landscape symmetric correction, built-in 3-step manual & auto calibration, official sync, native 3D / VR / CoreML ANE real-time 2D→3D |
+| **ShenAI Huanjing / ShenAI Vision (深AI幻境 / 深艾视界, `com.zj.live3d` / `ptcore.framework`)** | 🧪 **Adapted (Untested on Device)** | Code adaptation complete for isolated `ptcore.framework` cold-switching, built-in auto/manual calibration, and official sync; pending real-device verification — feedback from ShenAI film owners welcome |
 | **QBArmour / Lifangdun (立方盾 nano-ceramic optical 3D film)** | ⬜ **Not Yet Supported** | Adaptation samples or PRs welcome |
 | **SuperD (超多维 / 3D Box / 3D东东)** | ⬜ **Not Yet Supported** | Standalone / legacy ecosystem |
 | **E-Vison (易维视 / 3D视界)** | ⬜ **Not Yet Supported** | Community feedback & PRs welcome |
@@ -125,19 +131,17 @@ make
 
 ## Features
 
+- **Three Core Glasses-Free Stereoscopic 3D Synthesis Capabilities**:
+  - **Native 3D Media & Game Streaming Synthesis**: **3D Side-by-Side (SBS)** and **3D Top-Bottom (TB)** for 3D movies, PC game 3D patches / SuperDepth3D + Moonlight streaming, and native split-screen 3D emulators; includes **Fill / Standard / 3D Full-Width** (with **2x Center Zoom**), zero-latency GPU **Swap Eyes**, and **3D Screenshot**.
+  - **VR 180° / 360° Panoramic Video Synthesis**: **VR 180° TB/LR** and **VR 360° TB/LR** glasses-free stereoscopic viewing with view rotation and FOV adjustment.
+  - **Real-Time AI 2D → 3D Depth Synthesis**: CoreML `DepthAnythingV2Small.mlmodelc` (518×294 FP16 pinned to CPU + ANE) + GPU bilateral temporal smoothing + 32-step fine ray-marching symmetric DIBR stereo warping for 2D videos, livestreams, and games; real-time **0.5x ~ 10.0x** depth strength, **Brightness Compensation** (`1.00 ~ 1.25`, default `1.15`), **Auto Backlight Boost**, and **Crosstalk Suppression** (`抑制串扰`, default OFF).
 - **Multi-Brand Isolated Cold-Switch**:
-  - Prompts a secondary menu on first launch to choose your 3D film brand (**3DFan / Lititong** or **ShenAI Huanjing**) and saves it globally.
+  - Prompts a secondary menu on first launch to choose your 3D film brand (**3DFan / Lititong** — verified on device, or **ShenAI Huanjing** — adapted, pending real-device verification) and saves it globally.
   - Switch brands anytime via the calibration section menu (`3D 膜厂家：xxx ›`) and restart the host app (cold-switch) to avoid colliding TFLite / Eigen / OpenCV symbols between vendor SDKs.
 - **Multi-Pipeline Capture**:
   - Native video: `AVPlayerLayer` / `AVPlayerItemVideoOutput`, `AVSampleBufferDisplayLayer`
   - OpenGL ES 2/3 video & feeds: `CAEAGLLayer` (with zero-copy ES3 → Metal interop and full ES state preservation)
   - Metal games & players: `CAMetalLayer` / `MTLCommandBuffer` (Moonlight, Unity, Unreal, PPSSPP, RetroArch, Dolphin, Infuse, mpv, etc., with cross-CommandBuffer native resolution capture)
-- **ANE-Accelerated AI 2D → 3D**:
-  - CoreML `DepthAnythingV2Small.mlmodelc` (518×294 FP16 pinned to CPU + ANE) + GPU bilateral temporal smoothing + 32-step fine ray-marching symmetric DIBR stereo warping to prevent edge tearing.
-  - Real-time **0.5x ~ 10.0x** AI depth strength slider, **Brightness Compensation** (`1.00 ~ 1.25`, default `1.15`), **Auto Backlight Boost**, and **Crosstalk Suppression** (`抑制串扰`, default OFF).
-- **Full 3D / VR Format Support**:
-  - **2D to 3D**, **3D Side-by-Side (SBS)**, **3D Top-Bottom (TB)**, **VR 180° TB/LR**, **VR 360° TB/LR**.
-  - **Fill / Standard / 3D Full-Width** aspect modes (with **2x Center Zoom** under Full-Width 3D), zero-latency GPU **Swap Eyes**, and **3D Screenshot**.
 - **Omnidirectional Eye Tracking & Keep-Awake**:
   - Real-time front-camera eye tracking with on-screen viewing distance HUD (mm) and `< 300mm` close-distance alert.
   - Exact **180° reverse-landscape symmetric eye tracking and phase calibration** — both normal and reverse landscape orientations work seamlessly.

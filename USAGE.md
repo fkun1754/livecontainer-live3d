@@ -1,6 +1,7 @@
 # Live3D 模块安装与使用说明
 
-适用对象：**通用 iOS 裸眼 3D 膜全局增强模块（支持 3D饭 / 立体通 与 深AI幻境 多膜厂独立冷切换）**  
+定位：**通用 iOS 裸眼立体 3D 合成插件**（涵盖 **原生 3D 片源与游戏串流立体合成**、**VR 180°/360° 全景视频裸眼 3D 合成** 与 **实时 AI 2D→3D 深度合成** 三大核心能力）  
+膜厂适配：**3D饭 / 立体通**（✅ 已完整适配，实机验证通过）、**深AI幻境 / 深艾视界**（🧪 已适配，待实机测试验证，支持多膜厂独立冷切换）  
 适用环境：**LiveContainer（推荐） / 巨魔 TrollFools / 越狱设备**  
 作者说明：纯 AI 构建项目（Gemini + Antigravity）  
 交流 QQ 群：`869206374`
@@ -47,7 +48,7 @@
 ## 三、首次使用：选择 3D 膜厂家与光栅校准（一次校准，全局通用）
 
 ### 1. 选择 3D 膜厂家（独立冷切换）
-- **初次打开**：首次点击悬浮球打开 Live3D 控制面板时，会自动弹出二级菜单，选择您当前贴合的 3D 膜品牌（**3D饭 / 立体通** 或 **深AI幻境**），选择结果会全局保存。
+- **初次打开**：首次点击悬浮球打开 Live3D 控制面板时，会自动弹出二级菜单，选择您当前贴合的 3D 膜品牌（**3D饭 / 立体通**（实机验证通过）或 **深AI幻境**（已适配，待实机测试验证）），选择结果会全局保存。
 - **后续切换**：如需更换膜厂，点击控制面板校准区的二级菜单 **`3D 膜厂家：xxx ›`** 重新选择，然后**重启宿主 App** 生效（由于不同膜厂 SDK 内部链接了同名 TFLite / Eigen / OpenCV 符号，同进程内不能热切换，必须冷重启生效）。
 
 ### 2. 完成光栅校准
@@ -55,7 +56,7 @@
 
 > **全向横屏支持**：v1.0.8 已完整支持 **180° 反向横屏对称眼追与相位校正**，竖屏、正横屏、反横屏均可无缝观看与校准，无需刻意限制前置摄像头所在方向。手动校准的滑杆也会自动避开前置摄像头一侧。
 
-你可以从下面三种方式任选一种完成校准（3D饭 / 立体通 与 深AI幻境 均支持）：
+你可以从下面三种方式任选一种完成校准（3D饭 / 立体通 与 深AI幻境 均已完成代码适配，其中深AI幻境待实机测试验证）：
 
 #### 方式 1：从官方 App 一键同步（最推荐）
 如果你已经用正版官方 App（《3D饭 / 立体通》或《深AI幻境》）校准好了手机膜：
@@ -83,10 +84,10 @@
 ### 2. 显示模式与片源格式
 打开视频或进入游戏界面后，点击悬浮球：
 - **显示模式**：切换 **「2D 原画」** / **「3D 合成」**（开启“2D 原画”即暂停裸眼 3D 交织渲染）。
-- **片源格式**：
-  - **2D 转 3D**：普通 2D 视频、直播、B站、短视频、网页视频等，通过 CoreML 神经引擎（ANE）实时计算深度图并合成为 3D。
-  - **3D 左右 (SBS)** / **3D 上下 (TB)**：原生 3D 电影、3D 串流（如配合游戏 3D 补丁/Moonlight 串流）。
-  - **VR 180 上下 / 左右**、**VR 360 上下 / 左右**：全景 VR 视频转裸眼 3D 观看。
+- **片源格式（三大立体合成能力）**：
+  - **3D 左右 (SBS)** / **3D 上下 (TB)**：原生 3D 电影、PC 游戏 3D 补丁 / SuperDepth3D + Moonlight 串流、原生分屏 3D 模拟器等。
+  - **VR 180 上下 / 左右**、**VR 360 上下 / 左右**：全景 VR 视频裸眼 3D 观看，支持视角旋转与 FOV 调节。
+  - **2D 转 3D**：普通 2D 视频、直播、B站、短视频、网页视频与 2D 游戏，通过 CoreML 神经引擎（ANE）运行 Depth Anything V2-Small + 32 步 DIBR 视差重建实时立体化。
 - **画面比例**：可在 **「满屏」 / 「标准」 / 「3D 全宽」** 之间切换，适配全幅（Full-SBS）和半幅（Half-SBS）片源。
   - **画面放大两倍**：在 **3D 全宽** 模式下可开启（默认关闭），按原单眼比例居中 2 倍无拉伸放大且无黑边遮挡。
 - **AI 深度强度（0.5x ~ 10.0x）**：仅在 **「2D 转 3D」** 时生效，配合 32 步精细光线步进实时调节立体出屏/景深强度（日常建议 `1.5x ~ 3.5x`，喜欢强出屏可继续拉高）。
@@ -125,7 +126,9 @@
 
 ## English Quick Start
 
+**Live3D** is a **universal iOS glasses-free stereoscopic 3D synthesis tweak** combining three equal core capabilities: **native 3D media & game streaming synthesis (SBS/TB)**, **VR 180°/360° panoramic video glasses-free 3D synthesis (with view rotation & FOV)**, and **real-time AI 2D→3D depth synthesis** (CoreML ANE Depth Anything V2-Small + 32-step DIBR).
+
 1. **Compatibility**: Requires **iOS 15.6+ (arm64)** (verified up to iOS 26 / 27.x; rebuild with `-miphoneos-version-min=15.0` for iOS 15.0–15.5). Works on **LiveContainer** (recommended, shared config), **TrollStore** (inject via **TrollFools** or `insert_dylib`), and **Jailbroken** devices (ElleKit / Substitute with Bundle ID filter; avoid SpringBoard).
 2. **Install (LiveContainer)**: Extract `Live3D-v1.0.8-LiveContainer-Tweak.zip`. Copy `Live3D/` into **Files → On My iPhone → LiveContainer → Tweaks/**. If using a **ShenAI Huanjing** film, copy `Live3DShared/` into **On My iPhone → LiveContainer/** (keep `ptcore.framework` isolated outside `Tweaks/` so LiveContainer does not auto-load both SDKs). Enable `Live3D` for your target app, re-sign, and launch.
-3. **Select Film Brand & Calibrate Once**: On first open, pick your film brand (**3DFan / Lititong** or **ShenAI Huanjing**) from the secondary menu (saved globally; switching later via `3D 膜厂家：xxx ›` requires restarting the host app). Run **Manual Calibration**, **Official Sync**, or **Auto Calibration** (mirror box). Both normal and **180° reverse landscape** work seamlessly with exact symmetric eye tracking and phase calibration.
-4. **Play & Adjust**: Choose **2D to 3D** (CoreML ANE depth, **`0.5x–10.0x`**), **SBS / TB 3D**, or **VR 180°/360°**. Fine-tune **Brightness Compensation** (`1.00–1.25`, default `1.15`), **Auto Backlight Boost**, **Crosstalk Suppression** (default OFF), **2x Center Zoom** (under 3D Full-Width), and **Swap Eyes** as needed. Drag the floating ball anywhere; hide it anytime and **three-finger double-tap** to restore.
+3. **Select Film Brand & Calibrate Once**: On first open, pick your film brand (**3DFan / Lititong** — verified on device, or **ShenAI Huanjing** — adapted, untested on device; feedback welcome) from the secondary menu (saved globally; switching later via `3D 膜厂家：xxx ›` requires restarting the host app). Run **Manual Calibration**, **Official Sync**, or **Auto Calibration** (mirror box). Both normal and **180° reverse landscape** work seamlessly with exact symmetric eye tracking and phase calibration.
+4. **Play & Adjust**: Choose **SBS / TB 3D** (3D movies, SuperDepth3D + Moonlight streaming, split-screen 3D emulators), **VR 180°/360°** (with view rotation & FOV), or **2D to 3D** (CoreML ANE depth, **`0.5x–10.0x`**). Fine-tune **Brightness Compensation** (`1.00–1.25`, default `1.15`), **Auto Backlight Boost**, **Crosstalk Suppression** (default OFF), **2x Center Zoom** (under 3D Full-Width), and **Swap Eyes** as needed. Drag the floating ball anywhere; hide it anytime and **three-finger double-tap** to restore.

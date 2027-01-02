@@ -4,7 +4,7 @@
 
 ### 中文
 - **多厂家裸眼 3D 膜统一架构（v1.0.4 ~ v1.0.8 演进）**：
-  - 完整适配 **深AI幻境 / 深艾视界（`com.zj.live3d` / `ptcore.framework`）** 与 **3D饭 / 立体通（`com.vstar3d.ddd` / `S3dapi.framework`）** 双膜厂引擎，两套方案均支持内置自动/手动校准、官方参数一键同步及 CoreML ANE 实时 2D→3D。
+  - 支持 **3D饭 / 立体通（`com.vstar3d.ddd` / `S3dapi.framework`）**（✅ 实机验证通过）与 **深AI幻境 / 深艾视界（`com.zj.live3d` / `ptcore.framework`）**（🧪 已适配，待实机测试验证）双膜厂引擎，两套方案均已完成内置自动/手动校准、官方参数一键同步及原生 3D / VR / CoreML ANE 实时 2D→3D 代码适配。
 - **双 SDK 物理隔离与独立冷切换**：
   - 将 `ptcore.framework`（含 `Frameworks/FaceMeshIOSLib.framework/`）移至 `LiveContainer/Live3DShared/` 隔离目录，彻底避免 LiveContainer 递归自动加载 `Tweaks/` 导致的 TFLite / Eigen / OpenCV 弱符号冲突。
   - 修复 `L3DMetalHook` 因 `PtCoreObjC` 误判导致无法进行 3D 合成的问题。
@@ -20,7 +20,7 @@
 
 ### English
 - **Universal Multi-Brand Glasses-Free 3D Architecture (v1.0.4 – v1.0.8 milestones)**:
-  - Full adaptation for both **ShenAI Huanjing / ShenAI Vision (`com.zj.live3d` / `ptcore.framework`)** and **3DFan / Lititong (`com.vstar3d.ddd` / `S3dapi.framework`)**, with built-in auto/manual calibration, official one-tap parameter sync, and CoreML ANE real-time 2D→3D.
+  - Supports **3DFan / Lititong (`com.vstar3d.ddd` / `S3dapi.framework`)** (✅ verified on device) and adds code adaptation for **ShenAI Huanjing / ShenAI Vision (`com.zj.live3d` / `ptcore.framework`)** (🧪 adapted, untested on device — pending real-device verification), covering built-in auto/manual calibration, official one-tap parameter sync, and native 3D / VR / CoreML ANE real-time 2D→3D.
 - **Physical SDK Isolation & Cold-Switching**:
   - Moved `ptcore.framework` (with `Frameworks/FaceMeshIOSLib.framework/`) to `LiveContainer/Live3DShared/` to prevent LiveContainer from recursively auto-loading both SDKs and triggering TFLite / Eigen / OpenCV weak-symbol collisions.
   - Fixed an `L3DMetalHook` issue where `PtCoreObjC` misdetection prevented 3D synthesis.
