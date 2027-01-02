@@ -9,6 +9,11 @@
 static NSMutableDictionary<NSValue *, id<MTLTexture>> *gPtMediaTextures = nil;
 static NSLock *gPtLock = nil;
 static BOOL gPtHooksInstalled = NO;
+static __thread BOOL tlsInLive3DPtCoreRender = NO;
+
+void L3DSetInLive3DPtCoreRender(BOOL inRender) {
+    tlsInLive3DPtCoreRender = inRender;
+}
 
 static IMP orig_ptUpdateMediaTexture = NULL;
 static IMP orig_ptCleanupRenderer = NULL;
@@ -22,7 +27,7 @@ static void swizzled_ptUpdateMediaTexture(id self, SEL _cmd, void *renderer, voi
     if (orig_ptUpdateMediaTexture) {
         ((void (*)(id, SEL, void *, void *))orig_ptUpdateMediaTexture)(self, _cmd, renderer, texPtr);
     }
-    if (!renderer) return;
+    if (tlsInLive3DPtCoreRender || !renderer) return;
 
     NSValue *key = [NSValue valueWithPointer:renderer];
     id<MTLTexture> tex = texPtr ? (__bridge id<MTLTexture>)texPtr : nil;
@@ -37,7 +42,7 @@ static void swizzled_ptUpdateMediaTexture(id self, SEL _cmd, void *renderer, voi
 
 // + (void)cleanupRenderer:(void *)renderer   types='v24@0:8^v16'
 static void swizzled_ptCleanupRenderer(id self, SEL _cmd, void *renderer) {
-    if (renderer) {
+    if (!tlsInLive3DPtCoreRender && renderer) {
         NSValue *key = [NSValue valueWithPointer:renderer];
         [gPtLock lock];
         [gPtMediaTextures removeObjectForKey:key];
@@ -50,10 +55,12 @@ static void swizzled_ptCleanupRenderer(id self, SEL _cmd, void *renderer) {
 
 // + (void)setForceMode:(int)mode   types='v20@0:8i16'
 static void swizzled_ptSetForceMode(id self, SEL _cmd, int mode) {
-    static int lastLogged = -999;
-    if (mode != lastLogged) {
-        lastLogged = mode;
-        L3DDiagLog(@"PtCoreObjC setForceMode:%d", mode);
+    if (!tlsInLive3DPtCoreRender) {
+        static int lastLogged = -999;
+        if (mode != lastLogged) {
+            lastLogged = mode;
+            L3DDiagLog(@"PtCoreObjC setForceMode:%d", mode);
+        }
     }
     if (orig_ptSetForceMode) {
         ((void (*)(id, SEL, int))orig_ptSetForceMode)(self, _cmd, mode);
@@ -62,10 +69,12 @@ static void swizzled_ptSetForceMode(id self, SEL _cmd, int mode) {
 
 // + (void)setStereoFmt:(int)fmt   types='v20@0:8i16'
 static void swizzled_ptSetStereoFmt(id self, SEL _cmd, int fmt) {
-    static int lastLogged = -999;
-    if (fmt != lastLogged) {
-        lastLogged = fmt;
-        L3DDiagLog(@"PtCoreObjC setStereoFmt:%d", fmt);
+    if (!tlsInLive3DPtCoreRender) {
+        static int lastLogged = -999;
+        if (fmt != lastLogged) {
+            lastLogged = fmt;
+            L3DDiagLog(@"PtCoreObjC setStereoFmt:%d", fmt);
+        }
     }
     if (orig_ptSetStereoFmt) {
         ((void (*)(id, SEL, int))orig_ptSetStereoFmt)(self, _cmd, fmt);
@@ -94,6 +103,15 @@ static BOOL swizzled_ptDrawFrame(id self,
                                  float screenHeight,
                                  void *rpdPtr,
                                  void *drawablePtr) {
+    if (tlsInLive3DPtCoreRender) {
+        if (orig_ptDrawFrame) {
+            return ((BOOL (*)(id, SEL, void *, float, float, float, float, float, float, void *, void *))orig_ptDrawFrame)(
+                self, _cmd, renderer, left, bottom, width, height, screenWidth, screenHeight, rpdPtr, drawablePtr
+            );
+        }
+        return NO;
+    }
+
     id<CAMetalDrawable> drawable = drawablePtr ? (__bridge id<CAMetalDrawable>)drawablePtr : nil;
     MTLRenderPassDescriptor *rpd = rpdPtr ? (__bridge MTLRenderPassDescriptor *)rpdPtr : nil;
 
@@ -105,7 +123,10 @@ static BOOL swizzled_ptDrawFrame(id self,
         [[L3DEngine shared] noteSynthesizableSurfaceActivity];
     }
 
-    if (renderer && drawable && rpd && [L3DEngine shared].isActive) {
+    // Only intercept third-party ptcore rendering when Live3D is active AND using 3DFan (S3dapi) film;
+    // when user selects 深AI幻境 film inside com.zj.live3d, let native ptcore render directly.
+    if (renderer && drawable && rpd && [L3DEngine shared].isActive &&
+        [L3DEngine shared].filmBrand == L3DFilmBrand3DFan) {
         id<MTLTexture> mediaTex = nil;
         NSValue *key = [NSValue valueWithPointer:renderer];
         [gPtLock lock];

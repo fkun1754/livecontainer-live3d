@@ -278,10 +278,173 @@ BOOL L3DLoadS3DApiAndInstallResourceHooks(void) {
     return (NSClassFromString(@"MS3DApi") != nil);
 }
 
+static void *gFaceMeshHandle = NULL;
+static void *gPtCoreHandle = NULL;
+
+BOOL L3DLoadPtCoreFramework(void) {
+    L3DInitDirectoriesIfNeeded();
+
+    if (NSClassFromString(@"PtCoreObjC") != nil) {
+        return YES;
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    // ptcore.framework hard-links @rpath/FaceMeshIOSLib.framework/FaceMeshIOSLib, so preload FaceMeshIOSLib globally first.
+    if (gFaceMeshHandle == NULL) {
+        NSArray<NSString *> *fmCandidates = @[
+            [[L3DGetTweakRootDir() stringByAppendingPathComponent:@"FaceMeshIOSLib.framework"] stringByAppendingPathComponent:@"FaceMeshIOSLib"],
+            [[L3DGetResourceDir() stringByAppendingPathComponent:@"FaceMeshIOSLib.framework"] stringByAppendingPathComponent:@"FaceMeshIOSLib"],
+        ];
+        for (NSString *p in fmCandidates) {
+            if ([fm fileExistsAtPath:p]) {
+                gFaceMeshHandle = dlopen(p.UTF8String, RTLD_NOW | RTLD_GLOBAL);
+                if (gFaceMeshHandle) {
+                    L3DDiagLog(@"Loaded FaceMeshIOSLib via dlopen(%@)", p);
+                    break;
+                } else {
+                    L3DDiagLog(@"dlopen FaceMeshIOSLib(%@) failed: %s", p, dlerror());
+                }
+            }
+        }
+    }
+
+    if (gPtCoreHandle == NULL) {
+        NSArray<NSString *> *ptCandidates = @[
+            [[L3DGetTweakRootDir() stringByAppendingPathComponent:@"ptcore.framework"] stringByAppendingPathComponent:@"ptcore"],
+            [[L3DGetResourceDir() stringByAppendingPathComponent:@"ptcore.framework"] stringByAppendingPathComponent:@"ptcore"],
+        ];
+        for (NSString *p in ptCandidates) {
+            if ([fm fileExistsAtPath:p]) {
+                gPtCoreHandle = dlopen(p.UTF8String, RTLD_LAZY | RTLD_LOCAL);
+                if (gPtCoreHandle) {
+                    L3DDiagLog(@"Loaded ptcore via dlopen(%@)", p);
+                    break;
+                } else {
+                    L3DDiagLog(@"dlopen ptcore(%@) failed: %s", p, dlerror());
+                }
+            }
+        }
+    }
+
+    return (NSClassFromString(@"PtCoreObjC") != nil);
+}
+
 Class _Nullable L3DGetMS3DApiClass(void) {
     return NSClassFromString(@"MS3DApi");
 }
 
 Class _Nullable L3DGetS3DUtilClass(void) {
     return NSClassFromString(@"S3DUtil");
+}
+
+Class _Nullable L3DGetPtCoreObjCClass(void) {
+    return NSClassFromString(@"PtCoreObjC");
+}
+
+static NSString * _Nullable L3DExtractValidPtCoreJsonFromDict(NSDictionary *dict, NSString * _Nullable * _Nullable outMatchedKey) {
+    if (![dict isKindOfClass:[NSDictionary class]]) return nil;
+    // Priority order verified from com.zj.live3d (PRO.app) & ptcore.framework:
+    NSArray<NSString *> *keys = @[
+        @"parameters",
+        @"Device3DParameters_parameters",
+        @"SA_CalibSync_Param",
+        @"device_calibrationInitParam_key",
+    ];
+    for (NSString *k in keys) {
+        id val = dict[k];
+        NSString *jsonStr = nil;
+        if ([val isKindOfClass:[NSString class]]) {
+            jsonStr = [(NSString *)val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        } else if ([val isKindOfClass:[NSDictionary class]]) {
+            NSData *d = [NSJSONSerialization dataWithJSONObject:val options:0 error:nil];
+            if (d) jsonStr = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+        }
+        if (jsonStr.length < 16) continue;
+        NSData *data = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if ([parsed isKindOfClass:[NSDictionary class]] && parsed[@"cot"] != nil && parsed[@"pitch"] != nil) {
+            if (outMatchedKey) *outMatchedKey = k;
+            return jsonStr;
+        }
+    }
+    return nil;
+}
+
+NSString * _Nullable L3DSyncShenAIParamsFromLiveContainer(NSString * _Nullable * _Nullable outSourceInfo) {
+    L3DInitDirectoriesIfNeeded();
+    NSString *matchedKey = nil;
+
+    // 1. If currently running inside com.zj.live3d itself, read NSUserDefaults directly first
+    if ([[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.zj.live3d"]) {
+        NSDictionary *udDict = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
+        NSString *jsonStr = L3DExtractValidPtCoreJsonFromDict(udDict, &matchedKey);
+        if (jsonStr.length) {
+            NSString *dst = [L3DGetSharedConfigDir() stringByAppendingPathComponent:@"ptcore_params.json"];
+            [jsonStr writeToFile:dst atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            if (outSourceInfo) {
+                *outSourceInfo = [NSString stringWithFormat:@"当前 深AI幻境 进程 (%@)", matchedKey ?: @"parameters"];
+            }
+            L3DDiagLog(@"Synced ShenAI params from current com.zj.live3d NSUserDefaults (%@)", matchedKey);
+            return jsonStr;
+        }
+    }
+
+    // 2. Scan LiveContainer Documents/Data/Application/*/Library/Preferences/com.zj.live3d.plist
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *candidatePlists = [NSMutableArray array];
+
+    NSString *cur = L3DGetTweakRootDir();
+    NSString *lcDocs = nil;
+    for (int i = 0; i < 6 && cur.length > 1; i++) {
+        if ([cur.lastPathComponent isEqualToString:@"Documents"]) {
+            lcDocs = cur;
+            break;
+        }
+        cur = [cur stringByDeletingLastPathComponent];
+    }
+
+    if (lcDocs.length) {
+        NSString *appsDataDir = [[lcDocs stringByAppendingPathComponent:@"Data"] stringByAppendingPathComponent:@"Application"];
+        NSArray<NSString *> *uuids = [fm contentsOfDirectoryAtPath:appsDataDir error:nil];
+        for (NSString *uuid in uuids) {
+            NSString *plistPath = [[[appsDataDir stringByAppendingPathComponent:uuid]
+                                    stringByAppendingPathComponent:@"Library/Preferences"]
+                                   stringByAppendingPathComponent:@"com.zj.live3d.plist"];
+            if ([fm fileExistsAtPath:plistPath]) {
+                [candidatePlists addObject:plistPath];
+            }
+        }
+    }
+
+    // Also check current container's Preferences as fallback
+    NSString *homePlist = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Preferences/com.zj.live3d.plist"];
+    if ([fm fileExistsAtPath:homePlist] && ![candidatePlists containsObject:homePlist]) {
+        [candidatePlists addObject:homePlist];
+    }
+
+    // Sort by modification date descending so newest calibration wins
+    [candidatePlists sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        NSDate *da = [fm attributesOfItemAtPath:a error:nil][NSFileModificationDate] ?: [NSDate distantPast];
+        NSDate *db = [fm attributesOfItemAtPath:b error:nil][NSFileModificationDate] ?: [NSDate distantPast];
+        return [db compare:da];
+    }];
+
+    for (NSString *plistPath in candidatePlists) {
+        NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+        NSString *jsonStr = L3DExtractValidPtCoreJsonFromDict(dict, &matchedKey);
+        if (jsonStr.length) {
+            NSString *dst = [L3DGetSharedConfigDir() stringByAppendingPathComponent:@"ptcore_params.json"];
+            [jsonStr writeToFile:dst atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            if (outSourceInfo) {
+                *outSourceInfo = [NSString stringWithFormat:@"com.zj.live3d.plist (%@)", matchedKey ?: @"parameters"];
+            }
+            L3DDiagLog(@"Synced ShenAI params from %@ (key=%@)", plistPath, matchedKey);
+            return jsonStr;
+        }
+    }
+
+    if (outSourceInfo) {
+        *outSourceInfo = @"未在 LiveContainer 中找到 com.zj.live3d.plist 的有效校准参数";
+    }
+    return nil;
 }

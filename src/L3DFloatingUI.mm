@@ -169,6 +169,11 @@ static float sL3DVrFov = 80.0f;
 @property (nonatomic, strong) UISwitch *eyeTrackSwitch;
 @property (nonatomic, strong) UISwitch *eyeDistSwitch;
 @property (nonatomic, strong) UISwitch *eyeAlertSwitch;
+@property (nonatomic, strong) UISegmentedControl *filmBrandSeg;
+@property (nonatomic, strong) UILabel *filmBrandHintLabel;
+@property (nonatomic, strong) UIButton *autoCalibBtn;
+@property (nonatomic, strong) UIButton *manualCalibBtn;
+@property (nonatomic, strong) UIButton *officialSyncBtn;
 @property (nonatomic, strong, nullable) NSTimer *statusTimer;
 @property (nonatomic, assign) BOOL isLaunchingCalib;
 @property (nonatomic, assign) BOOL didFireDismissBlock;
@@ -652,18 +657,32 @@ static float sL3DVrFov = 80.0f;
     self.eyeDistSwitch  = [self addSwitchTo:s2 title:@"显示人眼距离" subtitle:@"在屏幕右上角显示实时观看距离 (mm)" action:@selector(onEyeDistChanged:)];
     self.eyeAlertSwitch = [self addSwitchTo:s2 title:@"距离过近提醒" subtitle:@"观看距离小于 300mm 时显示提示条" action:@selector(onEyeAlertChanged:)];
 
-    // 3. Calibration & Parameter Sync
+    // 3. Calibration & Parameter Sync (Select Film Brand / App First)
     [self addSectionHeader:@"光栅校准与全局参数"];
     UIStackView *s4 = nil;
     [self makeCardWithStack:&s4];
+
+    self.filmBrandSeg = [self addSegmentedTo:s4
+                                       title:@"选择裸眼 3D 膜 / 应用品牌（先选品牌再校准）"
+                                       items:@[@"3D饭 (立体通)", @"深AI幻境"]
+                                      action:@selector(onFilmBrandChanged:)];
+
+    self.filmBrandHintLabel = [[UILabel alloc] init];
+    self.filmBrandHintLabel.font = [UIFont systemFontOfSize:11];
+    self.filmBrandHintLabel.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
+    self.filmBrandHintLabel.numberOfLines = 0;
+    [s4 addArrangedSubview:self.filmBrandHintLabel];
 
     UIStackView *calRow = [[UIStackView alloc] init];
     calRow.axis = UILayoutConstraintAxisHorizontal;
     calRow.spacing = 6;
     calRow.distribution = UIStackViewDistributionFillEqually;
-    [calRow addArrangedSubview:[self makePillButton:@"自动校准" color:[UIColor systemIndigoColor] tag:0 action:@selector(onOpenAutoCalib)]];
-    [calRow addArrangedSubview:[self makePillButton:@"手动校准" color:[UIColor systemBlueColor] tag:0 action:@selector(onOpenManualCalib)]];
-    [calRow addArrangedSubview:[self makePillButton:@"3D饭同步" color:[UIColor systemTealColor] tag:0 action:@selector(onSync3DFan)]];
+    self.autoCalibBtn = [self makePillButton:@"自动校准" color:[UIColor systemIndigoColor] tag:0 action:@selector(onOpenAutoCalib)];
+    self.manualCalibBtn = [self makePillButton:@"手动校准" color:[UIColor systemBlueColor] tag:0 action:@selector(onOpenManualCalib)];
+    self.officialSyncBtn = [self makePillButton:@"官方同步" color:[UIColor systemTealColor] tag:0 action:@selector(onOfficialSync)];
+    [calRow addArrangedSubview:self.autoCalibBtn];
+    [calRow addArrangedSubview:self.manualCalibBtn];
+    [calRow addArrangedSubview:self.officialSyncBtn];
     [s4 addArrangedSubview:calRow];
 
     UIStackView *ioRow = [[UIStackView alloc] init];
@@ -691,9 +710,31 @@ static float sL3DVrFov = 80.0f;
     [self.contentStack addArrangedSubview:hidePillBtn];
 }
 
+- (void)refreshFilmBrandUI {
+    L3DEngine *e = [L3DEngine shared];
+    BOOL isShenAI = (e.filmBrand == L3DFilmBrandShenAI);
+    if (self.filmBrandSeg.selectedSegmentIndex != (NSInteger)e.filmBrand) {
+        self.filmBrandSeg.selectedSegmentIndex = (NSInteger)e.filmBrand;
+    }
+    [self.manualCalibBtn setTitle:(isShenAI ? @"手动微调" : @"手动校准") forState:UIControlStateNormal];
+    self.autoCalibBtn.alpha = isShenAI ? 0.55 : 1.0;
+    if (isShenAI) {
+        BOOL hasParams = [e isCalibratedForBrand:L3DFilmBrandShenAI];
+        self.filmBrandHintLabel.text = hasParams
+            ? @"当前已选深AI幻境 (ptcore)：已同步官方校准参数，可点「手动微调」微调 xoffAdd/pitchAdd/decross。"
+            : @"当前已选深AI幻境 (ptcore)：请先在 深AI幻境 App 内完成官方校准，再点「官方同步」一键读取容器内参数。";
+    } else {
+        BOOL hasParams = [e isCalibratedForBrand:L3DFilmBrand3DFan];
+        self.filmBrandHintLabel.text = hasParams
+            ? @"当前已选 3D饭 (S3dapi)：已校准，支持内置自动/手动校准与官方 3D饭 同步。"
+            : @"当前已选 3D饭 (S3dapi)：未校准，可点「官方同步」拉取 3D饭 参数或直接内置校准。";
+    }
+}
+
 - (void)syncFromEngine {
     L3DEngine *e = [L3DEngine shared];
     self.displaySeg.selectedSegmentIndex = (NSInteger)e.displayFormat;
+    [self refreshFilmBrandUI];
     self.scaleSeg.selectedSegmentIndex = MAX(0, MIN(2, (NSInteger)e.scaleMode));
     self.fullWidthZoom2xSwitch.on = e.fullWidthZoom2x;
     self.fullWidthZoom2xRow.hidden = (e.scaleMode != L3DScaleModeFullWidth);
@@ -763,16 +804,20 @@ static float sL3DVrFov = 80.0f;
     if (self.vrControlsStack.hidden == isPano) {
         self.vrControlsStack.hidden = !isPano;
     }
+    [self refreshFilmBrandUI];
+    NSString *brandStr = [L3DEngine nameForFilmBrand:e.filmBrand];
     NSString *calibStr = e.isCalibrated ? @"已校准" : @"未校准";
-    NSString *eyeStr = !e.eyeTrackingEnabled ? @"关" : (e.eyeTrackStatus > 0 ? [NSString stringWithFormat:@"%dmm", e.eyeTrackStatus] : @"搜索中");
+    NSString *eyeStr = (e.filmBrand == L3DFilmBrandShenAI)
+        ? @"ptcore"
+        : (!e.eyeTrackingEnabled ? @"关" : (e.eyeTrackStatus > 0 ? [NSString stringWithFormat:@"%dmm", e.eyeTrackStatus] : @"搜索中"));
     NSString *resStr = (e.lastInputWidth > 0)
         ? [NSString stringWithFormat:@"%dx%d %.0ffps", e.lastInputWidth, e.lastInputHeight, e.renderFPS]
         : @"等待画面";
     NSString *aiSuffix = (e.sourceFormat == L3DSourceFormat2D)
         ? [NSString stringWithFormat:@"\n2D转3D引擎: %@", e.ai2D3DStatusString]
         : @"";
-    self.statusLabel.text = [NSString stringWithFormat:@"画面源: %@ (%@)\n校准: %@  |  人眼: %@  |  已合成: %lu 帧%@",
-                             e.lastRenderBackend, resStr, calibStr, eyeStr, (unsigned long)e.renderedFrameCount, aiSuffix];
+    self.statusLabel.text = [NSString stringWithFormat:@"膜品牌: %@  |  画面源: %@ (%@)\n校准: %@  |  人眼: %@  |  已合成: %lu 帧%@",
+                             brandStr, e.lastRenderBackend, resStr, calibStr, eyeStr, (unsigned long)e.renderedFrameCount, aiSuffix];
 
     UIInterfaceOrientation ori = UIInterfaceOrientationUnknown;
     if (@available(iOS 13.0, *)) {
@@ -946,17 +991,47 @@ static float sL3DVrFov = 80.0f;
     }
 }
 
-- (void)onSync3DFan {
+- (void)onFilmBrandChanged:(UISegmentedControl *)seg {
+    L3DFilmBrand brand = (seg.selectedSegmentIndex == 1) ? L3DFilmBrandShenAI : L3DFilmBrand3DFan;
+    [L3DEngine shared].filmBrand = brand;
+    [self refreshFilmBrandUI];
+    [self refreshStatus];
+}
+
+- (void)onOfficialSync {
+    L3DEngine *e = [L3DEngine shared];
+    if (e.filmBrand == L3DFilmBrandShenAI) {
+        __weak L3DControlSheetVC *weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString *status = nil;
+            BOOL ok = [[L3DEngine shared] syncShenAIParamsWithStatus:&status];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                L3DControlSheetVC *strongSelf = weakSelf;
+                if (!strongSelf || !strongSelf.view.window || strongSelf.isBeingDismissed) return;
+                [strongSelf refreshStatus];
+                if (ok) {
+                    [strongSelf showAlert:@"深AI幻境 同步成功"
+                                  message:[NSString stringWithFormat:@"已从 %@ 读取校准参数并全局保存到 Live3DConfig/ptcore_params.json。", status ?: @"com.zj.live3d.plist"]];
+                } else {
+                    [strongSelf showAlert:@"未找到深AI幻境参数"
+                                  message:@"请先在 LiveContainer 内打开官方「深AI幻境」App 完成一次膜校准，再回来点「官方同步」；也可复制 ptcore JSON 后点「粘贴参数」。"];
+                }
+            });
+        });
+        return;
+    }
     L3DRequest3DFanSync(self);
 }
 
 - (void)onExportParams {
-    NSString *p = [[L3DEngine shared] exportCurrentParamsString];
+    L3DEngine *e = [L3DEngine shared];
+    NSString *p = [e exportCurrentParamsString];
+    NSString *brand = [L3DEngine nameForFilmBrand:e.filmBrand];
     if (p.length) {
         [UIPasteboard generalPasteboard].string = p;
-        [self showAlert:@"已复制校准参数" message:[NSString stringWithFormat:@"已将官方校准参数 (%lu 字符) 复制到剪贴板。", (unsigned long)p.length]];
+        [self showAlert:@"已复制校准参数" message:[NSString stringWithFormat:@"已将 %@ 校准参数 (%lu 字符) 复制到剪贴板。", brand, (unsigned long)p.length]];
     } else {
-        [self showAlert:@"导出失败" message:@"当前未读取到有效校准参数。"];
+        [self showAlert:@"导出失败" message:[NSString stringWithFormat:@"当前未读取到有效的 %@ 校准参数。", brand]];
     }
 }
 
@@ -966,27 +1041,45 @@ static float sL3DVrFov = 80.0f;
         [self showAlert:@"剪贴板为空" message:@"请先复制官方校准参数字符串后再试。"];
         return;
     }
-    BOOL ok = [[L3DEngine shared] apply3DFanParamsString:clip];
+    L3DEngine *e = [L3DEngine shared];
+    BOOL ok = (e.filmBrand == L3DFilmBrandShenAI)
+        ? [e applyShenAIParamsString:clip]
+        : [e apply3DFanParamsString:clip];
+    NSString *brand = [L3DEngine nameForFilmBrand:e.filmBrand];
     [self showAlert:(ok ? @"导入成功" : @"导入失败")
-            message:(ok ? @"已全局保存并重载校准参数。" : @"剪贴板中未找到有效的 3D饭 参数数据。")];
+            message:(ok ? [NSString stringWithFormat:@"已全局保存并应用 %@ 校准参数。", brand]
+                        : [NSString stringWithFormat:@"剪贴板中未找到有效的 %@ 参数数据。", brand])];
     [self refreshStatus];
 }
 
 - (void)onShowOpticalReport {
-    NSString *report = [[L3DEngine shared] opticalParamsReport];
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"底层光栅光学参数"
-                                                                message:report
-                                                         preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:@"复制报告" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [UIPasteboard generalPasteboard].string = report;
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:ac animated:YES completion:nil];
+    // Collect optical report asynchronously off main thread so UI NEVER freezes while 3D renders!
+    __weak L3DControlSheetVC *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *report = [[L3DEngine shared] opticalParamsReport] ?: @"无法读取光学参数";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            L3DControlSheetVC *strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.view.window || strongSelf.isBeingDismissed) return;
+            UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"底层光栅光学参数"
+                                                                        message:report
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+            [ac addAction:[UIAlertAction actionWithTitle:@"复制报告" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                [UIPasteboard generalPasteboard].string = report;
+            }]];
+            [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
+            [strongSelf presentViewController:ac animated:YES completion:nil];
+        });
+    });
 }
 
 - (void)onResetCalib {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"重置校准参数？"
-                                                                message:@"将恢复默认微调偏置并全局保存。"
+    L3DEngine *e = [L3DEngine shared];
+    NSString *brand = [L3DEngine nameForFilmBrand:e.filmBrand];
+    NSString *msg = (e.filmBrand == L3DFilmBrandShenAI)
+        ? @"将把深AI幻境的手动微调偏置 (xoffAdd / pitchAdd / decross) 归零并保留官方基础校准参数。"
+        : @"将恢复 3D饭 默认微调偏置并全局保存。";
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"重置 %@ 校准微调？", brand]
+                                                                message:msg
                                                          preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     __weak L3DControlSheetVC *weakSelf = self;
@@ -996,7 +1089,7 @@ static float sL3DVrFov = 80.0f;
         if (!strongSelf) return;
         [strongSelf syncFromEngine];
         [strongSelf refreshStatus];
-        [strongSelf showAlert:@"已重置" message:@"用户校准偏置已恢复默认值并保存。"];
+        [strongSelf showAlert:@"已重置" message:[NSString stringWithFormat:@"%@ 校准微调已恢复默认值并保存。", brand]];
     }]];
     [self presentViewController:ac animated:YES completion:nil];
 }
@@ -1063,12 +1156,65 @@ static float sL3DVrFov = 80.0f;
 }
 
 - (void)onOpenAutoCalib {
+    if ([L3DEngine shared].filmBrand == L3DFilmBrandShenAI) {
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"深AI幻境需使用官方校准"
+                                                                    message:@"深AI幻境采用普天未来 ptcore 光栅模型及 ChArUco 镜面支架标定，与 3D饭 自动校准算法不通用。请先在 深AI幻境 App 内完成官方校准，再点「官方同步」读取参数。"
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        __weak L3DControlSheetVC *weakSelf = self;
+        [ac addAction:[UIAlertAction actionWithTitle:@"立即官方同步" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+            [weakSelf onOfficialSync];
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:ac animated:YES completion:nil];
+        return;
+    }
     [self launchCalibrationSafelyWithBuilder:^UIViewController *{
         return L3DCreateAutoCalibrationVC();
     }];
 }
 
 - (void)onOpenManualCalib {
+    if ([L3DEngine shared].filmBrand == L3DFilmBrandShenAI) {
+        NSDictionary *pt = [[L3DEngine shared] readShenAIParamsDict];
+        if (!pt) {
+            [self showAlert:@"尚未同步深AI幻境参数" message:@"请先点击「官方同步」读取深AI幻境基础光栅参数后，再进行手动微调。"];
+            return;
+        }
+        double curXoff = [pt[@"xoffAdd"] doubleValue];
+        double curPitch = [pt[@"pitchAdd"] doubleValue];
+        double curDecross = [pt[@"decross"] doubleValue];
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"深AI幻境 手动微调"
+                                                                    message:@"已读取当前已保存参数，可直接微调相位 (xoffAdd)、节距 (pitchAdd) 与去串扰 (decross 0~1)："
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = @"xoffAdd (相位微调，默认 0)";
+            tf.text = [NSString stringWithFormat:@"%.4f", curXoff];
+            tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+        }];
+        [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = @"pitchAdd (节距微调，默认 0)";
+            tf.text = [NSString stringWithFormat:@"%.6f", curPitch];
+            tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+        }];
+        [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = @"decross (去串扰 0.0~1.0)";
+            tf.text = [NSString stringWithFormat:@"%.3f", curDecross];
+            tf.keyboardType = UIKeyboardTypeDecimalPad;
+        }];
+        [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        __weak L3DControlSheetVC *weakSelf = self;
+        [ac addAction:[UIAlertAction actionWithTitle:@"保存并生效" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+            double xoff = [ac.textFields[0].text doubleValue];
+            double pitch = [ac.textFields[1].text doubleValue];
+            double decross = [ac.textFields[2].text doubleValue];
+            BOOL ok = [[L3DEngine shared] updateShenAIFineTuneXoffAdd:xoff pitchAdd:pitch decross:decross];
+            [weakSelf refreshStatus];
+            [weakSelf showAlert:(ok ? @"微调已保存" : @"保存失败")
+                        message:(ok ? [NSString stringWithFormat:@"xoffAdd=%.4f, pitchAdd=%.6f, decross=%.3f", xoff, pitch, decross] : @"写入 ptcore_params.json 失败。")];
+        }]];
+        [self presentViewController:ac animated:YES completion:nil];
+        return;
+    }
     [self launchCalibrationSafelyWithBuilder:^UIViewController *{
         return L3DCreateManualCalibrationVC();
     }];

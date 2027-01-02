@@ -17,11 +17,21 @@ NSString *L3DGetSharedConfigDir(void);
 // NSBundle + S3DUtil + BundleID spoof hooks. Returns YES if S3dapi is ready.
 BOOL L3DLoadS3DApiAndInstallResourceHooks(void);
 
+// Dynamically loads FaceMeshIOSLib.framework + ptcore.framework (深AI幻境). Returns YES if PtCoreObjC is ready.
+BOOL L3DLoadPtCoreFramework(void);
+
 // Returns the runtime Class object for MS3DApi (or nil if not loaded)
 Class _Nullable L3DGetMS3DApiClass(void);
 
 // Returns the runtime Class object for S3DUtil (or nil if not loaded)
 Class _Nullable L3DGetS3DUtilClass(void);
+
+// Returns the runtime Class object for PtCoreObjC (or nil if not loaded)
+Class _Nullable L3DGetPtCoreObjCClass(void);
+
+// Syncs 深AI幻境 (com.zj.live3d) calibration JSON from LiveContainer Data/Application/*/Library/Preferences/com.zj.live3d.plist
+// into Live3DConfig/ptcore_params.json. Returns the synced JSON string on success.
+NSString * _Nullable L3DSyncShenAIParamsFromLiveContainer(NSString * _Nullable * _Nullable outSourceInfo);
 
 // Thread-local flag to spoof CFBundleIdentifier -> @"com.vstar3d.ddd" while S3dapi initializes
 void L3DSetSpoofBundleIDOnCurrentThread(BOOL spoof);

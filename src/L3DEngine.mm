@@ -3,6 +3,7 @@
 #import "L3DFloatingUI.h"
 #import "L3DMetalHook.h"
 #import "L3DPathAndHooks.h"
+#import "L3DPtCoreHook.h"
 #import "L3DVideoHook.h"
 #import "S3DApiBridge.h"
 #import <AVFoundation/AVFoundation.h>
@@ -508,6 +509,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 @property (nonatomic, strong) NSLock *renderLock;
 @property (nonatomic, strong) dispatch_queue_t eyeTrackQueue;
 @property (nonatomic, assign) BOOL isS3DReady;
+@property (nonatomic, assign) BOOL isPtCoreReady;
 @property (nonatomic, assign) int initReturnCode;
 @property (nonatomic, assign) int eyeTrackStatus;
 @property (nonatomic, assign) int lastNotifiedEyeStatus;
@@ -557,6 +559,11 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     double _origUserMove;
     int32_t _origModxy0;
     BOOL _appliedReverseCalib;
+    // 深AI幻境 (ptcore.framework) renderer state
+    void *_ptRenderer;
+    int _ptLastRotation;
+    int _ptLastStereoFmt;
+    BOOL _ptTriedAutoSync;
 }
 
 + (instancetype)shared {
@@ -566,6 +573,14 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         instance = [[L3DEngine alloc] init];
     });
     return instance;
+}
+
++ (NSString *)nameForFilmBrand:(L3DFilmBrand)brand {
+    switch (brand) {
+        case L3DFilmBrandShenAI: return @"深AI幻境";
+        case L3DFilmBrand3DFan:
+        default:                 return @"3D饭";
+    }
 }
 
 + (NSString *)nameForSourceFormat:(L3DSourceFormat)fmt {
@@ -587,6 +602,11 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _renderLock = [[NSLock alloc] init];
         dispatch_queue_attr_t eyeAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
         _eyeTrackQueue = dispatch_queue_create("com.live3d.eyetrack", eyeAttr);
+        _filmBrand = L3DFilmBrand3DFan;
+        _ptRenderer = NULL;
+        _ptLastRotation = -1;
+        _ptLastStereoFmt = -1;
+        _ptTriedAutoSync = NO;
         _displayFormat = L3DDisplayFormat2D;
         _sourceFormat = L3DSourceFormatLR;    // 3D 左右 (SBS)
         _scaleMode = L3DScaleModeStandard;    // 官方默认: 1 = 标准
@@ -835,7 +855,114 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
             _sourceFormat == L3DSourceFormatVR360TB || _sourceFormat == L3DSourceFormatVR360LR);
 }
 
-- (BOOL)isCalibrated {
+- (NSString *)shenAIParamsFilePath {
+    return [L3DGetSharedConfigDir() stringByAppendingPathComponent:@"ptcore_params.json"];
+}
+
+- (nullable NSDictionary<NSString *, id> *)readShenAIParamsDict {
+    NSString *path = [self shenAIParamsFilePath];
+    NSData *d = [NSData dataWithContentsOfFile:path];
+    if (!d) return nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if ([obj isKindOfClass:[NSDictionary class]] && ((NSDictionary *)obj)[@"cot"] != nil && ((NSDictionary *)obj)[@"pitch"] != nil) {
+        return (NSDictionary<NSString *, id> *)obj;
+    }
+    return nil;
+}
+
+- (nullable NSString *)exportShenAIParamsString {
+    NSString *str = [NSString stringWithContentsOfFile:[self shenAIParamsFilePath] encoding:NSUTF8StringEncoding error:nil];
+    if (str.length >= 16) return str;
+    if (L3DLoadPtCoreFramework()) {
+        Class ptCls = L3DGetPtCoreObjCClass();
+        SEL selGet = NSSelectorFromString(@"getParameters");
+        if (ptCls && [ptCls respondsToSelector:selGet]) {
+            L3DSetInLive3DPtCoreRender(YES);
+            NSString *live = ((NSString *(*)(id, SEL))objc_msgSend)(ptCls, selGet);
+            L3DSetInLive3DPtCoreRender(NO);
+            if ([live isKindOfClass:[NSString class]] && live.length >= 16) return live;
+        }
+    }
+    return nil;
+}
+
+- (void)pushShenAIParamsToPtCoreIfLoaded:(NSString *)jsonStr {
+    if (jsonStr.length < 16) return;
+    Class ptCls = L3DGetPtCoreObjCClass();
+    SEL selSet = NSSelectorFromString(@"setParameters:");
+    if (ptCls && [ptCls respondsToSelector:selSet]) {
+        L3DSetInLive3DPtCoreRender(YES);
+        ((void (*)(id, SEL, NSString *))objc_msgSend)(ptCls, selSet, jsonStr);
+        L3DSetInLive3DPtCoreRender(NO);
+    }
+}
+
+- (BOOL)applyShenAIParamsString:(NSString *)jsonStr {
+    if (![jsonStr isKindOfClass:[NSString class]] || jsonStr.length < 16) return NO;
+    NSString *trimmed = [jsonStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSData *d = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
+    id obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    if (![obj isKindOfClass:[NSDictionary class]]) return NO;
+    NSDictionary *dict = (NSDictionary *)obj;
+    if (dict[@"cot"] == nil || dict[@"pitch"] == nil) return NO;
+    NSError *err = nil;
+    BOOL wrote = [trimmed writeToFile:[self shenAIParamsFilePath] atomically:YES encoding:NSUTF8StringEncoding error:&err];
+    if (!wrote) return NO;
+    [self.renderLock lock];
+    [self pushShenAIParamsToPtCoreIfLoaded:trimmed];
+    [self.renderLock unlock];
+    L3DDiagLog(@"Saved ShenAI ptcore_params.json (%lu bytes)", (unsigned long)trimmed.length);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
+    });
+    return YES;
+}
+
+- (BOOL)syncShenAIParamsWithStatus:(NSString * _Nullable * _Nullable)outStatus {
+    NSString *info = nil;
+    NSString *jsonStr = L3DSyncShenAIParamsFromLiveContainer(&info);
+    if (outStatus) *outStatus = info;
+    if (jsonStr.length >= 16) {
+        [self.renderLock lock];
+        [self pushShenAIParamsToPtCoreIfLoaded:jsonStr];
+        [self.renderLock unlock];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
+        });
+        return YES;
+    }
+    return NO;
+}
+
+- (BOOL)updateShenAIFineTuneXoffAdd:(double)xoffAdd pitchAdd:(double)pitchAdd decross:(double)decross {
+    NSDictionary *orig = [self readShenAIParamsDict];
+    if (!orig) return NO;
+    NSMutableDictionary *mut = [orig mutableCopy];
+    mut[@"xoffAdd"] = @(xoffAdd);
+    mut[@"pitchAdd"] = @(pitchAdd);
+    mut[@"decross"] = @(fmax(0.0, fmin(1.0, decross)));
+    NSData *d = [NSJSONSerialization dataWithJSONObject:mut options:0 error:nil];
+    if (!d) return NO;
+    NSString *jsonStr = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    return [self applyShenAIParamsString:jsonStr];
+}
+
+- (void)resetShenAIFineTune {
+    NSDictionary *orig = [self readShenAIParamsDict];
+    if (!orig) return;
+    [self updateShenAIFineTuneXoffAdd:0.0 pitchAdd:0.0 decross:0.0];
+}
+
+- (BOOL)isCalibratedForBrand:(L3DFilmBrand)brand {
+    if (brand == L3DFilmBrandShenAI) {
+        if ([self readShenAIParamsDict] != nil) return YES;
+        if (!_ptTriedAutoSync) {
+            _ptTriedAutoSync = YES;
+            NSString *synced = L3DSyncShenAIParamsFromLiveContainer(NULL);
+            if (synced.length >= 16) return YES;
+        }
+        return NO;
+    }
     NSString *showPath = [L3DGetSharedConfigDir() stringByAppendingPathComponent:@"showpara.json"];
     if ([[NSFileManager defaultManager] fileExistsAtPath:showPath]) {
         return YES;
@@ -846,6 +973,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         return [(id)apiCls checkADJustData];
     }
     return NO;
+}
+
+- (BOOL)isCalibrated {
+    return [self isCalibratedForBrand:self.filmBrand];
 }
 
 - (nullable NSString *)readUUIDFromLocalConfig {
@@ -875,6 +1006,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:[self prefsFilePath]];
     if (!dict) return;
     NSInteger prefsVersion = [dict[@"prefsVersion"] integerValue];
+    if (dict[@"filmBrand"] != nil) {
+        NSInteger b = [dict[@"filmBrand"] integerValue];
+        _filmBrand = (b == (NSInteger)L3DFilmBrandShenAI) ? L3DFilmBrandShenAI : L3DFilmBrand3DFan;
+    }
     if (dict[@"sourceFormat"]) _sourceFormat = (L3DSourceFormat)[dict[@"sourceFormat"] integerValue];
     if (dict[@"scaleMode"]) _scaleMode = (L3DScaleMode)[dict[@"scaleMode"] integerValue];
     if (dict[@"fullWidthZoom2x"] != nil) {
@@ -914,6 +1049,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 - (void)saveSharedPreferences {
     NSDictionary *dict = @{
         @"prefsVersion": @(2),
+        @"filmBrand": @(self.filmBrand),
         @"sourceFormat": @(self.sourceFormat),
         @"scaleMode": @(self.scaleMode),
         @"fullWidthZoom2x": @(self.fullWidthZoom2x),
@@ -1470,6 +1606,220 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     }
 }
 
+- (BOOL)ensurePtCoreInitializedLocked {
+    if (self.isPtCoreReady && _ptRenderer != NULL) return YES;
+    if (!L3DLoadPtCoreFramework()) {
+        self.lastErrorMessage = @"未加载 ptcore.framework / FaceMeshIOSLib.framework，请检查 Tweaks/Live3D 目录并签名";
+        return NO;
+    }
+    Class ptCls = L3DGetPtCoreObjCClass();
+    if (!ptCls) {
+        self.lastErrorMessage = @"PtCoreObjC 类不可用";
+        return NO;
+    }
+    SEL selCreate = NSSelectorFromString(@"createRenderer");
+    SEL selInit   = NSSelectorFromString(@"initRenderer:");
+    SEL selForce  = NSSelectorFromString(@"setForceMode:");
+    if (![ptCls respondsToSelector:selCreate] || ![ptCls respondsToSelector:selInit]) {
+        self.lastErrorMessage = @"PtCoreObjC 接口不匹配";
+        return NO;
+    }
+    L3DSetInLive3DPtCoreRender(YES);
+    void *r = ((void *(*)(id, SEL))objc_msgSend)(ptCls, selCreate);
+    if (r) {
+        ((void (*)(id, SEL, void *))objc_msgSend)(ptCls, selInit, r);
+        if ([ptCls respondsToSelector:selForce]) {
+            ((void (*)(id, SEL, int))objc_msgSend)(ptCls, selForce, 1);
+        }
+    }
+    L3DSetInLive3DPtCoreRender(NO);
+    if (!r) {
+        self.lastErrorMessage = @"PtCore 渲染器创建失败";
+        return NO;
+    }
+    _ptRenderer = r;
+    _ptLastRotation = -1;
+    _ptLastStereoFmt = -1;
+    self.isPtCoreReady = YES;
+    self.lastErrorMessage = nil;
+
+    NSString *jsonStr = [NSString stringWithContentsOfFile:[self shenAIParamsFilePath] encoding:NSUTF8StringEncoding error:nil];
+    if (jsonStr.length < 16 && !_ptTriedAutoSync) {
+        _ptTriedAutoSync = YES;
+        jsonStr = L3DSyncShenAIParamsFromLiveContainer(NULL);
+    }
+    if (jsonStr.length >= 16) {
+        [self pushShenAIParamsToPtCoreIfLoaded:jsonStr];
+    }
+    L3DDiagLog(@"PtCoreObjC renderer initialized (ptr=%p, hasParams=%d)", r, (int)(jsonStr.length >= 16));
+    return YES;
+}
+
+- (BOOL)renderTextureWithPtCore:(id<MTLTexture>)inputTexture
+                     toDrawable:(id<CAMetalDrawable>)drawable
+           renderPassDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor
+                     viewRectPx:(CGRect)viewRectPx
+                    isLandscape:(BOOL)isLandscape
+                 overrideSource:(L3DSourceFormat)sourceFmt
+                        backend:(NSString *)backendName {
+    id<MTLDevice> dev = drawable.texture.device ?: inputTexture.device;
+    int inW = (int)inputTexture.width;
+    int inH = (int)inputTexture.height;
+    int drawW = (int)drawable.texture.width;
+    int drawH = (int)drawable.texture.height;
+    if (inW < 2 || inH < 2 || drawW < 2 || drawH < 2 || !dev) return NO;
+
+    self.lastInputWidth = inW;
+    self.lastInputHeight = inH;
+    float boost = _atomicBrightnessBoost.load(std::memory_order_relaxed);
+
+    // Reuse CoreML Depth Anything V2 for 2D->3D!
+    id<MTLTexture> depthSBSTex = nil;
+    int inType = (int)sourceFmt;
+    if (sourceFmt == L3DSourceFormat2D) {
+        L3DDepthEngine *depthEngine = [L3DDepthEngine shared];
+        [depthEngine prepareWithDevice:dev];
+        depthSBSTex = [depthEngine synthesizeSBSTextureFromInput:inputTexture
+                                                         device:dev
+                                                       swapEyes:self.swapEyes
+                                                       plusMode:self.plusModeEnabled
+                                                  depthStrength:_atomicAiDepthStrength.load(std::memory_order_relaxed)
+                                                brightnessBoost:boost];
+        if (depthSBSTex) {
+            _loggedDepthWarmupSkip = NO;
+            inType = (int)L3DSourceFormatLR;
+        } else {
+            if (!_loggedDepthWarmupSkip) {
+                _loggedDepthWarmupSkip = YES;
+                L3DDiagLog(@"2D->3D DepthEngine warming up (ShenAI backend)");
+            }
+            return NO;
+        }
+    }
+
+    if (![self.renderLock tryLock]) return NO;
+    if (!self.isActive) {
+        [self.renderLock unlock];
+        return NO;
+    }
+    if (![self ensurePtCoreInitializedLocked]) {
+        [self.renderLock unlock];
+        return NO;
+    }
+
+    self.device = dev;
+    if (!self.swapBlitQueue || self.swapBlitQueue.device != dev) {
+        self.swapBlitQueue = [dev newCommandQueue];
+    }
+
+    id<MTLTexture> texToRender = depthSBSTex ?: [self preprocessTextureForBrightnessAndSRGB:inputTexture device:dev boost:boost];
+    int viewX = MAX(0, (int)floor(viewRectPx.origin.x + 0.5));
+    int viewY = MAX(0, (int)floor(viewRectPx.origin.y + 0.5));
+    int rectW = (int)floor(viewRectPx.size.width + 0.5);
+    int rectH = (int)floor(viewRectPx.size.height + 0.5);
+    int viewW = (rectW >= 2 && rectW <= drawW) ? rectW : drawW;
+    int viewH = (rectH >= 2 && rectH <= drawH) ? rectH : drawH;
+
+    if (self.scaleMode == L3DScaleModeFullWidth && self.fullWidthZoom2x) {
+        texToRender = [self zoomTextureIfNeeded:texToRender device:dev inType:inType viewW:viewW viewH:viewH];
+    }
+
+    // Compute aspect-fit viewport inside viewRectPx (for Standard / FullWidth) or Fill
+    float dstX = (float)viewX;
+    float dstY = (float)viewY;
+    float dstW = (float)viewW;
+    float dstH = (float)viewH;
+    if (self.scaleMode != L3DScaleModeFill && texToRender.height > 0) {
+        double srcAspect = (double)texToRender.width / (double)texToRender.height;
+        if (depthSBSTex || self.scaleMode == L3DScaleModeFullWidth || srcAspect >= 2.6) {
+            srcAspect *= 0.5; // Full-SBS single-eye aspect
+        }
+        double boxAspect = (double)viewW / (double)viewH;
+        if (srcAspect > 0.05 && boxAspect > 0.05) {
+            if (srcAspect > boxAspect) {
+                dstH = (float)round((double)viewW / srcAspect);
+                dstY = (float)viewY + ((float)viewH - dstH) * 0.5f;
+            } else {
+                dstW = (float)round((double)viewH * srcAspect);
+                dstX = (float)viewX + ((float)viewW - dstW) * 0.5f;
+            }
+        }
+    }
+    float glBottom = fmaxf(0.0f, (float)drawH - (dstY + dstH));
+
+    // Native 4-orientation rotation for ptcore.framework (0/90/180/270)
+    int ori = gCachedInterfaceOrientation.load(std::memory_order_acquire);
+    int ptRot = isLandscape ? 90 : 0;
+    if (ori == (int)UIInterfaceOrientationPortrait)                ptRot = 0;
+    else if (ori == (int)UIInterfaceOrientationLandscapeRight)     ptRot = 90;
+    else if (ori == (int)UIInterfaceOrientationPortraitUpsideDown) ptRot = 180;
+    else if (ori == (int)UIInterfaceOrientationLandscapeLeft)      ptRot = 270;
+
+    int desiredStereoFmt = (depthSBSTex != nil) ? 0 : (self.swapEyes ? 1 : 0);
+
+    Class ptCls = L3DGetPtCoreObjCClass();
+    MTLRenderPassDescriptor *rpd = [renderPassDescriptor copy];
+    if (rpd.colorAttachments[0].texture == nil) {
+        rpd.colorAttachments[0].texture = drawable.texture;
+    }
+    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    BOOL ok = NO;
+    L3DSetInLive3DPtCoreRender(YES);
+    @try {
+        if (ptRot != _ptLastRotation) {
+            SEL selRot = NSSelectorFromString(@"setRotation:");
+            if ([ptCls respondsToSelector:selRot]) {
+                ((void (*)(id, SEL, int))objc_msgSend)(ptCls, selRot, ptRot);
+            }
+            _ptLastRotation = ptRot;
+        }
+        if (desiredStereoFmt != _ptLastStereoFmt) {
+            SEL selFmt = NSSelectorFromString(@"setStereoFmt:");
+            if ([ptCls respondsToSelector:selFmt]) {
+                ((void (*)(id, SEL, int))objc_msgSend)(ptCls, selFmt, desiredStereoFmt);
+            }
+            _ptLastStereoFmt = desiredStereoFmt;
+        }
+        SEL selUpdate = NSSelectorFromString(@"updateMediaTexture::");
+        SEL selDraw   = NSSelectorFromString(@"drawFrame:withLeft:bottom:width:height:screenWidth:screenHeight:renderPassDescriptor:drawable:");
+        if ([ptCls respondsToSelector:selUpdate] && [ptCls respondsToSelector:selDraw]) {
+            ((void (*)(id, SEL, void *, void *))objc_msgSend)(ptCls, selUpdate, _ptRenderer, (__bridge void *)texToRender);
+            ok = ((BOOL (*)(id, SEL, void *, float, float, float, float, float, float, void *, void *))objc_msgSend)(
+                ptCls, selDraw, _ptRenderer,
+                dstX, glBottom, dstW, dstH,
+                (float)drawW, (float)drawH,
+                (__bridge void *)rpd, (__bridge void *)drawable);
+        }
+    } @catch (NSException *ex) {
+        L3DDiagLog(@"PtCoreObjC drawFrame exception: %@ (%@)", ex.name, ex.reason);
+        ok = NO;
+    }
+    L3DSetInLive3DPtCoreRender(NO);
+
+    if (ok) {
+        self.lastRenderedTexture = texToRender;
+        [self noteSynthesizableSurfaceActivity];
+        self.renderedFrameCount += 1;
+        self.fpsFrameCount += 1;
+        CFTimeInterval now = CACurrentMediaTime();
+        if (self.fpsLastTime == 0.0) {
+            self.fpsLastTime = now;
+        } else if (now - self.fpsLastTime >= 0.5) {
+            self.renderFPS = (float)(self.fpsFrameCount / (now - self.fpsLastTime));
+            self.fpsFrameCount = 0;
+            self.fpsLastTime = now;
+        }
+        if (backendName.length) {
+            self.lastRenderBackend = [NSString stringWithFormat:@"%@(深AI)", backendName];
+        }
+    }
+    [self.renderLock unlock];
+    return ok;
+}
+
 - (BOOL)renderTexture:(id<MTLTexture>)inputTexture
            toDrawable:(id<CAMetalDrawable>)drawable
  renderPassDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor
@@ -1480,6 +1830,17 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
               backend:(NSString *)backendName {
     if (!inputTexture || !drawable || !renderPassDescriptor) return NO;
     if (!forCalibMode && !self.isActive) return NO;
+
+    // Route to 深AI幻境 (ptcore.framework) backend when selected
+    if (!forCalibMode && self.filmBrand == L3DFilmBrandShenAI) {
+        return [self renderTextureWithPtCore:inputTexture
+                                  toDrawable:drawable
+                        renderPassDescriptor:renderPassDescriptor
+                                  viewRectPx:viewRectPx
+                                 isLandscape:isLandscape
+                              overrideSource:sourceFmt
+                                     backend:backendName];
+    }
 
     id<MTLDevice> dev = drawable.texture.device ?: inputTexture.device;
     if (![self ensureInitializedWithDevice:dev]) {
@@ -1856,6 +2217,18 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     });
 }
 
+- (void)setFilmBrand:(L3DFilmBrand)filmBrand {
+    if (_filmBrand == filmBrand) return;
+    _filmBrand = filmBrand;
+    _atomicMixDirty.store(true, std::memory_order_release);
+    [self saveSharedPreferences];
+    [self updateEyeTrackingState];
+    L3DDiagLog(@"FilmBrand switched -> %ld (%@)", (long)filmBrand, [L3DEngine nameForFilmBrand:filmBrand]);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:L3DEngineStateDidChangeNotification object:self];
+    });
+}
+
 - (void)setSourceFormat:(L3DSourceFormat)sourceFormat {
     _sourceFormat = sourceFormat;
     _atomicMixDirty.store(true, std::memory_order_release);
@@ -2005,7 +2378,8 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 - (void)updateEyeTrackingState {
-    BOOL shouldRun = (self.eyeTrackingEnabled &&
+    BOOL shouldRun = (self.filmBrand == L3DFilmBrand3DFan &&
+                      self.eyeTrackingEnabled &&
                       self.displayFormat == L3DDisplayFormat3D &&
                       !self.isCalibrating);
     dispatch_async(self.eyeTrackQueue, ^{
@@ -2149,36 +2523,79 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 - (NSString *)opticalParamsReport {
-    [self ensureInitializedWithDevice:MTLCreateSystemDefaultDevice()];
     NSMutableString *s = [NSMutableString string];
+    [s appendFormat:@"宿主App: %@\n", [NSBundle mainBundle].bundleIdentifier ?: @"?"];
+    [s appendFormat:@"当前膜品牌: %@\n", [L3DEngine nameForFilmBrand:self.filmBrand]];
+
+    if (self.filmBrand == L3DFilmBrandShenAI) {
+        BOOL ptLoaded = (L3DGetPtCoreObjCClass() != nil);
+        NSDictionary *pt = [self readShenAIParamsDict];
+        [s appendFormat:@"SDK: ptcore.framework (%@)\n", ptLoaded ? @"已加载" : @"待开启3D加载"];
+        [s appendFormat:@"校准: %@ | 画面源=%@ (%dx%d %.0ffps)\n",
+         (pt != nil) ? @"已同步" : @"未同步",
+         self.lastRenderBackend, self.lastInputWidth, self.lastInputHeight, self.renderFPS];
+        if (pt) {
+            [s appendString:@"\n--- 深AI幻境 光学参数 (ptcore) ---\n"];
+            for (NSString *k in @[@"cot", @"pitch", @"xoff", @"xoffAdd", @"pitchAdd", @"decross", @"idxPower", @"t0", @"toff", @"f", @"zmin", @"zmax", @"rgbOrder", @"rgbHor", @"oledoff", @"rotationCalib"]) {
+                if (pt[k] != nil) {
+                    [s appendFormat:@"%@: %@\n", k, pt[k]];
+                }
+            }
+        } else {
+            [s appendString:@"\n尚未同步深AI幻境校准参数。请先在 深AI幻境 App 内完成校准，然后点击「官方同步」或「粘贴参数」。\n"];
+        }
+        return s;
+    }
+
     Class apiCls = L3DGetMS3DApiClass();
     Class utilCls = L3DGetS3DUtilClass();
     NSString *ver = (apiCls && [apiCls respondsToSelector:@selector(getVer)]) ? [(id)apiCls getVer] : @"?";
     NSString *dev = (utilCls && [utilCls respondsToSelector:@selector(getDeviceName)]) ? [(id)utilCls getDeviceName] : @"?";
     BOOL sup = (utilCls && [utilCls respondsToSelector:@selector(isSupportDevice)]) ? [(id)utilCls isSupportDevice] : NO;
-    [s appendFormat:@"宿主App: %@\n", [NSBundle mainBundle].bundleIdentifier ?: @"?"];
     [s appendFormat:@"SDK版本: %@ | 机型: %@ (支持=%@)\n", ver ?: @"?", dev ?: @"?", sup ? @"YES" : @"NO"];
     [s appendFormat:@"校准: %@ | InitRet=%d | 画面源=%@ (%dx%d %.0ffps)\n",
      self.isCalibrated ? @"已校准" : @"未校准", self.initReturnCode,
      self.lastRenderBackend, self.lastInputWidth, self.lastInputHeight, self.renderFPS];
     [s appendFormat:@"UUID: %@\n", [self readUUIDFromLocalConfig] ?: @"(未绑定)"];
 
-    [self.renderLock lock];
-    id<L3DMS3DApiProtocol> api = self.api;
-    if (api && self.isS3DReady && self.initReturnCode > 0 && self.isCalibrated) {
-        [s appendString:@"\n--- 光栅光学参数 ---\n"];
-        if ([api respondsToSelector:@selector(getLcdCurrL)])     [s appendFormat:@"CurrL: %.2f mm\n", [api getLcdCurrL]];
-        if ([api respondsToSelector:@selector(getLcdBestL)])     [s appendFormat:@"BestL: %.2f mm\n", [api getLcdBestL]];
-        if ([api respondsToSelector:@selector(getLcdCotA)])      [s appendFormat:@"CotA: %.6f\n", [api getLcdCotA]];
-        if ([api respondsToSelector:@selector(getLcdCotB)])      [s appendFormat:@"CotB: %.6f\n", [api getLcdCotB]];
-        if ([api respondsToSelector:@selector(getLcdD)])         [s appendFormat:@"LcdD: %.6f\n", [api getLcdD]];
-        if ([api respondsToSelector:@selector(getLcdWp)])        [s appendFormat:@"LcdWp: %.6f\n", [api getLcdWp]];
-        if ([api respondsToSelector:@selector(getLcdLineWidth)]) [s appendFormat:@"LineWidth: %.6f\n", [api getLcdLineWidth]];
-        if ([api respondsToSelector:@selector(getLcdCover)])     [s appendFormat:@"LcdCover: %.6f\n", [api getLcdCover]];
-        if ([api respondsToSelector:@selector(getUserRotate)])   [s appendFormat:@"UserRotate: %.6f\n", [api getUserRotate]];
-        if ([api respondsToSelector:@selector(getUserMove)])     [s appendFormat:@"UserMove: %.6f\n", [api getUserMove]];
+    BOOL gotLive = NO;
+    if ([self.renderLock lockBeforeDate:[NSDate dateWithTimeIntervalSinceNow:0.25]]) {
+        id<L3DMS3DApiProtocol> api = self.api;
+        if (api && self.isS3DReady && self.initReturnCode > 0 && self.isCalibrated) {
+            gotLive = YES;
+            [s appendString:@"\n--- 光栅光学参数 ---\n"];
+            if ([api respondsToSelector:@selector(getLcdCurrL)])     [s appendFormat:@"CurrL: %.2f mm\n", [api getLcdCurrL]];
+            if ([api respondsToSelector:@selector(getLcdBestL)])     [s appendFormat:@"BestL: %.2f mm\n", [api getLcdBestL]];
+            if ([api respondsToSelector:@selector(getLcdCotA)])      [s appendFormat:@"CotA: %.6f\n", [api getLcdCotA]];
+            if ([api respondsToSelector:@selector(getLcdCotB)])      [s appendFormat:@"CotB: %.6f\n", [api getLcdCotB]];
+            if ([api respondsToSelector:@selector(getLcdD)])         [s appendFormat:@"LcdD: %.6f\n", [api getLcdD]];
+            if ([api respondsToSelector:@selector(getLcdWp)])        [s appendFormat:@"LcdWp: %.6f\n", [api getLcdWp]];
+            if ([api respondsToSelector:@selector(getLcdLineWidth)]) [s appendFormat:@"LineWidth: %.6f\n", [api getLcdLineWidth]];
+            if ([api respondsToSelector:@selector(getLcdCover)])     [s appendFormat:@"LcdCover: %.6f\n", [api getLcdCover]];
+            if ([api respondsToSelector:@selector(getUserRotate)])   [s appendFormat:@"UserRotate: %.6f\n", [api getUserRotate]];
+            if ([api respondsToSelector:@selector(getUserMove)])     [s appendFormat:@"UserMove: %.6f\n", [api getUserMove]];
+            if ([api respondsToSelector:@selector(getUserWpFix)])    [s appendFormat:@"UserWpFix: %.6f\n", [api getUserWpFix]];
+            if ([api respondsToSelector:@selector(getUserDFix)])     [s appendFormat:@"UserDFix: %.6f\n", [api getUserDFix]];
+        }
+        [self.renderLock unlock];
     }
-    [self.renderLock unlock];
+
+    if (!gotLive && self.isCalibrated) {
+        NSString *showPath = [L3DGetSharedConfigDir() stringByAppendingPathComponent:@"showpara.json"];
+        NSData *d = [NSData dataWithContentsOfFile:showPath];
+        NSDictionary *json = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+        NSDictionary *data = ([json isKindOfClass:[NSDictionary class]] && [json[@"Data"] isKindOfClass:[NSDictionary class]]) ? json[@"Data"] : nil;
+        if (data) {
+            [s appendString:@"\n--- 已保存光学参数 (磁盘缓存) ---\n"];
+            for (NSString *k in @[@"LensW", @"LensR", @"LcdD", @"LcdWp", @"Rotate", @"Move", @"WpFix", @"DFix", @"BestL"]) {
+                if (data[k] != nil) {
+                    [s appendFormat:@"%@: %@\n", k, data[k]];
+                }
+            }
+        } else if (!self.isS3DReady) {
+            [s appendString:@"\n(3D 引擎尚未启动，开启一次 3D 合成后可读取实时光学参数)\n"];
+        }
+    }
     return s;
 }
 
@@ -2273,6 +2690,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 - (void)resetCalibration {
+    if (self.filmBrand == L3DFilmBrandShenAI) {
+        [self resetShenAIFineTune];
+        return;
+    }
     [self.renderLock lock];
     if (self.api) {
         if ([self.api respondsToSelector:@selector(setReset)]) [self.api setReset];
@@ -2364,6 +2785,9 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 }
 
 - (nullable NSString *)exportCurrentParamsString {
+    if (self.filmBrand == L3DFilmBrandShenAI) {
+        return [self exportShenAIParamsString];
+    }
     if (!L3DLoadS3DApiAndInstallResourceHooks()) return nil;
     Class apiCls = L3DGetMS3DApiClass();
     if (apiCls && [apiCls respondsToSelector:@selector(getParams)]) {

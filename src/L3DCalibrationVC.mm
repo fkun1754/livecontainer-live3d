@@ -613,7 +613,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     self.mtkView = [[MTKView alloc] initWithFrame:self.view.bounds device:device];
-    self.mtkView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.mtkView.autoresizingMask = UIViewAutoresizingNone;
+    self.mtkView.autoResizeDrawable = NO;
     self.mtkView.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
     self.mtkView.depthStencilPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
     self.mtkView.framebufferOnly = NO;
@@ -797,7 +798,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 }
 
 - (BOOL)shouldAutorotate { return YES; }
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscapeRight; }
 - (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation { return UIInterfaceOrientationLandscapeRight; }
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (BOOL)sa_autoTrackPageIgnored { return YES; }
@@ -1045,7 +1046,10 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     BOOL isNativeLandscape = (vb.size.width > vb.size.height);
     CGFloat W, H;
     CGFloat hudSafeLeft, hudSafeRight, hudSafeTop, hudSafeBottom;
+    CGFloat nativeScale = [UIScreen mainScreen].nativeScale;
     if (isNativeLandscape) {
+        self.mtkView.transform = CGAffineTransformIdentity;
+        self.mtkView.frame = vb;
         self.hudContainer.transform = CGAffineTransformIdentity;
         self.hudContainer.frame = vb;
         W = vb.size.width;
@@ -1055,10 +1059,17 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         hudSafeTop    = MAX(12.0, safe.top + 8.0);
         hudSafeBottom = MAX(14.0, safe.bottom + 8.0);
     } else {
-        // Host locked portrait -> rotate HUD +90 deg CW:
-        // physical top (front camera) -> HUD LEFT, physical bottom -> HUD RIGHT
+        // Host / LiveContainer locked portrait -> rotate BOTH mtkView & HUD +90 deg CW:
+        // physical top (front camera) -> LEFT, physical bottom -> RIGHT.
+        // CoreAnimation composites the +90 deg CW landscape CAMetalLayer 1:1 onto physical OLED
+        // identically to native UIInterfaceOrientationLandscapeRight, so Step 1/2/3 (giraffe)
+        // always weave in true native landscape (ori=0) with zero portrait distortion!
         W = vb.size.height;
         H = vb.size.width;
+        self.mtkView.transform = CGAffineTransformIdentity;
+        self.mtkView.bounds = CGRectMake(0, 0, W, H);
+        self.mtkView.center = CGPointMake(CGRectGetMidX(vb), CGRectGetMidY(vb));
+        self.mtkView.transform = CGAffineTransformMakeRotation(M_PI_2);
         self.hudContainer.transform = CGAffineTransformIdentity;
         self.hudContainer.bounds = CGRectMake(0, 0, W, H);
         self.hudContainer.center = CGPointMake(CGRectGetMidX(vb), CGRectGetMidY(vb));
@@ -1067,6 +1078,12 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         hudSafeRight  = MAX(24.0, safe.bottom + 10.0);
         hudSafeTop    = MAX(12.0, safe.right + 8.0);
         hudSafeBottom = MAX(14.0, safe.left + 8.0);
+    }
+    CGSize targetDrawable = CGSizeMake(round(W * nativeScale), round(H * nativeScale));
+    if (targetDrawable.width >= 2.0 && targetDrawable.height >= 2.0 &&
+        (fabs(self.mtkView.drawableSize.width - targetDrawable.width) > 0.5 ||
+         fabs(self.mtkView.drawableSize.height - targetDrawable.height) > 0.5)) {
+        self.mtkView.drawableSize = targetDrawable;
     }
 
     UIInterfaceOrientation sceneOri = UIInterfaceOrientationLandscapeRight;
@@ -1164,10 +1181,24 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
     [self.calibLock lock];
     if (self.calibApi && [self.calibApi respondsToSelector:@selector(handAdjust:)]) {
-        int mode = (step == 1) ? 1 : ((step == 2) ? 2 : 0);
-        [self.calibApi handAdjust:mode];
+        if (step == 1) {
+            // S3dapi -[MS3DApi handAdjust:1] internally calls S3DParam::SetReset(), wiping saved
+            // UserWpFix/UserDFix/UserRotate/UserMove back to 0! Snapshot & restore them so manual
+            // calibration always starts from the user's previously saved calibration state.
+            double savedWpFix = [self.calibApi respondsToSelector:@selector(getUserWpFix)] ? [self.calibApi getUserWpFix] : 0.0;
+            double savedDFix  = [self.calibApi respondsToSelector:@selector(getUserDFix)] ? [self.calibApi getUserDFix] : 0.0;
+            double savedRot   = [self.calibApi respondsToSelector:@selector(getUserRotate)] ? [self.calibApi getUserRotate] : 0.0;
+            double savedMov   = [self.calibApi respondsToSelector:@selector(getUserMove)] ? [self.calibApi getUserMove] : 0.0;
+            [self.calibApi handAdjust:1];
+            if ([self.calibApi respondsToSelector:@selector(setUserWpFix:)]) [self.calibApi setUserWpFix:savedWpFix];
+            if ([self.calibApi respondsToSelector:@selector(setUserDFix:)])  [self.calibApi setUserDFix:savedDFix];
+            if ([self.calibApi respondsToSelector:@selector(setUserRotate:)]) [self.calibApi setUserRotate:savedRot];
+            if ([self.calibApi respondsToSelector:@selector(setUserMove:)])  [self.calibApi setUserMove:savedMov];
+        } else {
+            int mode = (step == 2) ? 2 : 0;
+            [self.calibApi handAdjust:mode];
+        }
     }
-    // Sync slider zero-baseline AFTER handAdjust: (handAdjust:1 resets rotate/move/wpFix/dFix to 0!)
     if (self.calibApi) {
         if (step == 1) {
             self.didAdjustCotFix = NO;

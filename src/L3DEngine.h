@@ -7,7 +7,13 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-#define L3D_MODULE_VERSION @"v1.0.3"
+#define L3D_MODULE_VERSION @"v1.0.4"
+
+// Supported naked-eye 3D film / SDK brands (select brand first before calibration/sync)
+typedef NS_ENUM(NSInteger, L3DFilmBrand) {
+    L3DFilmBrand3DFan  = 0, // 3D饭 / 立体通 (S3dapi.framework)
+    L3DFilmBrandShenAI = 1, // 深AI幻境 (ptcore.framework)
+};
 
 // Exact official 3DFan S3dapi inTextureType enum (verified from Runner + VRInput disassembly)
 typedef NS_ENUM(NSInteger, L3DSourceFormat) {
@@ -48,6 +54,7 @@ void L3DRefreshCachedScreenOrientation(void);
 
 + (instancetype)shared;
 
+@property (nonatomic, assign) L3DFilmBrand filmBrand;
 @property (nonatomic, assign) L3DDisplayFormat displayFormat;
 @property (nonatomic, assign) L3DSourceFormat sourceFormat;
 @property (nonatomic, assign) L3DScaleMode scaleMode;
@@ -68,6 +75,7 @@ void L3DRefreshCachedScreenOrientation(void);
 @property (nonatomic, readonly) BOOL isActive;
 @property (nonatomic, readonly) BOOL hasSynthesizableSurface;
 @property (nonatomic, readonly) BOOL isS3DReady;
+@property (nonatomic, readonly) BOOL isPtCoreReady;
 @property (nonatomic, readonly) BOOL isCalibrated;
 @property (nonatomic, readonly) int initReturnCode;
 @property (nonatomic, readonly) int eyeTrackStatus; // <=0 not locked, >0 distance in mm
@@ -79,12 +87,22 @@ void L3DRefreshCachedScreenOrientation(void);
 @property (nonatomic, readonly) int lastInputWidth;
 @property (nonatomic, readonly) int lastInputHeight;
 
++ (NSString *)nameForFilmBrand:(L3DFilmBrand)brand;
 + (NSString *)nameForSourceFormat:(L3DSourceFormat)fmt;
 - (BOOL)isPanoramaFormat;
+- (BOOL)isCalibratedForBrand:(L3DFilmBrand)brand;
 
 - (BOOL)ensureInitializedWithDevice:(id<MTLDevice>)device;
 - (void)reloadAfterCalibrationSync;
 - (nullable NSString *)readUUIDFromLocalConfig;
+
+// 深AI幻境 (ptcore.framework) calibration sync, import/export & fine-tune
+- (BOOL)syncShenAIParamsWithStatus:(NSString * _Nullable * _Nullable)outStatus;
+- (BOOL)applyShenAIParamsString:(NSString *)jsonStr;
+- (nullable NSString *)exportShenAIParamsString;
+- (nullable NSDictionary<NSString *, id> *)readShenAIParamsDict;
+- (BOOL)updateShenAIFineTuneXoffAdd:(double)xoffAdd pitchAdd:(double)pitchAdd decross:(double)decross;
+- (void)resetShenAIFineTune;
 
 // Called by Video/Metal/PtCore hooks whenever a synthesizable video or 3D surface is active
 - (void)noteSynthesizableSurfaceActivity;
