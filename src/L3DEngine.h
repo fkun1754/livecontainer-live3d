@@ -58,7 +58,7 @@ void L3DRefreshCachedScreenOrientation(void);
 @property (nonatomic, assign) BOOL showEyeDistance;
 @property (nonatomic, assign) BOOL showEyeDistanceAlert;
 @property (nonatomic, assign) BOOL plusModeEnabled;      // 官方3D效果增强模式 (默认关闭以保持高亮度，与官方ProtoV3DMTKView一致)
-@property (nonatomic, assign) float aiDepthStrength;     // AI 2D->3D 深度强度调节 (0.5 ~ 5.0)
+@property (nonatomic, assign) float aiDepthStrength;     // AI 2D->3D 深度强度调节 (0.5 ~ 10.0)
 @property (nonatomic, assign) float brightnessBoost;     // 3D亮度补偿 (1.0 ~ 1.25, 默认1.15)
 @property (nonatomic, assign) BOOL autoBrightnessEnabled;// 3D开启时自动提亮背光，关闭时恢复 (默认开启)
 

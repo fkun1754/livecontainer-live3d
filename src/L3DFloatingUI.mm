@@ -469,9 +469,9 @@ static float sL3DVrFov = 80.0f;
     [s0 addArrangedSubview:self.statusLabel];
 
     self.orientationWarnLabel = [[UILabel alloc] init];
-    self.orientationWarnLabel.text = @"提示：当前横屏方向与光栅膜相反，请将手机旋转 180 度使前置镜头位于左侧。";
-    self.orientationWarnLabel.font = [UIFont boldSystemFontOfSize:12];
-    self.orientationWarnLabel.textColor = [UIColor colorWithRed:1.0 green:0.78 blue:0.35 alpha:1.0];
+    self.orientationWarnLabel.text = @"反向横屏：已启用对称人眼追踪（如景深反转可开启左右眼互换）";
+    self.orientationWarnLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    self.orientationWarnLabel.textColor = [UIColor colorWithRed:0.35 green:0.88 blue:1.0 alpha:0.95];
     self.orientationWarnLabel.numberOfLines = 0;
     self.orientationWarnLabel.hidden = YES;
     [s0 addArrangedSubview:self.orientationWarnLabel];
@@ -605,7 +605,7 @@ static float sL3DVrFov = 80.0f;
 
     self.depthStrengthSlider = [[UISlider alloc] init];
     self.depthStrengthSlider.minimumValue = 0.5f;
-    self.depthStrengthSlider.maximumValue = 5.0f;
+    self.depthStrengthSlider.maximumValue = 10.0f;
     self.depthStrengthSlider.minimumTrackTintColor = [UIColor colorWithRed:0.14 green:0.72 blue:0.86 alpha:1.0];
     [self.depthStrengthSlider addTarget:self action:@selector(onDepthStrengthChanged:) forControlEvents:UIControlEventValueChanged];
     [self.depthStrengthSlider addTarget:self action:@selector(onDepthStrengthCommit:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
@@ -700,8 +700,8 @@ static float sL3DVrFov = 80.0f;
     self.swapEyesSwitch.on = e.swapEyes;
     self.plusModeSwitch.on = e.plusModeEnabled;
     self.autoStopSwitch.on = e.autoStopWhenNoSurface;
-    self.depthStrengthSlider.value = MAX(0.5f, MIN(5.0f, e.aiDepthStrength));
-    self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 5.0", self.depthStrengthSlider.value];
+    self.depthStrengthSlider.value = MAX(0.5f, MIN(10.0f, e.aiDepthStrength));
+    self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 10.0", self.depthStrengthSlider.value];
     float boost = fmaxf(1.0f, fminf(1.25f, e.brightnessBoost));
     self.brightnessBoostSlider.value = boost;
     self.brightnessBoostLabel.text = [self formattedBrightnessBoost:boost];
@@ -863,13 +863,13 @@ static float sL3DVrFov = 80.0f;
 - (void)onDepthStrengthChanged:(UISlider *)slider {
     float snapped = roundf(slider.value * 10.0f) / 10.0f;
     [[L3DEngine shared] setAiDepthStrength:snapped persist:NO];
-    self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 5.0", snapped];
+    self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 10.0", snapped];
 }
 
 - (void)onDepthStrengthCommit:(UISlider *)slider {
     float snapped = roundf(slider.value * 10.0f) / 10.0f;
     [[L3DEngine shared] setAiDepthStrength:snapped persist:YES];
-    self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 5.0", snapped];
+    self.depthStrengthLabel.text = [NSString stringWithFormat:@"%.1fx / 10.0", snapped];
 }
 
 - (NSString *)formattedBrightnessBoost:(float)val {

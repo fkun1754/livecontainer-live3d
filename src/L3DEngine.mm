@@ -10,6 +10,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <QuartzCore/QuartzCore.h>
 #import <atomic>
+#import <cmath>
 #import <cstring>
 #import <exception>
 #import <objc/message.h>
@@ -22,6 +23,11 @@ NSNotificationName const L3DEngineEyeStatusDidChangeNotification = @"L3DEngineEy
 // Cached screen orientation updated on main thread so render threads NEVER touch UIKit!
 // -1 = unknown, 0 = portrait, 1 = landscape
 static std::atomic<int> gCachedIsLandscape{-1};
+static std::atomic<int> gCachedInterfaceOrientation{(int)UIInterfaceOrientationUnknown};
+
+static inline BOOL L3DIsReverseLandscape(void) {
+    return gCachedInterfaceOrientation.load(std::memory_order_acquire) == (int)UIInterfaceOrientationLandscapeLeft;
+}
 
 // Track host UI's idleTimerDisabled so disabling 3D / exiting calibration restores host rules,
 // while active 3D synthesis ALWAYS keeps screen awake (常亮)!
@@ -79,6 +85,45 @@ static void swizzled_setActiveVideoMaxFrameDuration(AVCaptureDevice *self, SEL _
         dur = L3DClampFrameDurationForDevice(self, dur);
     }
     ((void (*)(id, SEL, CMTime))orig_setActiveVideoMaxFrameDuration)(self, _cmd, dur);
+}
+
+// Reverse-landscape (UIInterfaceOrientationLandscapeLeft, front camera on RIGHT) symmetric eye-tracking hook:
+// Official S3dapi VIDetectEyes hardcodes connection.videoOrientation = AVCaptureVideoOrientationLandscapeRight (3),
+// which feeds BlazeFace an upside-down (180-deg rotated) frame in reverse landscape so face detection fails.
+// Dynamically switching connection.videoOrientation to LandscapeLeft (4) hardware-rotates the frame 180 deg
+// upright while keeping videoMirrored = YES, preserving exact upright tracking deltas (dX, dY, dZ).
+static IMP orig_VIDetectEyes_captureOutput = NULL;
+static void swizzled_VIDetectEyes_captureOutput(id self, SEL _cmd, AVCaptureOutput *output, CMSampleBufferRef sampleBuffer, AVCaptureConnection *connection) {
+    if (connection && connection.isVideoOrientationSupported) {
+        BOOL reverseLand = L3DIsReverseLandscape();
+        AVCaptureVideoOrientation desired = reverseLand
+            ? AVCaptureVideoOrientationLandscapeLeft
+            : AVCaptureVideoOrientationLandscapeRight;
+        if (connection.videoOrientation != desired) {
+            connection.videoOrientation = desired;
+            if (connection.isVideoMirroringSupported && !connection.isVideoMirrored) {
+                connection.videoMirrored = YES;
+            }
+            L3DDiagLog(@"VIDetectEyes connection orientation -> %@ (reverseLandscape=%d)",
+                       reverseLand ? @"LandscapeLeft(180deg)" : @"LandscapeRight(0deg)", (int)reverseLand);
+            return; // Skip single transition frame
+        }
+    }
+    ((void (*)(id, SEL, id, CMSampleBufferRef, id))orig_VIDetectEyes_captureOutput)(self, _cmd, output, sampleBuffer, connection);
+}
+
+static void L3DInstallVIDetectEyesOrientationHook(void) {
+    static dispatch_once_t viHookOnce;
+    dispatch_once(&viHookOnce, ^{
+        Class viCls = NSClassFromString(@"VIDetectEyes");
+        if (!viCls) return;
+        SEL sel = @selector(captureOutput:didOutputSampleBuffer:fromConnection:);
+        Method m = class_getInstanceMethod(viCls, sel);
+        if (m) {
+            orig_VIDetectEyes_captureOutput = method_setImplementation(m, (IMP)swizzled_VIDetectEyes_captureOutput);
+            L3DDiagLog(@"Installed VIDetectEyes reverse-landscape orientation hook");
+        }
+    });
 }
 
 // Lightweight Metal compute shader for pre-3D soft-shoulder brightness boost & sRGB double-gamma fix
@@ -433,6 +478,7 @@ void L3DRefreshCachedScreenOrientation(void) {
                     UIInterfaceOrientation ori = ws.interfaceOrientation;
                     if (ori != UIInterfaceOrientationUnknown) {
                         gCachedIsLandscape.store(UIInterfaceOrientationIsLandscape(ori) ? 1 : 0, std::memory_order_relaxed);
+                        gCachedInterfaceOrientation.store((int)ori, std::memory_order_release);
                         return;
                     }
                 }
@@ -503,6 +549,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     CGFloat _savedScreenBrightness;
     BOOL _loggedMissingCameraUsageDesc;
     BOOL _loggedDepthWarmupSkip;
+    void *_origCamParamPtr;
+    double _origCameraX;
+    double _origCameraY;
+    BOOL _appliedReverseCamOffset;
 }
 
 + (instancetype)shared {
@@ -544,7 +594,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _showEyeDistance = YES;
         _showEyeDistanceAlert = YES;
         _plusModeEnabled = NO;                // 与官方 ProtoV3DMTKView 默认一致，避免 passv=4..15 导致明显变暗
-        _aiDepthStrength = 2.0f;              // Depth Anything V2 立体深度强度 (0.5 ~ 5.0)
+        _aiDepthStrength = 2.0f;              // Depth Anything V2 立体深度强度 (0.5 ~ 10.0)
         _atomicAiDepthStrength.store(2.0f, std::memory_order_relaxed);
         _brightnessBoost = 1.15f;             // 3D亮度补偿 (1.0 ~ 1.25)
         _atomicBrightnessBoost.store(1.15f, std::memory_order_relaxed);
@@ -602,6 +652,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
                 self.cachedLongSide  = (int)round(MAX(nb.size.width, nb.size.height));
                 self.cachedShortSide = (int)round(MIN(nb.size.width, nb.size.height));
             }
+            [[UIDevice currentDevice] beginGeneratingDeviceOrientationNotifications];
             L3DRefreshCachedScreenOrientation();
         });
     }
@@ -653,6 +704,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     double now = CACurrentMediaTime();
     BOOL hasSurf = [self hasSynthesizableSurface];
     // Keep both SpringBoard idle-timer & mediaserverd video assertion alive while 3D is active
+    L3DRefreshCachedScreenOrientation();
     L3DApplyEffectiveIdleTimerDisabled(NO);
     if (!self.autoStopWhenNoSurface) {
         return; // Default: keep 3D synthesis enabled (保持合成)
@@ -695,6 +747,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
 
 - (void)onDeviceOrientationOrAppActive {
     L3DRefreshCachedScreenOrientation();
+    // UIWindowScene.interfaceOrientation settles right after UIDeviceOrientationDidChangeNotification
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        L3DRefreshCachedScreenOrientation();
+    });
 }
 
 - (void)onAppDidBecomeActive {
@@ -834,7 +890,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         _plusModeEnabled = [dict[@"plusModeEnabled"] boolValue];
     }
     if (dict[@"aiDepthStrength"]) {
-        float s = MAX(0.5f, MIN(5.0f, [dict[@"aiDepthStrength"] floatValue]));
+        float s = MAX(0.5f, MIN(10.0f, [dict[@"aiDepthStrength"] floatValue]));
         _aiDepthStrength = s;
         _atomicAiDepthStrength.store(s, std::memory_order_relaxed);
     }
@@ -901,6 +957,7 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         [self.renderLock unlock];
         return NO;
     }
+    L3DInstallVIDetectEyesOrientationHook();
 
     id<L3DMS3DApiProtocol> api = [[apiCls alloc] init];
     if (!api) {
@@ -1561,6 +1618,10 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
         self.lastAppliedScaleFactor = desiredApiScale;
     }
 
+    // Symmetrically negate S3DParam's physical camera offset (CameraX at +0x70, CameraY at +0x78) in reverse landscape
+    // so GetMovex computes the exact screen-center anchor at all viewing distances when the front camera is on the RIGHT.
+    [self syncReverseLandscapeCameraOffset:(isLandscape && L3DIsReverseLandscape())];
+
     int res = -1;
     @try {
         [self.api setDrawable:drawable renderPassDescriptor:rpd];
@@ -1704,8 +1765,37 @@ BOOL L3DCurrentScreenIsLandscape(CGFloat fallbackW, CGFloat fallbackH) {
     [self setAiDepthStrength:aiDepthStrength persist:YES];
 }
 
+- (void)syncReverseLandscapeCameraOffset:(BOOL)reverseLandscape {
+    if (!self.api) return;
+    Ivar ivar = class_getInstanceVariable([self.api class], "_s3dParam");
+    if (!ivar) return;
+    void *paramPtr = *(void **)((uint8_t *)(__bridge void *)self.api + ivar_getOffset(ivar));
+    if (!paramPtr) return;
+    double *camXPtr = (double *)((uint8_t *)paramPtr + 0x70);
+    double *camYPtr = (double *)((uint8_t *)paramPtr + 0x78);
+    if (paramPtr != _origCamParamPtr) {
+        double cx = *camXPtr;
+        double cy = *camYPtr;
+        if (!std::isfinite(cx) || !std::isfinite(cy) || fabs(cx) > 300.0 || fabs(cy) > 300.0) {
+            return;
+        }
+        _origCamParamPtr = paramPtr;
+        _origCameraX = cx;
+        _origCameraY = cy;
+        _appliedReverseCamOffset = NO;
+    }
+    if (reverseLandscape != _appliedReverseCamOffset) {
+        double newX = reverseLandscape ? -_origCameraX : _origCameraX;
+        double newY = reverseLandscape ? -_origCameraY : _origCameraY;
+        *camXPtr = newX;
+        *camYPtr = newY;
+        _appliedReverseCamOffset = reverseLandscape;
+        L3DDiagLog(@"S3DParam camera offset -> (%.2f, %.2f) reverseLandscape=%d", newX, newY, (int)reverseLandscape);
+    }
+}
+
 - (void)setAiDepthStrength:(float)aiDepthStrength persist:(BOOL)persist {
-    float clamped = MAX(0.5f, MIN(5.0f, aiDepthStrength));
+    float clamped = MAX(0.5f, MIN(10.0f, aiDepthStrength));
     _aiDepthStrength = clamped;
     _atomicAiDepthStrength.store(clamped, std::memory_order_relaxed);
     if (persist) {

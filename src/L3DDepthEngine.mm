@@ -12,7 +12,7 @@
 // Runtime-compiled Metal Compute Shaders for Depth Anything V2-Small Pipeline:
 //  1. l3d_preprocess_resize  : Downscale inputTexture -> modelInput (BGRA) + Luma (R16Float)
 //  2. l3d_temporal_smooth    : 5x5 joint-bilateral + foreground-aware cliff conditioning + motion EMA
-//  3. l3d_dibr_sbs           : 24-step refined DIBR stereo warp + smooth disocclusion blend -> SBS BGRA8Unorm
+//  3. l3d_dibr_sbs           : 32-step refined DIBR stereo warp + smooth disocclusion blend -> SBS BGRA8Unorm
 // ============================================================================
 static const char *const kL3DDepthShadersMSL = R"MSL(
 #include <metal_stdlib>
@@ -31,11 +31,12 @@ struct TemporalParams {
     float normInvRange;
     float baseAlpha;
     float motionGain;
-    float sceneCut; // 1.0 = reset history, 0.0 = normal temporal smoothing
-    float uMin;     // Active cropped region inside rawDepth (aspect-preserving letterbox)
+    float sceneCut;     // 1.0 = reset history, 0.0 = normal temporal smoothing
+    float uMin;         // Active cropped region inside rawDepth (aspect-preserving letterbox)
     float vMin;
     float uSpan;
     float vSpan;
+    float edgeSoftness; // 0.0 for depthStrength <= 5.0, smoothly scales 0..1 across 5.0..10.0
 };
 
 struct FlatSBSParams {
@@ -44,12 +45,13 @@ struct FlatSBSParams {
 };
 
 struct DIBRParams {
-    float maxDisparity;    // Normalized horizontal shift (e.g. 0.022)
-    float convergence;     // Zero-parallax depth plane (0.0=far .. 1.0=near, default 0.45)
-    float swapSign;        // +1.0 normal L/R, -1.0 swapped R/L
-    float edgeMargin;      // Slight zoom margin to hide border disocclusion
-    float brightnessBoost; // Clamped 1.0..1.25 soft perceptual lift
-    float encodeSRGB;      // 1.0 when input is sRGB without PixelFormatView
+    float maxDisparity;       // Normalized horizontal shift (soft-capped below 0.058 at 10.0x)
+    float convergence;        // Zero-parallax depth plane (0.0=far .. 1.0=near, default 0.70)
+    float swapSign;           // +1.0 normal L/R, -1.0 swapped R/L
+    float edgeMargin;         // Slight zoom margin to hide border disocclusion
+    float brightnessBoost;    // Clamped 1.0..1.25 soft perceptual lift
+    float encodeSRGB;         // 1.0 when input is sRGB without PixelFormatView
+    float highStrengthFactor; // 0.0 for depthStrength <= 5.0, smoothly scales 0..1 across 5.0..10.0
 };
 
 inline half3 l3d_apply_brightness(half3 rgb, float boost, float encodeSRGB) {
@@ -157,17 +159,22 @@ kernel void l3d_temporal_smooth(
     float bilatD = (sumW > 1e-5f) ? clamp(sumD / sumW, 0.0f, 1.0f) : 0.5f;
     float soft5x5 = (softSumW > 1e-5f) ? clamp(softSumD / softSumW, 0.0f, 1.0f) : bilatD;
 
-    // Gentle foreground-aware edge dilation + soft-clamping over ~1.5-2 texels at steep depth cliffs
+    // Gentle foreground-aware edge dilation + soft-clamping over ~1.5-2 texels at steep depth cliffs;
+    // scales smoothly above 5.0x (edgeSoftness 0..1) to prevent hard edge tearing at up to 10.0x.
     float localSpan = max(0.0f, fg3x3Max - bg3x3Min);
     float cliffStrength = smoothstep(0.10f, 0.35f, localSpan);
 
     float conditionedD = bilatD;
+    float nearMix = mix(0.28f, 0.36f, p.edgeSoftness);
     if (hasNearLuma && nearLumaMax > conditionedD) {
-        conditionedD = mix(conditionedD, nearLumaMax, 0.28f * cliffStrength);
+        conditionedD = mix(conditionedD, nearLumaMax, nearMix * cliffStrength);
     }
-    float softMix = ((conditionedD >= soft5x5) ? 0.18f : 0.26f) * cliffStrength;
+    float fgSoft = mix(0.18f, 0.30f, p.edgeSoftness);
+    float bgSoft = mix(0.26f, 0.40f, p.edgeSoftness);
+    float softMix = ((conditionedD >= soft5x5) ? fgSoft : bgSoft) * cliffStrength;
     conditionedD = mix(conditionedD, soft5x5, softMix);
-    float maxStep = mix(0.45f, 0.28f, cliffStrength);
+    float cliffMaxStep = mix(0.28f, 0.20f, p.edgeSoftness);
+    float maxStep = mix(0.45f, cliffMaxStep, cliffStrength);
     float currNorm = clamp(conditionedD, max(0.0f, soft5x5 - maxStep), min(1.0f, soft5x5 + maxStep));
 
     if (p.sceneCut > 0.5f) {
@@ -258,9 +265,9 @@ kernel void l3d_dibr_sbs(
     float eyeDir = (isRightEye ? 1.0f : -1.0f) * p.swapSign;
     float halfDisp = p.maxDisparity * 0.5f * eyeDir;
 
-    // High-precision occlusion-aware ray march (24 steps + 2-step safeguarded secant/binary refinement)
-    // with continuous disocclusion blending and multi-tap background-side hole filling.
-    constexpr int kSteps = 24;
+    // High-precision occlusion-aware ray march (32 steps + 2-step safeguarded secant/binary refinement)
+    // with continuous disocclusion blending and multi-tap background-side hole filling (sub-texel stride even at 10.0x).
+    constexpr int kSteps = 32;
     const float dt = 1.0f / float(kSteps);
 
     bool hasCandidate = false;
@@ -329,10 +336,13 @@ kernel void l3d_dibr_sbs(
             float finalFrac = (fabs(finalDenom) > 1e-5f) ? clamp(hiDiff / finalDenom, 0.0f, 1.0f) : 0.5f;
             hitD = clamp(mix(hiT, loT, finalFrac), 0.0f, 1.0f);
 
-            // Continuous disocclusion weight based on coarse and refined cliff steepness
+            // Continuous disocclusion weight based on coarse and refined cliff steepness;
+            // slightly earlier onset above 5.0x prevents rubber-sheet stretching on wide 10.0x holes.
             float refinedRise = max(0.0f, loD - hiD);
             float cliffMetric = max(stepRise * 0.75f, refinedRise);
-            hitDisocc = smoothstep(0.06f, 0.20f, cliffMetric);
+            float disoccLo = mix(0.06f, 0.045f, p.highStrengthFactor);
+            float disoccHi = mix(0.20f, 0.16f, p.highStrengthFactor);
+            hitDisocc = smoothstep(disoccLo, disoccHi, cliffMetric);
             hasCandidate = true;
         }
 
@@ -362,9 +372,9 @@ kernel void l3d_dibr_sbs(
         float bgCheckD = l3d_sample_depth(depthTex, float2(bgCandX, uv.y), minDepth + 0.1f);
         float bgBaseX = (bgCheckD <= minDepth + 0.06f) ? bgCandX : minDepthX;
 
-        float bgDir = (halfDisp >= 0.0f) ? -1.0f : 1.0f;
+        float bgDir = (halfDisp >= 0.0f) ? 1.0f : -1.0f;
         float depthTexelX = 1.0f / float(max(1u, depthTex.get_width()));
-        float bgStep = max(depthTexelX * 1.25f, fabs(halfDisp) * 0.14f);
+        float bgStep = max(depthTexelX * 1.25f, fabs(halfDisp) * mix(0.14f, 0.18f, p.highStrengthFactor));
 
         float3 bgSum = float3(0.0f);
         float bgW = 0.0f;
@@ -415,6 +425,7 @@ struct L3DTemporalParamsCPU {
     float vMin;
     float uSpan;
     float vSpan;
+    float edgeSoftness;
 };
 
 struct L3DFlatSBSParamsCPU {
@@ -429,6 +440,7 @@ struct L3DDIBRParamsCPU {
     float edgeMargin;
     float brightnessBoost;
     float encodeSRGB;
+    float highStrengthFactor;
 };
 
 @interface L3DDepthEngine ()
@@ -533,6 +545,7 @@ static inline MTLSize L3DMakeThreadgroupGrid(NSUInteger width, NSUInteger height
     std::atomic<bool> _needsHistoryReset;
     std::atomic<uint64_t> _historyGeneration;
     std::atomic<float> _depthFPS;
+    std::atomic<float> _highStrengthFactor;
     NSString *_statusNameStorage;
     L3DPreprocessParamsCPU _inflightCrop;
     std::vector<float> _sampleBuf;
@@ -565,6 +578,7 @@ static inline MTLSize L3DMakeThreadgroupGrid(NSUInteger width, NSUInteger height
         _needsHistoryReset.store(true, std::memory_order_relaxed);
         _historyGeneration.store(1, std::memory_order_relaxed);
         _depthFPS.store(0.0f, std::memory_order_relaxed);
+        _highStrengthFactor.store(0.0f, std::memory_order_relaxed);
         _modelInputWidth = 518;
         _modelInputHeight = 294;
         _emaMin = 0.0f;
@@ -1348,6 +1362,7 @@ static inline MTLSize L3DMakeThreadgroupGrid(NSUInteger width, NSUInteger height
         tp.vMin  = _inflightCrop.vMin + insetV;
         tp.uSpan = MAX(0.1f, _inflightCrop.uSpan - 2.0f * insetU);
         tp.vSpan = MAX(0.1f, _inflightCrop.vSpan - 2.0f * insetV);
+        tp.edgeSoftness = _highStrengthFactor.load(std::memory_order_relaxed);
 
         id<MTLCommandBuffer> tmpCB = [self.cmdQueue commandBuffer];
         id<MTLComputeCommandEncoder> tmpEnc = [tmpCB computeCommandEncoder];
@@ -1530,6 +1545,9 @@ static inline MTLSize L3DMakeThreadgroupGrid(NSUInteger width, NSUInteger height
     }
 
     float clampedBoost = std::isfinite(brightnessBoost) ? fmaxf(1.0f, fminf(1.25f, brightnessBoost)) : 1.0f;
+    float clampedStrength = std::isfinite(depthStrength) ? fmaxf(0.5f, fminf(10.0f, depthStrength)) : 1.0f;
+    float highStrengthFactor = fmaxf(0.0f, fminf(1.0f, (clampedStrength - 5.0f) / 5.0f));
+    _highStrengthFactor.store(highStrengthFactor, std::memory_order_relaxed);
 
     // 1. Decide if ANE depth estimation should run on this frame (encoded into the SAME command buffer
     // as DIBR below to eliminate the extra preCB submission + waitUntilCompleted stall!)
@@ -1624,17 +1642,20 @@ static inline MTLSize L3DMakeThreadgroupGrid(NSUInteger width, NSUInteger height
         [enc setBytes:&fp length:sizeof(fp) atIndex:0];
         [enc dispatchThreadgroups:flatGrid threadsPerThreadgroup:flatTG];
     } else {
-        // 4. GPU DIBR Stereo Synthesis (~0.15ms on A18 GPU!)
-        float clampedStrength = fmaxf(0.5f, fminf(5.0f, depthStrength));
+        // 4. GPU DIBR Stereo Synthesis (~0.18ms on A18 GPU!)
+        // Soft-saturating tanh disparity curve keeps 0.5x..5.0x natural while scaling smoothly up to 10.0x:
+        //   5.0x -> 0.0256 (Plus 0.0287), 10.0x -> 0.0429 (Plus 0.0463), soft ceiling 0.058.
+        // Edge margin scales up to 0.024 so max background shift (~0.0162 at 10x+Plus) never exposes border clamping.
         float rawDisparity = 0.0055f * clampedStrength * (plusMode ? 1.15f : 1.0f);
-        const float kSoftMaxDisparity = 0.030f;
+        const float kSoftMaxDisparity = 0.058f;
         L3DDIBRParamsCPU dp;
-        dp.maxDisparity    = kSoftMaxDisparity * tanhf(rawDisparity / kSoftMaxDisparity);
-        dp.convergence     = 0.70f;
-        dp.swapSign        = swapEyes ? -1.0f : 1.0f;
-        dp.edgeMargin      = fminf(0.015f, dp.maxDisparity * 0.45f);
-        dp.brightnessBoost = clampedBoost;
-        dp.encodeSRGB      = encodeSRGB;
+        dp.maxDisparity       = kSoftMaxDisparity * tanhf(rawDisparity / kSoftMaxDisparity);
+        dp.convergence        = 0.70f;
+        dp.swapSign           = swapEyes ? -1.0f : 1.0f;
+        dp.edgeMargin         = fminf(0.024f, dp.maxDisparity * 0.45f);
+        dp.brightnessBoost    = clampedBoost;
+        dp.encodeSRGB         = encodeSRGB;
+        dp.highStrengthFactor = highStrengthFactor;
 
         MTLSize dibrTG = L3DMakeThreadgroupSize(self.dibrPSO);
         MTLSize dibrGrid = L3DMakeThreadgroupGrid(sbsW, sbsH, dibrTG);
