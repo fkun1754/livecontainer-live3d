@@ -469,7 +469,7 @@ static float sL3DVrFov = 80.0f;
     [s0 addArrangedSubview:self.statusLabel];
 
     self.orientationWarnLabel = [[UILabel alloc] init];
-    self.orientationWarnLabel.text = @"反向横屏：已启用对称人眼追踪（如景深反转可开启左右眼互换）";
+    self.orientationWarnLabel.text = @"反向横屏：已启用 180° 光学对称眼追与相位校正";
     self.orientationWarnLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     self.orientationWarnLabel.textColor = [UIColor colorWithRed:0.35 green:0.88 blue:1.0 alpha:0.95];
     self.orientationWarnLabel.numberOfLines = 0;
